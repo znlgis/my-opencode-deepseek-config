@@ -1,0 +1,11 @@
+# Repo-authored Markdown is checked out with CRLF (the mirrored-README
+# invariant) while the repository stores LF. Without this rule the checkout
+# follows the local core.autocrlf setting, so a machine with autocrlf=false
+# would materialize LF and every later diff would be unreadable.
+*.md text eol=crlf
+
+# Vendored upstream content keeps its original line endings. These files are
+# LF upstream, and flipping them on checkout would make every re-vendor diff
+# touch the whole file. `-eol` clears the value inherited from the rule above so
+# `git check-attr` shows the opt-out instead of a misleading `eol: crlf`.
+opencode/skills/video-studio/** -text -eol

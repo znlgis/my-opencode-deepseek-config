@@ -335,6 +335,7 @@ OpenCode exposes skills on demand via the native `skill` tool — agents load th
 ├── scripts/           # sync-config.ps1 (sync to global config)
 │                      # validate-jsonc.js (JSONC validation)
 │                      # estimate-cost.js (cost estimate from token counts)
+├── .gitattributes     # Pins Markdown checkout to CRLF (README invariant)
 ├── AGENTS.md          # Repo maintenance rules (auto-loaded, points at docs/UPGRADE.md)
 ├── README.md          # Simplified Chinese (default)
 ├── README.en-US.md    # English

@@ -335,6 +335,7 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 ├── scripts/           # sync-config.ps1（同步到全局配置）
 │                      # validate-jsonc.js（JSONC 校验）
 │                      # estimate-cost.js（按 token 数估算费用）
+├── .gitattributes     # 固定 Markdown 检出为 CRLF（README 不变量）
 ├── AGENTS.md          # 本仓库维护规则（自动加载，指向 docs/UPGRADE.md）
 ├── README.md          # 简体中文（默认）
 ├── README.en-US.md    # English

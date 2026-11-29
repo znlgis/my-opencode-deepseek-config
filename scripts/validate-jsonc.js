@@ -5,15 +5,16 @@
  * Strips comments (preserving // inside strings) and trailing commas,
  * then validates as JSON. Usage: node validate-jsonc.js [files...]
  *
- * Two lint passes always run, even when explicit config paths are passed:
+ * Three lint passes always run, even when explicit config paths are passed:
  * opencode/agents/*.md may only carry v2-native top-level keys (a file with
  * none of the v2-only keys, permissions/request/system/disabled, is decoded as
  * a v1 agent, so a v1 spelling silently changes the parsed shape), agent-level
  * edit/shell/read/external_directory allows must not intersect a global deny
  * (they are appended after the global list and would re-open the denied path),
- * and
  * opencode/skills/<name>/SKILL.md must carry a name matching its directory plus
- * a known-key frontmatter block.
+ * a known-key frontmatter block, and both READMEs must be CRLF-only: they are
+ * mirrored paragraph-for-paragraph, so one normalized line makes every later
+ * diff unreadable.
  *
  * Config files additionally get a model-layer lint: a key under `settings` that
  * the openai-chat protocol does not implement is dropped without a diagnostic,
@@ -692,6 +693,46 @@ function lintSkillFrontmatter() {
   return ok;
 }
 
+// The README pair is the one place in the repo where line endings are part of
+// the contract: both files are mirrored paragraph-for-paragraph and live
+// outside git's normalization when a checkout runs with `core.autocrlf=false`.
+// `.gitattributes` pins the checkout side (`*.md text eol=crlf`); this catches
+// a writer that normalized a single line before the file ever reached git.
+const README_FILES = ['README.md', 'README.en-US.md'];
+
+function countLineEndings(bytes) {
+  let crlf = 0;
+  let loneLf = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] !== 0x0a) continue;
+    if (i > 0 && bytes[i - 1] === 0x0d) crlf += 1;
+    else loneLf += 1;
+  }
+  return { crlf, loneLf };
+}
+
+function lintReadmeLineEndings() {
+  let ok = true;
+  for (const name of README_FILES) {
+    const absPath = path.join(REPO_ROOT, name);
+    if (!fs.existsSync(absPath)) {
+      console.error(`  FAIL: ${absPath}`);
+      console.error('    missing README');
+      ok = false;
+      continue;
+    }
+    const { crlf, loneLf } = countLineEndings(fs.readFileSync(absPath));
+    if (crlf > 0 && loneLf === 0) {
+      console.log(`  OK: ${absPath} (CRLF ${crlf})`);
+      continue;
+    }
+    console.error(`  FAIL: ${absPath}`);
+    console.error(`    mixed line endings: ${crlf} CRLF, ${loneLf} lone LF; both READMEs must be CRLF-only`);
+    ok = false;
+  }
+  return ok;
+}
+
 const targets = process.argv.slice(2).length > 0
   ? process.argv.slice(2)
   : [path.join(REPO_ROOT, 'opencode', 'opencode.jsonc')];
@@ -710,6 +751,9 @@ if (!lintAgentFrontmatter()) allValid = false;
 
 console.log('\nLinting skill frontmatter...\n');
 if (!lintSkillFrontmatter()) allValid = false;
+
+console.log('\nLinting README line endings...\n');
+if (!lintReadmeLineEndings()) allValid = false;
 
 console.log(allValid ? '\nAll checks passed.' : '\nSome checks failed.');
 process.exit(allValid ? 0 : 1);
