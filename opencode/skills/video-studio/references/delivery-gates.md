@@ -11,6 +11,7 @@
 |---|---|---|---|---|
 | `scripts/preflight.py` | `G0` | `frames` 之前（任何 stage 开渲前） | < 1 s | `--no-preflight`（留痕，不算通过） |
 | `scripts/qavmaf.py` | `G11` | `qa` 收尾，全片逐帧 | 29 s 片 **14.2 s**（同机负载高时 28.8 s） | `--vmaf off` / `"qa": {"vmaf": {"mode": "off"}}` |
+| `scripts/beatgrid.py` | `G14` | `qa` 收尾（只读 beat_data.json + cues.json） | 不跑 ffmpeg，毫秒级 | 没音乐 → `skipped` |
 | `scripts/qaasr.py` | `G12` | `qa` 收尾，转写成片音轨 | 29 s 片 **8.7 s**（faster-whisper small / CPU） | `"qa": {"asr": {"enabled": false}}` |
 
 ---
@@ -243,6 +244,144 @@ python qaasr.py film.mp4 --timeline ... --asr-json <已有 ASR 结果.json>
 
 ---
 
+## 3.5 R1：独立终检评审包（`--stage review`）
+
+门的不是画面，是**评审有没有真发生**。制作方自检有确认偏差，最常漏的是「我以为我做了」那部分，
+所以交付前要把成片、逐镜关键帧、机器门禁摘要、一份可逐条打勾的清单打包，交给干净上下文的评审者。
+
+```bash
+python <SKILL_DIR>/scripts/render.py --script film.json --work work --out out/film.mp4 --stage review
+# 产物：
+#   work/review/PACKET.md        评审者唯一入口（清单 + 输出格式 + 门禁现状）
+#   work/review/packet.json      机器可读清单（内容指纹 / 段数 / 帧来源 / 门禁摘要）
+#   work/review/frames/          每段 enter / settle 各一张（帧号来自 timeline.review，layout 阶段算死）
+#   work/review/_sheet.png       联系表（每行一段，左 enter 右 settle）
+```
+
+- **帧从成片抽**，不是重渲：评审要看的是"交付出去的那一版"。成片缺失直接拒绝，不降级成重渲。
+- **帧号只有一个来源**：`timeline.review.marks`（`--stage layout` 写入，hold 之后算，所以短段/竖屏逐类停留都跟着对）。
+- R1 判据：**0 张帧 = fail**；少于 2×段数 = fail（缺证据等于评审失明）；齐了记 pass，但仍注明
+  「要人/评审 agent 看过才算过」——生成评审包不等于完成评审。
+- 评审者必须按 `PACKET.md` 的格式逐条回 `✓ / ✗ / 无法验证`，✗ 与「无法验证」都要给帧号或文件名。
+  **说"整体感觉不错"等于没评。**
+
+## 3.6 G14：卡点网格（--stage qa）
+
+### 3.6.1 为什么单独一条
+
+卡点错位**不会让画面糊、也不会让响度不对**——它只是"看着不对"。G9 深检量闪烁/空窗，
+G11 量编码损失，G12 量旁白是否对得上，没有一条能回答"这个音效真的落在鼓点上了吗"。
+而它恰恰是卡点片最容易翻车的点：BPM 手改过、BGM 换过、剪辑重排过，
+work/beat_data.json 还是上一版，音效就整片偏半拍。
+
+### 3.6.2 判据
+
+| 情况 | 结论 |
+| --- | --- |
+| 没有音乐，也没有网格 | skipped：非卡点片（**不假装通过**） |
+| 有音乐但 work/beat_data.json 不存在 | fail：先跑 --stage beats |
+| 网格 ok=false | fail：有音乐却定不了拍（氛围乐/纯人声属正常，但那就不该做逐拍卡点） |
+| residualMs > 30 | fail：等距不成立，卡点必然漂 |
+| beat: / bar: cue 离最近拍 > 1 帧（33ms @30fps） | fail：列出前几条与偏差毫秒 |
+| 以上都没有 | pass：报 BPM / 拍数 / 残差 / 核对了几条节拍 cue |
+
+为什么容差是 1 帧：抢拍/拖拍是合法表演手段，但超过一帧就不是表演而是没卡上。
+
+### 3.6.4 网格绑定曲目（musicFp）
+
+`work/beat_data.json` 里记着它来自哪一份 `music.wav`（`musicFp` = 该文件 sha1 前 16 位）。
+G14 会比对当前音乐与网格的指纹：
+
+- 不一致 → **fail**，点名「先跑 --stage beats」；
+- 旧网格没有这个字段（v3.1.0 之前的产物）→ 有音乐就重算一次，不复用；
+- 没有音乐 → 不校验（非卡点片）。
+
+为什么必须绑：换 BGM 而不重跑 beats 时，旧网格会让 G14 拿**上一首曲子**的拍点去判这一版
+成片 —— 那种 pass 毫无意义。这条也是修 `--stage all` 顺序缺陷的副产品：修之前网格总是
+建在上一轮的音乐上，但没人看得见；加上指纹之后它当场就红了。
+
+> `--stage all` 的固定顺序是 `… → score → cues → sfx → audio → …`：**必须先有这一版的
+> 音乐，`cues` 才能解拍**。单跑 `--stage cues` 时如果 music.wav 不存在，会写出 ok=false 的
+> 占位网格，后续 `beat:` 锚点会明确报错而不是静默落到 0 秒。
+
+
+### 3.6.3 自己验一遍
+
+    python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage beats
+    # 看 BPM / T / 首拍 / 残差；残差 >15ms 会打 WARN
+    python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage qa
+    # out/QC-REPORT.md 里找 G14 那一行
+
+> skipped 不等于通过：非卡点片的 skipped 要在交付说明里写明"本片没做卡点"；
+> 卡点片报 skipped 说明音乐没读到，属于配置漏项，不是"不需要"。
+
+## 3.7 G15：时长下限（--stage qa）
+
+### 3.7.1 为什么单独一条
+
+intake 里用户明确回答过「不少于 3 分钟」，但这句话过去只在 layout 阶段 `print` 一行
+（`下限时长 180.0s / 实际 204.29s`）——删掉几句台词让成片掉到 2 分钟，**没有任何门禁会红**，
+交付凭据里也查不到这条要求。要求写下来了却没进证明链，等于没要求。
+
+### 3.7.2 判据
+
+| 情况 | 结论 |
+| --- | --- |
+| `design.structure.target_sec` 没设 | skipped：这次没有时长下限要求 |
+| target_sec 不是数字 | skipped：写明拿到的原值 |
+| 实测 < target_sec × 0.97 | fail：写明实测/下限/差多少秒（差多少决定补一句还是重写一段） |
+| 实测 ≥ target_sec × 0.97 | pass：写明实测与余量 |
+
+容差 3%：TTS 时长本身有几十毫秒级抖动，不让 1–2 秒的舍入把人卡死。
+注意 G15 只判**下限**：成片一长到底仍由实测旁白决定，不要靠拉白凑时长。
+
+## 3.8 review：独立终检的结论必须可签核（--stage accept --gate review）
+
+`--stage review` 只证明「评审包生成了」；`R1` 的 detail 自己写着「要人/评审 agent 看过
+才算过」——但过去系统里**没有任何地方**记录「谁看过、结论是什么」，评审有没有真的发生
+无从证明。v3.1.0 起它变成第五道人工签核闸：
+
+    --gate: style | stills | facts | review | release
+
+签 `review` 的前提是 `work/review/PACKET.md` 真的存在（证据不在就拒绝签核）；
+签核同样绑内容指纹——改了剧本 / 场景 / 设计，旧签核自动失效。建议的 note 写法：
+「谁评的、几条阻断项、每条怎么处置（改了 / 反证不成立）」。
+
+> `--stage review` 还会顺手产出 `work/review/REVIEWER-BRIEF.md`：评审范围（联系表 +
+> 4 张关键帧）、必须回答的 5 问、输出格式、15 分钟时限。实测让评审者逐张看 40 帧会 40 分钟
+> 不返回；收敛成这份任务单后 15 分钟给完整结论。派评审时把它一起发过去。
+
+## 3.9 评审包的门禁摘要是快照，不是现状
+
+`PACKET.md` 里的「门禁现状」是**生成本包那一刻**的读数。签核或重跑 qa 之后它就过期了——
+实测发生过评审者拿旧摘要（`pass 13` / `signoff 未签`）把已经修好的事报成阻断项。
+现在该节标题写明「本包生成那一刻的快照」，标注快照时刻，并把 `out/QC-REPORT.md` 指成
+唯一权威。改过内容要重跑 `--stage qa` 再重新生成评审包。
+
+## 3.10 画面字段改了却只跑 layout？现在会自动合并（声音字段才失败）
+
+`st_layout` 的 line 数据来自 `work/tts.json`，而 tts.json 存的是**整条 line dict**
+（含 `type/items/stats/steps/series/big/kicker/sub/chapter`）。所以「只影响画面、不影响语音」
+的字段一改，只跑 `--stage layout` 会用上一轮 tts 时的旧值——timeline 落盘成功、退出码 0、
+stills 也照出，但画的是旧图。
+
+两类漂移分开处理：
+
+| 漂移 | 判定 | 理由 |
+| --- | --- | --- |
+| 画面字段（`type/items/stats/steps/series/sides/big/kicker/sub/chapter/quote/by/subtitle`） | **自动合并**并从剧本覆盖，打印合并了哪些行 | 这批字段对音频零影响，合并是完整修复；逼用户重跑 TTS 与「改字幕 TTS 可复用」矛盾 |
+| `text` / `kind` / 行集合（增减句） | **失败**（`SystemExit`，给出重跑命令） | 音频已按旧内容合成，合并只会得到声画不一致 |
+
+合并时的提示长这样（不是错误，是让你知道 timeline 用的是新字段）：
+
+    [note] 剧本的画面字段已合并进时间轴（不必重跑 tts）：l08、l19
+
+声音字段漂移则明确失败并给命令：
+
+    [layout] 这些改动**影响声音**，work/tts.json 是旧的，画面对不上旁白：
+       text/kind 改了：l05
+       修法：重跑 --stage tts（没改的句子命中缓存，只补改动的）
+
 ## 4. 三道门禁一起关掉会怎样
 
 `skipped` 是**合法的**（例如线上机器没装 faster-whisper、或 web 引擎路线），
@@ -252,3 +391,70 @@ python qaasr.py film.mp4 --timeline ... --asr-json <已有 ASR 结果.json>
 另外 `<SKILL_DIR>/tools/golden_frames.py` 是**像素级**金帧回归（不进门禁账本）：
 `--check` 渲 3 帧算 SHA-256 与 `assets/golden_frames.json` 比对，
 同环境像素变了 = fail，换机器（字体指纹不同）= skipped。改绘制代码后先跑它，再跑 `selfcheck.py`。
+
+## 附：SKILL.md 正文迁入（原 7 质检门禁 / 7.0 交付凭据 / 7.0b 阶段新鲜度）
+
+> 以下是 SKILL.md 瘦身时**原样迁移**的内容（为避免「精简即丢信息」，一字未改）；与本文上文重复处以上文细则为准。
+
+## 7. 质检门禁（error 必过 / warning 别当看不见）
+
+```bash
+python render.py ... --stage qa     # 只读质检：分辨率/音轨/时长/响度/真峰/锐度比/黑帧/字幕条数 + 帧级深检
+python selfcheck.py                 # 技能自身回归（116 条针对真实缺陷的断言）
+python qa_frames.py out/film.mp4 --cues work/cues.json   # 单独跑帧级深检，出 JSON + 图
+# qa / all 收尾会自动写 out/QC-REPORT.md（机器可读交付结论）
+#       并落 work/gates.json（三档 gate matrix）与 work/cost.jsonl（实测耗时台账）
+```
+
+### 7.0 交付凭据：`out/QC-REPORT.md` 与人工签核
+
+> 这一节解决的是"**质检结论只活在控制台里**"——会话一断，"我查过了"就无从复现。
+
+**三档状态**（这是最关键的语义，不许混）：
+
+| 状态 | 含义 | 退出码 |
+|---|---|---|
+| `pass` | 本次**真的查了**且通过 | 0 |
+| `fail` | 查了没过 | 非 0（除非 `--no-gate` 绕过，且会留痕） |
+| `skipped` | 本次**没有执行**（没装 cv2 / 没写 visual_at / 没签核） | 默认 0，`--strict-gates` 下非 0 |
+
+**"skipped ≠ 通过"** 是这套机制的全部意义：以前"没查"和"查了没事"在输出上都叫"没报错"。
+
+```bash
+cat out/QC-REPORT.md                          # gate matrix + 实测值 + 签核 + 耗时，交付时一起给
+python render.py ... --stage qa --strict-gates   # 交付前：skipped 也算失败
+python render.py ... --stage accept --gate stills --note "看过联系表"   # 人工签核
+```
+
+**报告头部有「运行编号」与「输入指纹」两行**：前者是 `--run-id`（不给就按时间戳生成），
+后者是 script / scenes / words / filmkit 四个内容的指纹。同一部片跑了好几版之后，
+"上一版的门禁结论到底是什么"就靠 `work/runs/<runId>/` 里的快照回答（只归档小文件，
+视频/音频/分块就地保留）。
+
+**五道人工签核闸**（`style` 风格与声线 / `stills` 母版静帧 / `facts` 上屏数字 / `review` 独立终检结论 / `release` 成片验收）：
+
+- 签核前会检查"证据产物存在"（如 `stills` 要求 `work/qa/sheet.png`），**没有证据不许签**——
+  否则签核就是橡皮图章。
+- 签核绑**内容指纹**（剧本 + `scenes.py` + 引擎）。改了其中任何一个，旧签核**自动失效**，
+  报告里会标成 `skipped` 并写明"内容已变"。这不是麻烦，是防止"我签过了"变成空头支票。
+- 逃生阀是 `--no-gate`（整体跳过签核检查），但会写进 QC 报告的"本次绕过的门禁"一节，
+  **留痕不等于通过**。
+
+**耗时台账** `work/cost.jsonl`：每个 stage 一行实测墙钟。**只有显式加 `--cost` 才记**——`--stage all` 不会替你打开它（旧文写"自动记"，与实现不符）。
+它是 SKILL §12 那张"排期公式"的对照——公式从来没被验证过，现在有数据了。
+
+### 7.0b 阶段新鲜度：别让旧产物混进新片
+
+> 与 §1 的分块指纹同源：那里只修了 `frames` 一个点，其余 stage 此前是裸奔的
+> （改了 `style` 后 `--stage audio` 仍读旧 `music.wav`；改了 `hold` 后 `--stage frames` 仍用旧 `cues.json`，**都不报错**）。
+
+```bash
+python render.py ... --stage explain          # 哪些阶段过时了、为什么、最小重跑命令
+python render.py ... --stage qa --strict-stale   # 有过时就失败（CI / 交付前）
+# 机读：问 stagewatch（render.py 的 explain 只打人读文本，不接受 --json）
+python scripts/stagewatch.py --work work --json
+```
+
+机制：每个 stage 结束往 `work/manifest.json` 记一行 `{stage, at, inputs:{名:指纹}, outputs:{名:指纹}}`；
+下次该 stage 开始前重算上游输入与自己的产物指纹。**默认只告警**（`--strict-stale` 升级为失败，
+`--allow-stale` 显式放行并留痕）。改一句要重跑什么，见 [references/change-impact.md](references/change-impact.md)。

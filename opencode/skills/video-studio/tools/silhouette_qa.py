@@ -98,7 +98,7 @@ CLI（没有 --styles：STYLE_IDS 是空元组，按风格 ID 选已经无意义
                      ① 不同设计之间可区分（PASS）
                      ② 同一设计重复渲染逐像素一致（PASS，确定性）
                      ③ 负控制：同一设计自己跟自己比必须 FAIL（否则门禁恒真，等于没门禁）
-                     全过退出 0，任一不过退出 1。ci_check 会调用它。
+                     全过退出 0，任一不过退出 1。selfcheck 会调用它。
 
 依赖：stdlib + numpy + Pillow + 同仓库的 designkit / stylekit / filmkit / scenes
 （项目已有依赖，无新增）；不依赖 TTS / ffmpeg / 网络，纯本地渲染。

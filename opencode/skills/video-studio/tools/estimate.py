@@ -26,7 +26,7 @@
 
 基准来源
 --------
-  所有速度常量集中在下面"基准常量"一节，出处是 skills/video-studio/SKILL.md §12
+  所有速度常量集中在下面"基准常量"一节，出处是 skills/video-studio/references/machine-facts.md §12
   （作者机器 2026-11-07 实测：Ryzen AI 9 HX 370 / 12C24T / 无 NVIDIA）。
   换机后先重测再采信——这些数字决定预演准不准，别凭感觉调。
 """
@@ -80,17 +80,17 @@ QA_SEC_PER_SEC = (0.12, 0.25)       # 随片长：帧级深检流式解码 + 响
 UNMEASURED_BAND = 0.30              # 没有实测的阶段（layout/cues/sfx/audio）给 ±30% 的区间，别假装精确
 # G11（全片 VMAF/SSIM）：参考帧由场景函数**重渲一遍**再喂 libvmaf，成本跟帧数走、
 # 与 frames 阶段同量级。实测口径差异极大：qavmaf 作者 29 s 片 12.0 s（≈0.40× 片长）；
-# SKILL.md §12 同一部夹具片 14.2 s；同机另一轮负载下 28.8 s。这里取 0.40–1.00× 片长
+# references/machine-facts.md §12 同一部夹具片 14.2 s；同机另一轮负载下 28.8 s。这里取 0.40–1.00× 片长
 # （下限=干净机、上限=争 CPU 的长片外推），固定开销单独列 1–2 s。
 # 注：1.0–1.6× 这类没有实测支撑的系数会把 29 s 片算成 31–50 s（实际 12–29 s），
 # 预演总量系统性偏大近 2 倍——"拍脑袋的悲观系数"比低估更糟：排期会按假的数字走。
 VMAF_BASE_SEC = (1.0, 2.0)          # 起渲染进程 + 参考帧管线搭建
 VMAF_SEC_PER_SEC = (0.40, 1.00)     # 每片长秒（参考帧重渲 + libvmaf 逐帧比）
 
-# 校准出处：换成你自己的机器前，请按 SKILL.md §12 重测并回填——这些数字决定预演准不准。
+# 校准出处：换成你自己的机器前，请按 references/machine-facts.md §12 重测并回填——这些数字决定预演准不准。
 CALIBRATION = dict(
     machine=("AMD64 Family 26 Model 36 Stepping 0（24 逻辑核）/ Windows；"
-             "SKILL.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T / Radeon 890M"
+             "references/machine-facts.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T / Radeon 890M"
              "（是否同一台未核实，只保证这些数字是在上述 24 逻辑核机器上测的）"),
     measured_at="2026-11-10",
     sdk="video-studio scripts（ffmpeg 自带 x264）",
@@ -110,7 +110,7 @@ VIDEO_MBPS = (1.2, 3.0)              # crf17 @1080p30 图文内容（暗底大�
 AUDIO_MBPS = 0.192                   # AAC 192 kbps
 QA_DISK_BYTES = 12 * 1024 * 1024     # 联系表 + 静帧 + deep.png
 BASELINE_NOTE = ("区间来自本机实测（机型/样本见下方 calibration；"
-                 "SKILL.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T）；换机请先重测再采信")
+                 "references/machine-facts.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T）；换机请先重测再采信")
 
 def _canvas():
     """当前画布与是否为竖屏。
@@ -196,7 +196,7 @@ def load_script(path, as_json=False):
     p = Path(path).expanduser()
     if not p.exists():
         _die("找不到剧本 %s（--script 指向你自己的 film.json；"
-             "仓库里只有一个用于测试的样例 skills/video-studio/assets/film.json，"
+             "技能自带的测试样例是 <SKILL_DIR>/assets/film.json，"
              "它不是要抄的模板）" % p, as_json)
     try:
         raw = p.read_text(encoding="utf-8")
@@ -249,7 +249,7 @@ def _pad(s, width):
 
 
 def _fmt_bytes(n):
-    """十进制单位（1 GB = 10^9 B）：和 SKILL.md §12 的口径一致（1080p30 的 30 s ≈5.6 GB）。"""
+    """十进制单位（1 GB = 10^9 B）：和 references/machine-facts.md §12 的口径一致（1080p30 的 30 s ≈5.6 GB）。"""
     n = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1000.0 or unit == "TB":
@@ -645,11 +645,11 @@ def build_report(script_path, script, args):
         vmaf_note = "本次不跑（--vmaf off 或 engine=web）"
     elif vmaf_mode == "sample":
         vmaf_note = ("sample 模式每 %d 帧取 1 帧：逐帧成本只算 1/%d，参考帧管线固定开销照付。"
-                     "同机负载不同实测能差近 2×（SKILL.md §12：14.2 s / 另一轮 28.8 s）"
+                     "同机负载不同实测能差近 2×（references/machine-facts.md §12：14.2 s / 另一轮 28.8 s）"
                      % (vmaf_step, vmaf_step))
     else:
         vmaf_note = ("全片逐帧比较（参考帧=场景函数重渲染，不是成片抽帧）。同机负载不同"
-                     "实测能差近 2×（SKILL.md §12：14.2 s / 另一轮 28.8 s）")
+                     "实测能差近 2×（references/machine-facts.md §12：14.2 s / 另一轮 28.8 s）")
 
     stages = [
         dict(stage="tts", lo=tts_lo, hi=tts_hi, measured=True,
@@ -842,6 +842,102 @@ def print_report(rep):
         print("    - %s" % a)
 
 
+# ============================================================================
+# 素材线（footage）成本预演
+# ============================================================================
+
+# 基准来自 2026-11 一次真实出片（178 镜 / 755.5s / 55 源 / 1920x1080@30）：
+# probe 2.8s、tts 冷启动约 0.8s/句、edl <1s、cut 104.3s、mix 12.4s、assemble 129.3s、
+# qa 166.8s（含帧级深检）、合计 568.1s。按镜数/分钟数线性缩放，是**量级口径**不是精确公式。
+FOOTAGE_DEEP_QA_S = 55.0
+FOOTAGE_CUT_S_PER_SHOT = 0.586
+FOOTAGE_ASSEMBLE_S_PER_MIN = 10.27
+FOOTAGE_MIX_S_PER_MIN = 0.99
+FOOTAGE_TTS_S_PER_LINE = 0.80
+FOOTAGE_QA_BASE_S = 111.8
+# 实测波动：qa 在真实成片上出现 166.8s（带深检）与 200.0s（--no-deep、无 work/qa 缓存）
+# 两个数字——200s 那次是全新目录，逐镜抽帧没有缓存。深检约占 55s，其余是抽帧与报告。
+# 所以把 qa 当作 110–145s 的保守区间，别拿单次实测当常数。
+# 实测：分阶段完成时间之和 415.7s，而 --stage all 的墙钟是 568.1s（差 152.4s 花在
+# 阶段之间：字幕排版、concat 前的文件 IO、收尾报告、以及我这边日志刷盘）。
+# 只累加阶段时间会系统性低估约 27%，排期会翻车——所以总时长按标定系数放大。
+FOOTAGE_WALL_CLOCK_FACTOR = 568.1 / 415.7
+
+
+def build_footage_report(footage_path, foot, args):
+    """素材线的成本预演：镜数/时长优先取 work/timeline.json，否则按字数粗估。"""
+    import os
+    work = args.work
+    tl_path = os.path.join(work, "timeline.json")
+    n_shots = len((foot or {}).get("lines") or [])
+    total = None
+    tl_used = False
+    if os.path.exists(tl_path):
+        try:
+            tl = json.load(open(tl_path, encoding="utf-8"))
+            total = float(tl.get("total") or 0) or None
+            n_shots = len(tl.get("lines") or []) or n_shots
+            tl_used = total is not None
+        except (OSError, ValueError):
+            total = None
+    if total is None:
+        chars = sum(len(str(l.get("text") or "")) for l in (foot or {}).get("lines") or [])
+        total = chars / 4.6 + n_shots * 0.8
+    minutes = total / 60.0
+    srcs = (foot or {}).get("sources") or []
+    cached_tts = os.path.exists(os.path.join(work, "tts.json"))
+    rows = [
+        ("probe", 3.0 * max(1.0, len(srcs) / 55.0), "素材体检（按源数缩放）"),
+        ("tts", 0.0 if cached_tts else n_shots * FOOTAGE_TTS_S_PER_LINE,
+         "旁白合成" + ("（命中 work/tts.json 缓存）" if cached_tts else "（冷启动）")),
+        ("edl", 1.0, "排时间轴"),
+        ("cut", n_shots * FOOTAGE_CUT_S_PER_SHOT, "切镜（每镜一次 ffmpeg）"),
+        ("mix", max(2.0, minutes * FOOTAGE_MIX_S_PER_MIN), "三总线混音"),
+        ("assemble", max(5.0, minutes * FOOTAGE_ASSEMBLE_S_PER_MIN), "拼接+字幕+loudnorm"),
+        ("qa", FOOTAGE_QA_BASE_S + (0.0 if getattr(args, "no_deep", False) else FOOTAGE_DEEP_QA_S),
+         "F1–F9 + 帧级深检" + ("（--no-deep 已关）" if getattr(args, "no_deep", False) else "")),
+    ]
+    stages = [{"stage": n, "seconds": round(s, 1), "note": note} for n, s, note in rows]
+    stage_sum = sum(s["seconds"] for s in stages)
+    # 阶段间开销按实测比例放大：--stage all 的墙钟 568.1s vs 阶段之和 415.7s
+    total_s = stage_sum * FOOTAGE_WALL_CLOCK_FACTOR
+    return {
+        "ok": True, "mode": "footage", "footage": footage_path,
+        "shots": n_shots, "sources": len(srcs),
+        "duration_sec": round(total, 2), "duration_min": round(minutes, 2),
+        "duration_is_estimate": not tl_used,
+        "stages": stages,
+        "stage_sum_seconds": round(stage_sum, 1),
+        "wall_clock_factor": round(FOOTAGE_WALL_CLOCK_FACTOR, 3),
+        "total_seconds": round(total_s, 1),
+        "total_minutes": round(total_s / 60.0, 2),
+        "with_rerender_minutes": round(total_s * 1.3 / 60.0, 2),
+        "notes": [
+            "基准：178 镜 / 755.5s / 55 源 / 1080p30 实测（568.1s）；按镜数/分钟线性缩放，仅供排期",
+            "素材是否齐备不在这里检查，看 --stage probe",
+        ],
+    }
+
+
+def print_footage_report(rep):
+    print("素材线成本预演  %s" % rep["footage"])
+    if rep.get("duration_is_estimate"):
+        print("  时长 %.1fs（按脚本字数估算；排过轴后重跑即为真实值）" % rep["duration_sec"])
+    else:
+        print("  时长 %.1fs（真实时间轴 work/timeline.json）" % rep["duration_sec"])
+    print("  %d 镜 / %d 源" % (rep["shots"], rep["sources"]))
+    print("")
+    for s in rep["stages"]:
+        print("  %-9s %8.1fs   %s" % (s["stage"], s["seconds"], s["note"]))
+    print("")
+    print("  阶段合计 %.1fs × 阶段间开销 %.2f = 墙钟约 %.1fs（%.1f min）"
+          % (rep["stage_sum_seconds"], rep["wall_clock_factor"],
+             rep["total_seconds"], rep["total_minutes"]))
+    print("  预留 30%% 返工后 %.1f min" % rep["with_rerender_minutes"])
+    for n in rep["notes"]:
+        print("  - %s" % n)
+
+
 def main(argv=None):
     _setup_stdio()
     ap = argparse.ArgumentParser(
@@ -853,9 +949,28 @@ def main(argv=None):
                     help="覆盖 film.json 的 engine（空 = 按剧本，缺省 pil）")
     ap.add_argument("--rerender", type=float, default=1.0,
                     help="返工系数：画面预计重渲几遍（1.0 = 一遍过；1.4 = 预留 40%%）")
+    ap.add_argument("--footage", default="",
+                    help="素材线契约 footage.json（给了它就走素材线成本口径，忽略 --script）")
+    ap.add_argument("--no-deep", action="store_true", dest="no_deep",
+                    help="素材线：qa 不跑帧级深检（省约 55s）")
     ap.add_argument("--json", action="store_true", dest="as_json",
                     help="机读输出（stdout 只有 JSON，键名英文）")
     args = ap.parse_args(argv)
+
+    if args.footage:
+        import os
+        if not os.path.exists(args.footage):
+            _die("footage.json 不存在：%s" % args.footage, bool(args.as_json))
+        try:
+            foot = json.load(open(args.footage, encoding="utf-8"))
+        except ValueError as e:
+            _die("footage.json 不是合法 JSON：%s" % e, bool(args.as_json))
+        rep = build_footage_report(args.footage, foot, args)
+        if args.as_json:
+            sys.stdout.write(json.dumps(rep, ensure_ascii=False, indent=2) + "\n")
+        else:
+            print_footage_report(rep)
+        return 0
 
     script_path, script = load_script(args.script, bool(args.as_json))
     rep = build_report(script_path, script, args)

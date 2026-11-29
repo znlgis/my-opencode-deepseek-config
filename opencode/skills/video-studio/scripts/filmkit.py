@@ -144,7 +144,13 @@ def _portable_ffmpeg_candidates():
 
 
 def _hardcoded_ffmpeg_candidates():
-    """原有硬编码候选（WinGet Links / Unix 常见路径）。顺序保持原样，不新增 EVCapture 之类的意外构建。"""
+    """硬编码兜底候选（WinGet Links / Unix 常见路径）。只在 PATH 里找不到 ffmpeg 时才被用到。
+
+    为什么降到**最后**：PATH 是用户/环境声明的意图（CI 里把带 libvmaf 的静态构建
+    放进 /usr/local/bin 就是靠它）。以前这两条排在 PATH 前，于是在 CI 上永远先命中
+    /usr/bin/ffmpeg（apt 构建、不带 libvmaf），G11 全片 VMAF 门禁整年在 CI 上记 SKIP——
+    能力探测本身还是绿的，属于"配了但从不执行"。
+    """
     out = []
     local = os.environ.get("LOCALAPPDATA", "")
     user = os.environ.get("USERPROFILE", "")
@@ -158,7 +164,7 @@ def _hardcoded_ffmpeg_candidates():
 
 
 def _ffmpeg_candidates():
-    """按优先级返回 [(候选路径, 来源键)]：显式指定 -> 向上搜索 -> 硬编码 -> PATH。"""
+    """按优先级返回 [(候选路径, 来源键)]：显式指定 -> 向上搜索 -> PATH -> 硬编码兜底。"""
     cands, seen = [], set()
 
     def add(path, src):
@@ -176,9 +182,13 @@ def _ffmpeg_candidates():
     add(os.environ.get(_FFMPEG_ENV), "env")
     for p in _portable_ffmpeg_candidates():
         add(p, "portable")
+    # PATH 必须排在硬编码候选**之前**：硬编码的 /usr/bin/ffmpeg 在多数 Linux 上是不带
+    # libvmaf/ssim 的发行版构建，排在前面会让能力门禁（G11 全片 VMAF）永远走 SKIP 分支；
+    # 用户按文档装好带 libvmaf 的构建、或 CI 把静态构建放进 /usr/local/bin 之后依然用不上
+    # ——"装了却没生效"最难查。
+    add(shutil.which("ffmpeg"), "path")
     for p in _hardcoded_ffmpeg_candidates():
         add(p, "hardcoded")
-    add(shutil.which("ffmpeg"), "path")
     return cands
 
 
@@ -983,7 +993,7 @@ CUE_BASE_DB = {
 }
 
 
-def cue_time(at, scenes=None, total=None):
+def cue_time(at, scenes=None, total=None, beat_data=None):
     """把提示点的 at 解析成成片绝对秒。
 
     支持四种写法（CONTRACT.md §4.1）：
@@ -1005,6 +1015,45 @@ def cue_time(at, scenes=None, total=None):
         return round(float(s), 3)
     except ValueError:
         pass
+    # 节拍锚点（BGM 卡点片专用）：beat:12 / beat:12+0.05 / beat:-1（最后一拍）
+    # 与 bar:3 / bar:3.5（小节，可小数）。网格来自 work/beat_data.json。
+    # 为什么值得单开一种锚点：卡点片上"第 12 拍"才是人说话的语汇，写成 abs:6.05
+    # 在换 BPM 或重排轴之后全错，而且没人看得出它原本是哪一拍。
+    if s.startswith("beat:") or s.startswith("bar:"):
+        if not beat_data:
+            raise ValueError(
+                "cue at=%r：需要节拍网格，但 work/beat_data.json 不存在"
+                "（先跑 --stage beats，或改用 abs:秒）" % at)
+        head, _sep, tail = s.partition(":")
+        off = 0.0
+        m = re.match(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s*([+-][0-9.]*)?\s*$", tail)
+        if not m:
+            raise ValueError("cue at=%r：%s 后面要跟数字（如 %s:12 或 %s:3.5+0.1）"
+                             % (at, head, head, head))
+        try:
+            idx = float(m.group(1))
+        except ValueError:
+            raise ValueError("cue at=%r：%s 的序号不是数字" % (at, head)) from None
+        if m.group(2):
+            try:
+                off = float(m.group(2))
+            except ValueError:
+                off = 0.0
+        beats = beat_data.get("beats") or []
+        if not beats:
+            raise ValueError("cue at=%r：节拍网格是空的（--stage beats 没测出拍）" % at)
+        if head == "bar":
+            if not beat_data.get("T"):
+                raise ValueError("cue at=%r：beat_data 缺 T，无法按小节定位" % at)
+            base = float(beat_data.get("t0") or 0.0) + float(idx) * 4.0 * float(beat_data["T"])
+            return round(base + off, 3)
+        i = int(idx)
+        neg = i < 0
+        i = i + len(beats) if neg else i
+        if i < 0 or i >= len(beats):
+            raise ValueError("cue at=%r：只有 %d 拍（%s:%s 越界）"
+                             % (at, len(beats), head, m.group(1)))
+        return round(float(beats[i]) + off, 3)
     # 词锚点：<id>:w<N>[+/-<offset>]
     if ":w" in s:
         head, _sep, tail = s.partition(":w")
@@ -1031,18 +1080,32 @@ def cue_time(at, scenes=None, total=None):
                           % (at, head, len(ws), num), flush=True)
                     return round(float(sc["start"]) + off, 3)
             raise ValueError("cue at=%r：找不到场景 %r（先跑 layout，或改用 abs:秒）" % (at, head))
-    # 形如 <id>[+-]<offset>
+    # 形如 <id>[+-]<offset>。id 可以含 "-"（schema 的 pattern 允许），所以不能按第一个
+    # +/- 字符切分——"shot-01" 会被切成 "shot"，"shot-01+0.2" 直接 float("-01+0.2") 抛错。
+    # 正确做法：按 scenes 里的**已知 id 做最长前缀**匹配，剩下的才当偏移。
+    if scenes:
+        hits = [str(sc.get("id")) for sc in scenes
+                if str(sc.get("id") or "") and s.startswith(str(sc.get("id")))]
+        if hits:
+            sid = max(hits, key=len)
+            rest = s[len(sid):]
+            try:
+                off = float(rest) if rest else 0.0
+            except ValueError:
+                raise ValueError("cue at=%r：场景 %r 之后的偏移 %r 不是数字"
+                                 % (at, sid, rest)) from None
+            for sc in scenes:
+                if str(sc.get("id")) == sid:
+                    return round(float(sc["start"]) + off, 3)
+        raise ValueError("cue at=%r：找不到场景（先跑 layout，或改用 abs:秒）；现有 id：%s"
+                         % (at, ", ".join(str(sc.get("id")) for sc in scenes[:8])))
+    # 没有 scenes（只解析 abs/词锚点）：保留旧的"按第一个 +/- 切"行为，报错更具体
     cut = len(s)
     for i, ch in enumerate(s):
         if ch in "+-" and i > 0:
             cut = i
             break
     sid = s[:cut]
-    off = float(s[cut:] or 0.0) if cut < len(s) else 0.0
-    if scenes:
-        for sc in scenes:
-            if str(sc.get("id")) == sid:
-                return round(float(sc["start"]) + off, 3)
     raise ValueError("cue at=%r：找不到场景 %r（先跑 layout，或改用 abs:秒）" % (at, sid))
 
 
@@ -1074,18 +1137,26 @@ class CueBus:
     浏览器引擎则由页面 window.getCues() 导出同 schema 的 JSON（CONTRACT.md §4.2）。
     """
 
-    def __init__(self, scenes=None, total=None):
+    def __init__(self, scenes=None, total=None, beat_data=None):
         self.scenes = scenes or []
         self.total = None if total is None else float(total)
+        # 节拍网格：给了才支持 beat:/bar: 锚点；不给时写这两种锚点会明确报错
+        # （不静默退化成 0 秒——那样音效会齐刷刷堆在片头，还很难看出原因）。
+        self.beat_data = beat_data or None
         self.items = []
         self._drop_warned = set()   # 已告警过的丢弃项：同一实例只报一次（见 resolved）
 
     # -- 登记 --
     def add(self, at, type, **params):
-        t = cue_time(at, self.scenes, self.total)
+        t = cue_time(at, self.scenes, self.total, beat_data=self.beat_data)
         kind = CUE_ALIASES.get(str(type), str(type))
         row = dict(params)
+        # at 落盘：它是这条 cue 的**声明锚点**（beat:12 / l03:w2 / abs:6.4）。
+        # G14 靠它区分"卡点锚点"与"旁白对齐锚点"——前者必须贴网格，后者本来就不该贴。
+        # 丢了 at 就只能拿 t 反推，而反推不出意图（同一个 t 可能是 beat:12，也可能是 abs:6.05）。
         row.update(t=round(t, 3), type=kind)
+        if "at" not in row:
+            row["at"] = str(at)
         if "src" not in row:
             row["src"] = "pil"
         self.items.append(row)

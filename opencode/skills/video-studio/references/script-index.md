@@ -1,14 +1,14 @@
-# 脚本资产索引（`SKILL.md` §10 的完整版）
+# 脚本资产索引（`SKILL.md` 脚本清单的完整版）
 
 > 长表从 `SKILL.md` 挪到这里：正文只保留"哪个脚本干什么"，参数细节与契约在这里，
 > 而**各自的 `--help` 永远比文档新**——两者不一致时以 `--help` 为准，并顺手改这一篇。
 
-约定：所有脚本都在技能目录里按路径直接调用，**不要拷进工程目录**（零拷贝，见 `SKILL.md` §1）。
-`<SKILL_DIR>` = 本技能所在目录（OpenCode 的全局技能目录 `~/.config/opencode/skills/video-studio`，见 `SKILL.md` §1）。
+约定：所有脚本都在技能目录里按路径直接调用，**不要拷进工程目录**（零拷贝，见 `SKILL.md` 的「五步上手」）。
+`<SKILL_DIR>` = 本技能所在目录（OpenCode 的全局技能目录 `~/.config/opencode/skills/video-studio`，见 `SKILL.md` 的「五步上手」）。
 `tools/`、`schemas/`、`assets/`、`scripts/` 都在它下面——下面的路径一律按 `<SKILL_DIR>` 展开。
 
 > **所有脚本都在技能目录里，直接按路径调用即可**（如 `python <SKILL_DIR>/scripts/propose.py`）。
-> 不需要拷到工程目录——主路径是零拷贝（§1）。
+> 不需要拷到工程目录——主路径是零拷贝（见「五步上手」）。
 
 | 文件 | 作用 |
 |---|---|
@@ -20,15 +20,18 @@
 | `scripts/grammar.py` | **场景语法**：按内容从 10 类构图里选 `type`，落 `work/storyboard.json`；`--help` 可查用法 |
 | `scripts/voicekit.py` | **旁白声线/语气计划**：裸 edge voice id + 实测响度补偿表 + 6 档 tone；`--list` 查音色表与语气档 |
 | `scripts/filmkit.py` | 生产内核：字体/字形自查/缓存排版/字幕安全区（读 `design.visual.subtitle`）/缓动/确定性随机/音频总线/**CueBus 提示点**/**立体声混音 mix_film**/TTS/时间轴/**hold 停留窗口**/FrameSink/合成/质检 |
-| `scripts/render.py` | 编排器：**14 个 stage**（`style`/`tts`/`layout`/`cues`/`score`/`sfx`/`audio`/`frames`/`mux`/`qa`/`stills`/`accept`/`explain`/`all`）、两种引擎（`--engine pil|web`）、分块并行（`--jobs`）、断点续跑（`--resume`）、母版预览（`stills`）、`--batch` 批量、`--preview N` 前 N 秒试片、`--run-id` 运行标签、`--vmaf full|sample|off`、`--no-preflight`。**`--scenes` 缺省 = 剧本同目录 `scenes.py` → 技能内置 `assets/scenes.py`** |
+| `scripts/render.py` | 编排器：**17 个 stage**（`style`/`tts`/`layout`/`beats`/`cues`/`score`/`sfx`/`audio`/`frames`/`mux`/`qa`/`stills`/`review`/`editlist`/`jianying`/`accept`/`explain`/`all`）、两种引擎（`--engine pil|web`）、分块并行（`--jobs`）、断点续跑（`--resume`）、母版预览（`stills`）、`--batch` 批量、`--preview N` 前 N 秒试片、`--run-id` 运行标签、`--vmaf full|sample|off`、`--no-preflight`。**`--scenes` 缺省 = 剧本同目录 `scenes.py` → 技能内置 `assets/scenes.py`** |
 | `scripts/gates.py` | **门禁账本**：pass / fail / skipped 三档、`out/QC-REPORT.md` 渲染、人工签核（绑内容指纹）、原子写 |
+| `<SKILL_DIR>/tools/asset_license.py` | **外部音频素材授权**：来源/授权/能否商用/是否署名；缺项即不可交付，可生成片尾 CREDITS 与台账 |
+| `<SKILL_DIR>/tools/refscan.py` | **参考片逆向**：scene 切点 + 逐镜时长/动幅/亮度/饱和 + `sheet.png` + `REVERSE.md` 三列表（手法 / 参考片实现 / 要不要抄） |
+| `<SKILL_DIR>/tools/audio_offset.py` | **音轨偏移实测**：交付 mp4 vs 混音母带做短时 RMS 包络互相关 + 抛物线插值，输出 `mux.audio_offset_ms` 建议值（测不出退 2，不瞎填） |
 | `scripts/stagewatch.py` | **阶段新鲜度**：每 stage 记录输入/输出指纹到 `work/manifest.json`；上游一改，下游报过时并给出最小重跑命令 |
 | `scripts/filmcheck.py` | **film.json 契约校验**：未知键提示「是不是想写 X」（以前静默忽略）、枚举与范围、跨字段（cue 引用的 id 必须存在）。`style` 键现在是 **inert 警告**（已废弃、不参与渲染），不会再误报「找不到 stylekit.py」 |
 | `scripts/layoutkit.py` | **画布/安全区单一真源**：横竖屏两套 profile（尺寸、正文区、字幕带、字号档）都在这里，scenes / filmkit / designkit 共用同一份定义（自检 #73 守住"只能有一个真源"） |
 | `scripts/critic.py` | **审美质检**：离线启发式 0-100 分（安全边距 / 明暗对比 / 色相分散 / 文字密度 / 重心平衡）+ `--vlm-cmd` 挂钩（prompt 走 stdin、stdout 收 JSON，本脚本不联网）。评 `proposals/rev*/<ID>/_sheet.png`；**不写 `proposal.json`**、不进 `--stage qa` 账本 |
 | `scripts/studio.py` | **薄门面**：`studio.py <子命令>` 转调 intake/propose/render/critic/check/lint/contract/explain；未知参数原样透传，退出码等于目标脚本 |
-| `scripts/selfcheck.py` | 回归自检：**105 条**针对真实缺陷的断言，不联网、约 10–25 秒出结论（可选模块缺失标 SKIP）。后半段的重点项：**59 逐 stage 可单独跑 / 60 brief 里的要求真的生效 / 61 字幕样式可定制（`visual.subtitle` 真的生效）/ 62 片内版式轮换（`layout_cycle`：换章即换骨架）/ 63 带约束的 brief 不会高概率采样失败 / 64 已移除 API 的 fail-closed（不许 NameError / 假绿 / 静默回落）/ 65 `design.audio` 的音量/音效参数真的落进 script / 66 片间去重台账（确认记账 / 提案避开 / 可关可查）/ 67 时长要求真的被接住（brief 里的「2 分钟 / 90 秒」→ duration_target：决定候选段落数 + 渲染对账，成片长度仍由实测旁白决定）/ 68 缩放取景的帧间稳定性（改回 NEAREST 直采立刻 fail）/ 69 ASR 掉分可定位（低召回必须给出 lost_top 与最差段落）/ 70 出片前问诊（固定 8 题，没答完首次提案必拦）/ 71 默认设计不画装饰细线（母题层/底纹/HUD 全关，按绘制调用断言）/ 72 前景不随镜头位移（1px 台阶回归）/ 91 hybrid 默认形态 / 92 素材预算与 F8 / 93 配色锚点与气质互斥（采样前点名）/ 94 场景代码进内容指纹 / 95 G7 字幕三态 / 96 G8 黑帧结构化 / 97 intake --check 只读 / 98 G13 版式冲突纯函数 / 99 场景文字采集 / 100 章节卡与要点列表不重叠 / 101 局部 stage 保留交付账本 / 102 schema required 与校验器一致 / 103 voice mode=wav / 104 persona 已移除 / 105 横屏越出 SAFE 钳回** |
-| `scripts/footage.py` | **素材线一条龙**（10 个 stage）：`probe/fetch/transcribe/locate/tts/edl/cut/mix/assemble/qa`；契约是 `footage.json`（`schemas/footage.schema.json`），画面治理走 `treatment`，门禁是 F1–F9；素材预算与 F8 见 footage.md §2.1 |
+| `scripts/selfcheck.py` | 回归自检：**116 条**针对真实缺陷的断言，不联网、约 10–25 秒出结论（可选模块缺失标 SKIP）。后半段的重点项：**59 逐 stage 可单独跑 / 60 brief 里的要求真的生效 / 61 字幕样式可定制（`visual.subtitle` 真的生效）/ 62 片内版式轮换（`layout_cycle`：换章即换骨架）/ 63 带约束的 brief 不会高概率采样失败 / 64 已移除 API 的 fail-closed（不许 NameError / 假绿 / 静默回落）/ 65 `design.audio` 的音量/音效参数真的落进 script / 66 片间去重台账（确认记账 / 提案避开 / 可关可查）/ 67 时长要求真的被接住（brief 里的「2 分钟 / 90 秒」→ duration_target：决定候选段落数 + 渲染对账，成片长度仍由实测旁白决定）/ 68 缩放取景的帧间稳定性（改回 NEAREST 直采立刻 fail）/ 69 ASR 掉分可定位（低召回必须给出 lost_top 与最差段落）/ 70 出片前问诊（固定 8 题，没答完首次提案必拦）/ 71 默认设计不画装饰细线（母题层/底纹/HUD 全关，按绘制调用断言）/ 72 前景不随镜头位移（1px 台阶回归）/ 91 hybrid 默认形态 / 92 素材预算与 F8 / 93 配色锚点与气质互斥（采样前点名）/ 94 场景代码进内容指纹 / 95 G7 字幕三态 / 96 G8 黑帧结构化 / 97 intake --check 只读 / 98 G13 版式冲突纯函数 / 99 场景文字采集 / 100 章节卡与要点列表不重叠 / 101 局部 stage 保留交付账本 / 102 schema required 与校验器一致 / 103 voice mode=wav / 104 persona 已移除 / 105 横屏越出 SAFE 钳回 / 106 验收帧与音轨偏移 / 107 卡点与动效 / 108 镜头卡与交接 / 109 render stage 函数完整 / 110 ffmpeg 解析优先级 / 111 画面字段陈旧闸 / 112 节拍网格绑 music.wav / 113 strict-gates 在 pil 下可过 / 114 process 构图不压盖 / 115 时长下限 G15 + 终检签核闸 / 116 评审任务单与手挑静帧分目录** |
+| `scripts/footage.py` | **素材线一条龙**（12 个 stage：`probe/fetch/transcribe/locate/tts/edl/cut/mix/assemble/qa` + `accept`/`explain`）；契约是 `footage.json`（`schemas/footage.schema.json`），画面治理走 `treatment`，门禁是 F1–F9；素材预算与 F8 见 footage.md §2.1 |
 | `scripts/footagekit.py` | 素材线核心 I：`load_footage`（结构硬错误）/ `probe_file` / `fetch_all`（yt-dlp + 直链）/ `transcribe` / `locate` / `build_treatment_filter`（crop→scale→pad→color→fps，切镜与抽帧共用一份，避免"预览和成片不一样"） |
 | `scripts/footageedit.py` | 素材线核心 II：`build_edl` / `check_edl`（越界与总长）/ `cut_shots`（按镜切 + 抽原声）/ `mix_tracks`（旁白 + 环境层 + 配乐，采样级叠加）/ `write_ass` + `assemble`（ASS 字幕按 PlayResY=1080 排版） |
 | `scripts/footageqa.py` | 素材线门禁 F1–F9：EDL 合法性 / 烧录字幕残留 / 水印残留 / 音画等长 / 溯源与署名 / 旁白主导 / 联系表与签核指纹 / 字幕排版（几何判定，不看"像不像字"） |
@@ -41,6 +44,13 @@
 | `scripts/scorekit.py` | **配乐合成原语**：和声/律动/吸气/自动电平/混音/响度测量/24-bit 落盘。它不提供曲风，只提供可复用的底层技术 |
 | `scripts/webengine.py` | **浏览器逐帧渲染**：Edge/Chromium + CDP 截图、分块并行、崩溃重开、cue 导出、文字质检 |
 | `scripts/qa_frames.py` | **帧级质检**：单帧闪烁/画面空窗/音画同步/亮度与响度曲线（JSON + PNG） |
+| `scripts/shotcards.py` | **镜头配方卡**：10 张按意图命名的参数组（构图/时长/字幕位/动效/音效+误用）；查卡、按意图检索、只填空值套用 |
+| `scripts/editlist.py` | **剪辑交接清单**：逐镜 in/out + 帧号 + 旁白 + 音效提示 -> `editlist.json` / `EDITLIST.md`（时间与成片逐帧一致） |
+| `scripts/jianying.py` | **剪映草稿导出**：秒->微秒整数、字号->画布高百分比；只挂干净画面+文本轨，缺 `pyJianYingDraft` 降级为 `draft_plan.json` |
+| `scripts/beatgrid.py` | **节拍网格**：三频段 STFT + onset + 自相关候选 + 等距最小二乘定 BPM/相位；产出 `beat_data.json`（拍/小节/命中/能量段落），纯 numpy |
+| `scripts/reviewkit.py` | **验收帧 + 音轨偏移**：每段 enter/settle 帧号算死写进 `timeline.review`；`mux.audio_offset_ms` 解析与总线平移（纯函数，无第三方依赖） |
+| `scripts/reviewpacket.py` | **独立终检评审包**：检查清单七组 22 条 + `packet.json` + `PACKET.md` 拼装（不抽帧不写盘，selfcheck 断言清单不许缩水） |
+| `scripts/reviewbrief.py` | **评审任务单**：`REVIEWER-BRIEF.md` 唯一真源（评审范围「联系表 + 4 张关键帧」/ 必须回答的 5 问 / 输出格式 / 15 分钟时限）。实测让评审者逐张看 40 帧会 40 分钟不返回，收敛后 15 分钟给结论 |
 | `assets/scenes.py` | **技能内置渲染器**（`--scenes` 的默认回退）：10 类构图绘制器 + `draw_frame` + **`cues()` 提示点钩子示范**，含缓存排版与预烘焙背景的正确写法。要改画面就把它拷成你自己的 `scenes.py` 再改，或直接参考它写 |
 | `assets/film.json` | **测试夹具**（跑通全链 / 金帧 / 门禁回归用，**不是给用户抄的模板**；里面没有 `style` 字段，外观由 `work/design.json` 决定） |
 | `assets/design_fixture.json` | **金帧基准设计**（像素回归绑它，不绑任何内置风格） |
@@ -67,3 +77,40 @@
 | `K.glyph_missing_chars / check_glyphs` | 缺字形自查（✓ × ↵ 会画成方块） |
 | `K.write_ass(...)` | 直接输出 ASS，头里声明 PlayResX/Y=1920/1080 |
 | `K.encode_quality(film, ref_img=...)` | 锐度比；参考帧必须来自场景函数，不能是成片抽帧 |
+
+## 附：SKILL.md 正文迁入（原 10 脚本资产）
+
+> 以下是 SKILL.md 瘦身时**原样迁移**的内容（为避免「精简即丢信息」，一字未改）；与本文上文重复处以上文细则为准。
+
+## 10. 脚本资产
+
+> 全部脚本都在技能目录里按路径调用，**不需要拷进工程目录**（零拷贝，见 §1）。
+> 这里只列"哪个脚本干什么"；逐脚本的参数、契约、坑位见 `references/script-index.md` 和各自的 `--help`。
+
+| 你要干的事 | 用哪个 |
+|---|---|
+| 出片前把 8 个问题问完（含制作方式与产线推荐；hybrid 形态用 `--hybrid-form {3,1}` 显式指定，默认 3） | `scripts/intake.py` |
+| 出候选 / 冻结设计 / 换方向重出 / 手改设计后 `--adopt` 重绑指纹 | `scripts/propose.py` |
+| 排轴 / 渲染 / 混音 / 质检 / 批量 / 断点续跑 | `scripts/render.py`（17 个 stage） |
+| 评候选静帧"好不好看"（离线打分 + 可选 VLM） | `scripts/critic.py` |
+| 记不住入口时 | `scripts/studio.py <子命令>`（薄门面） |
+| 设计 DSL / 预览 / 场景语法 / 声线 / 排版内核 | `designkit.py` `previewkit.py` `grammar.py` `voicekit.py` `filmkit.py` |
+| 配乐 / 音效 / 混音原语 | `musicgen.py` `sfxkit.py` `scorekit.py` |
+| 门禁账本 / 阶段新鲜度 / 契约 / 渲前预检 | `gates.py` `stagewatch.py` `filmcheck.py` `preflight.py` |
+| 帧级 / 全片 / ASR 质检 | `qa_frames.py` `qavmaf.py` `qaasr.py` |
+| 浏览器逐帧渲染 | `webengine.py` |
+| **素材剪辑一条龙**（下载/转写定位/切镜/混音/字幕/门禁） | `scripts/footage.py`（12 个 stage） |
+| 素材线核心：取材 / 剪辑 / 专属门禁（`footageqa.py` 的 F1–F9；`footagekit.source_budget` 素材预算） | `footagekit.py` `footageedit.py` `footageqa.py` |
+| **hybrid 形态 3 合成**（素材打底 + 小面积叠加 + 强制响度归一） | `scripts/compose.py` |
+| **hybrid 风格对齐**（素材画像 -> 图文段配色/画幅；素材本身不上色） | `scripts/matchstyle.py` |
+| 回归自检（116 条断言） | `selfcheck.py` |
+
+内置资产：`assets/scenes.py`（默认渲染器；要改画面就拷成自己的 `scenes.py`）、
+`assets/film.json`（测试夹具，不是模板）、`assets/design_fixture.json`（金帧基准）、
+`assets/voice_loudness.json`（响度补偿实测表）。
+
+技能自带工具（在 `<SKILL_DIR>/tools/`）：`estimate.py` 开渲前预演、`golden_frames.py` 金帧像素回归、
+`silhouette_qa.py` 剪影可区分（S13，离线检查，不进账本）、`audio_similarity.py` 音频相似度、
+`audio_offset.py` 音轨偏移实测、`asset_license.py` 外部素材授权台账、`refscan.py` 参考片逆向、
+`footage_selftest.py` 素材线自检、`matchstyle_selftest.py` hybrid 风格对齐自检、
+`scenes_hybrid_selftest.py` hybrid 模板渲染自检。

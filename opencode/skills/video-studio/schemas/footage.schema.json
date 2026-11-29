@@ -146,6 +146,32 @@
         "type": "number"
        }
       }
+     },
+     "treatment": {
+      "$ref": "#/$defs/sourceTreatment"
+     },
+     "clean": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "声明「这个源我核实过、确实没有烧录字幕/水印」。F2/F3 对**声明干净**的源记 pass（报告里写 declared_clean），对没声明也没给区间的源仍记 skipped。skipped 不等于通过——没有这个字段，干净素材就永远补不上这两条门禁。声明与实际矛盾（同时给了 burned_subs 区间）视为契约错误。",
+      "properties": {
+       "burned_subs": {
+        "type": "boolean",
+        "description": "true = 已核实无烧录字幕"
+       },
+       "watermark": {
+        "type": "boolean",
+        "description": "true = 已核实无水印"
+       },
+       "why": {
+        "type": "string",
+        "minLength": 1,
+        "description": "凭什么判断干净（例：自己渲染的分镜、原片无字幕轨）。F2/F3 会把它抄进报告。"
+       }
+      },
+      "required": [
+       "why"
+      ]
      }
     }
    }
@@ -168,6 +194,9 @@
     },
     "letterbox_color": {
      "type": "string"
+    },
+    "motion": {
+     "$ref": "#/$defs/motion"
     }
    }
   },
@@ -229,7 +258,14 @@
     "music_gain": {
      "type": "number",
      "minimum": 0,
-     "maximum": 1
+     "maximum": 1,
+     "description": "配乐总线增益；默认 0.05（0.10 会让 F6 的旁白/间隙 ≥12 dB 过不去，见 references/footage.md §5）"
+    },
+    "voice_duck_db": {
+     "type": "number",
+     "minimum": 0,
+     "maximum": 24,
+     "description": "旁白侧链深度（dB）：有人声时把配乐与环境层压低这么多；默认 6，0 = 关闭侧链"
     },
     "music_file": {
      "type": "string"
@@ -440,6 +476,82 @@
        }
       }
      }
+    }
+   }
+  }
+ },
+ "$defs": {
+  "motion": {
+   "oneOf": [
+    {
+     "type": "string",
+     "enum": [
+      "in",
+      "out",
+      "pan-left",
+      "pan-right",
+      "pan-up",
+      "pan-down",
+      "zoom-in",
+      "zoom-out"
+     ],
+     "description": "预设名：in/out 缓推缓拉，pan-* 平移。只对图片源生效。"
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "kind"
+     ],
+     "properties": {
+      "kind": {
+       "type": "string",
+       "enum": [
+        "in",
+        "out",
+        "pan-left",
+        "pan-right",
+        "pan-up",
+        "pan-down",
+        "zoom-in",
+        "zoom-out"
+       ]
+      },
+      "from": {
+       "type": "number",
+       "minimum": 1.0
+      },
+      "to": {
+       "type": "number",
+       "minimum": 1.0
+      }
+     },
+     "description": "静帧运动：from/to 是 zoom 倍数（>=1.0）。平移强制两端同 zoom。"
+    }
+   ],
+   "description": "图片源的运动。不写 = 静帧原样铺满（画面 3~7 秒完全不动，违反「每 3~6 秒要有视觉变化」）。只对 kind=image 或图片扩展名的源生效；视频源忽略。"
+  },
+  "sourceTreatment": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "单个源的画面治理覆盖：浅合并到全片 treatment 上（同名键覆盖）。真实素材是混分辨率的，同一套 crop 会把有的裁掉半张脸、有的留一圈黑边。",
+   "properties": {
+    "crop": {
+     "type": "string",
+     "pattern": "^\\d+:\\d+:\\d+:\\d+$"
+    },
+    "scale": {
+     "type": "string",
+     "pattern": "^\\d+:\\d+$"
+    },
+    "color": {
+     "type": "string"
+    },
+    "letterbox_color": {
+     "type": "string"
+    },
+    "motion": {
+     "$ref": "#/$defs/motion"
     }
    }
   }

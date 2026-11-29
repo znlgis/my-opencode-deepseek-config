@@ -636,10 +636,15 @@ def loudness_curve(audio_path, win=0.1) -> list[dict]:
     if win <= 0:
         raise ValueError("win 必须 > 0（当前 %s）" % win)
     n_win = max(1, int(round(win * AUDIO_SR)))
-    p = subprocess.run(
-        [_ffmpeg(), "-v", "error", "-nostdin", "-i", str(audio_path),
-         "-vn", "-sn", "-dn", "-f", "f32le", "-ac", "1", "-ar", str(AUDIO_SR), "pipe:1"],
-        capture_output=True)
+    # 必须给超时：坏音频/网络盘卡住时 ffmpeg 不退出，--stage qa 会永久挂住。
+    # 同文件其它探测都带 timeout，这里是唯一漏网的一处。
+    try:
+        p = subprocess.run(
+            [_ffmpeg(), "-v", "error", "-nostdin", "-i", str(audio_path),
+             "-vn", "-sn", "-dn", "-f", "f32le", "-ac", "1", "-ar", str(AUDIO_SR), "pipe:1"],
+            capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise ValueError("响度曲线解码超时（300s）：%s" % audio_path) from None
     if p.returncode != 0 or not p.stdout:
         raise ValueError("音频解码失败（%s）：%s"
                          % (audio_path, (p.stderr or b"").decode("utf-8", "replace")[-300:]))
@@ -729,7 +734,7 @@ def sync_check(cues, events, tol=SYNC_TOL) -> list[dict]:
       0. **cue 自带视觉锚点**：cue 里写了数值 visual_at / visual_t 时，
          直接拿它当"这条音效对应的画面时刻"自校验，不需要 events。
          这条是给 PIL 路线补的口子——pil 引擎没有 window.getEvents()，events 恒空，
-         没有这条口子 sync 检查在 PIL 路线**永远是空的**，但 SKILL.md §7 把"
+         没有这条口子 sync 检查在 PIL 路线**永远是空的**，但 references/frame-qa.md §2.5 把"
          dt ≤ 60 ms"写成通用门禁（文档承诺、代码没做到）。
          用法：scenes.py 的 cues() 钩子里返回
              {"at": "l03+0.35", "type": "impact", "visual_at": "abs:12.42"}
@@ -1110,7 +1115,7 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     require_sync：把"音画同步门禁没能执行"从 warning 升级为 error。
       默认 None = 读环境变量 QA_REQUIRE_SYNC（1/true/yes/on 时开启），便于不改进 render.py
       就整体开闸（render.py 的 st_qa 调的正是本函数）。
-      背景：SKILL.md §7 把"音画同步 dt ≤ 60 ms"写成通用门禁，但 --engine pil 时 cues.json
+      背景：references/frame-qa.md §2.5 把"音画同步 dt ≤ 60 ms"写成通用门禁，但 --engine pil 时 cues.json
       没有 events（只有 web 引擎导 getEvents），sync 恒为空却静默 PASS。
       两种修法配合使用：① cue 写 visual_at 锚点（pil 路线自校验）；② 开 require_sync 让
       "一条都没查"变成 FAIL 而不是静默通过。
@@ -1218,7 +1223,7 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
         errors.append(
             "音画同步门禁未执行（require_sync=开）：%d 条 cue 里没有一条能判定 dt"
             "（既没有 cue 自带的 visual_at 锚点，也没有同名 kind 的事件）。"
-            "SKILL.md §7 承诺了 dt ≤ %.0f ms，这条门禁必须真的在查。"
+            "references/frame-qa.md §2.5 承诺了 dt ≤ %.0f ms，这条门禁必须真的在查。"
             % (len(cues), SYNC_TOL * 1000.0))
     if expect_duration is not None:
         try:

@@ -643,7 +643,7 @@ def _web_entry(script):
 
 
 def _skill_web_template():
-    """技能自带的 web 模板页（skills/video-studio/assets/web/index.html）；找不到返回 ""。
+    """技能自带的 web 模板页（<SKILL_DIR>/assets/web/index.html）；找不到返回 ""。
 
     preflight.py 在 scripts/ 下，模板资产在兄弟目录 assets/web/。它的用途只有一句：
     engine=web 缺页面时告诉用户"模板在哪"，而不是自己拿模板当项目页面（render 不会用它）。

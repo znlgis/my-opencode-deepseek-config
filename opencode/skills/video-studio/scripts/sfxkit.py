@@ -3507,7 +3507,24 @@ def bench_long(dur: float = 389.0, budget: float = 8.0) -> int:
     return 0 if ok else 1
 
 
+
+def _setup_stdio():
+    """被管道/文件重定向时切 UTF-8（与 render.py / filmcheck.py 同一口径）。
+
+    Windows 控制台默认 cp936：日志一旦重定向进文件，下游按 UTF-8 读会整段乱码。
+    实测（2026-11 素材线出片）568s 的 --stage all 日志全部读不出来，只能靠 grep 猜结论——
+    而这正是"出了事故要复盘"和最需要日志的那一刻。交互式终端不动，避免改用户终端编码。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
 def main(argv=None) -> int:
+    _setup_stdio()
     import argparse
     ap = argparse.ArgumentParser(description="sfxkit — 物理建模程序化音效库")
     ap.add_argument("--selftest", action="store_true", help="跑自检")

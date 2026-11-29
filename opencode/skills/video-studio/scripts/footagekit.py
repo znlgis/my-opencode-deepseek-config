@@ -168,7 +168,11 @@ def probe_file(path):
         raise SystemExit("素材不可识别（ffprobe 读不出任何音视频流）：%s\n"
                          "  常见原因：下载得到错误页 / 文件被截断 / 0 字节。"
                          "先用 ffprobe 验真再重下" % p)
+    # 宽高单独提到顶层：F2/F3 判"没写 crop 时的可见区"要用它（源整帧），
+    # 埋在 video[0] 里调用方还得自己兼容各种结构。
+    v0 = vs[0] if vs else {}
     return {"path": str(p), "dur": round(dur, 3), "video": vs, "audio": aus,
+            "width": int(v0.get("w") or 0), "height": int(v0.get("h") or 0),
             "has_audio": bool(aus), "is_image": is_image,
             "is_audio_only": bool(aus) and not vs,
             "size": int(fmt.get("size") or 0)}
@@ -198,34 +202,133 @@ def probe_all(footage):
 # 3. 画面治理（treatment）
 # ============================================================================
 
-def suggest_treatment(info):
+def suggest_treatment(info, video=None):
     """给一份保守的治理建议：底部 12% 当字幕带、右上 20%x8% 当水印区。
 
     这只是**建议**，不自动生效：写进 footage.json 的 treatment 才算数。
     为什么不自动套：有些片的字幕在画面正中（舞台剧/访谈），
     自动裁底部反而把字幕切成两半——治理参数必须由人看一帧再定。
+
+    只在**真的需要治理**时才给建议（2026-11 实测的教训）：
+    56 个源全是 1920x1080、无烧字幕无台标，probe 照样给每个源打两行"裁顶部 86px 水印带、
+    底部 130px 字幕带" → 112 行纯噪声，还诱导人把裁切写进 footage.json（真写进去就是白裁）。
+    判据是尺寸/比例对不对得上输出画布：尺寸够且比例一致 = 默认无需治理。
     """
     if not info.get("video"):
-        return {"crop": None, "reason": "没有视频流，无需治理"}
+        return {"crop": None, "reason": "没有视频流，无需治理", "needs_crop": False}
     w = int(info["video"][0]["w"])
     h = int(info["video"][0]["h"])
+    if not w or not h:
+        return {"crop": None, "reason": "读不到源宽高，无法给治理建议", "needs_crop": False}
+    ow = int((video or {}).get("width") or 1920)
+    oh = int((video or {}).get("height") or 1080)
+    same_ratio = abs(w / float(h) - ow / float(oh)) <= 0.01 * (ow / float(oh))
+    big_enough = w >= ow * 0.9 and h >= oh * 0.9
+    if same_ratio and big_enough:
+        return {"crop": None, "needs_crop": False,
+                "reason": "源 %dx%d 与输出 %dx%d 同比例且尺寸够，无需裁切"
+                          % (w, h, ow, oh)}
     sub_top = int(h * 0.88)
     cut_bottom = h - sub_top
     cut_top = int(h * 0.08)
     keep_h = h - cut_top - cut_bottom
     keep_h -= keep_h % 2
+    if keep_h <= 0 or keep_h % 2:
+        keep_h = h
+        cut_top = 0
     wm = [int(w * 0.80), 0, w - int(w * 0.80), int(h * 0.08)]
+    why = ("源 %dx%d 与输出 %dx%d %s" % (w, h, ow, oh,
+                                      "比例不同" if not same_ratio else "尺寸不足"))
     return {"crop": "%d:%d:0:%d" % (w, keep_h, cut_top),
-            "reason": "建议裁掉顶部 %dpx（水印带）与底部 %dpx（字幕带），保留 %dx%d 画面区"
-                      % (cut_top, cut_bottom, w, keep_h),
+            "needs_crop": True,
+            "reason": "%s；若原片带烧录字幕/台标，可裁掉顶部 %dpx 与底部 %dpx，保留 %dx%d"
+                      % (why, cut_top, cut_bottom, w, keep_h),
             # 这两个声明值是要**粘进 footage.json** 的：F2/F3 用它们做几何判定，
             # 不依赖"画面看起来像不像有字幕"这种不可靠的图像指标。
+            # 注意：这是"如果真有字幕/水印，就在这个区间"，不是断言一定有。
             "burned_subs": {"y0": sub_top, "y1": h},
             "watermark": {"x": wm[0], "y": wm[1], "w": wm[2], "h": wm[3]},
             "assumed_sub_band": [0, sub_top, w, cut_bottom]}
 
 
-def build_treatment_filter(treatment, video):
+# 图片源的运动预设：静帧直接 -loop 1 铺满整镜 = 一张死图停 3~7 秒，
+# 违反"每 3~6 秒要有视觉变化"的审美准则。这里用 zoompan 给静帧加缓推/平移。
+# 只对**图片源**生效：视频源有自己的运动，再叠一层是画蛇添足。
+MOTION_KINDS = ("in", "out", "pan-left", "pan-right", "pan-up", "pan-down")
+
+
+def treatment_for(footage, src):
+    """单个源最终生效的 treatment = 全片 treatment 深合并 sources[].treatment。
+
+    为什么需要按源覆盖：全片一套 crop 假设所有素材分辨率/宽高比一致。真实素材是混的
+    （4:3 档案片 + 竖屏手机 + 2.39 宽银幕），同一套 crop 会把有的裁掉半张脸、有的留一圈黑边。
+    浅合并（dict 更新）足够：crop/scale/color/motion 都是平铺标量或字符串，不需要递归。
+    """
+    base = dict(footage.get("treatment") or {})
+    per = (src or {}).get("treatment") or {}
+    if not isinstance(per, dict):
+        raise SystemExit("sources[].treatment 必须是对象（收到 %r）" % (per,))
+    unknown = [k for k in per if k not in ("crop", "scale", "color", "letterbox_color", "motion")]
+    if unknown:
+        raise SystemExit("sources[].treatment 有未知字段 %s（允许：crop/scale/color/"
+                         "letterbox_color/motion）—— 写错的键不能静默失效" % unknown)
+    base.update(per)
+    return base
+
+
+def is_still(src):
+    """这个源是不是静帧（图片）。kind=image 或扩展名在 IMAGE_EXT 里都算。"""
+    if str((src or {}).get("kind") or "").lower() == "image":
+        return True
+    sfx = Path(str((src or {}).get("path") or "")).suffix.lower()
+    return sfx in IMAGE_EXT
+
+
+def _motion_params(motion):
+    """归一化 treatment.motion，返回 (kind, from, to) 或 None（不写 motion）。"""
+    if not motion:
+        return None
+    if isinstance(motion, str):
+        motion = {"kind": motion}
+    if not isinstance(motion, dict):
+        raise SystemExit("treatment.motion 必须是对象或预设名（收到 %r）" % (motion,))
+    kind = str(motion.get("kind") or "in").strip().lower()
+    if kind in ("zoom-in", "zoomin", "push-in"):
+        kind = "in"
+    elif kind in ("zoom-out", "zoomout", "pull-out"):
+        kind = "out"
+    if kind not in MOTION_KINDS:
+        raise SystemExit("treatment.motion.kind 只能是 %s（收到 %r）"
+                         % ("/".join(MOTION_KINDS), kind))
+    is_pan = kind.startswith("pan-")
+    # 默认取景：推镜 1.0->1.12；拉镜 1.12->1.0；平移两端同为 1.12（要留位移余量）
+    if is_pan:
+        d_from = d_to = 1.12
+    elif kind == "out":
+        d_from, d_to = 1.12, 1.0
+    else:
+        d_from, d_to = 1.0, 1.12
+    try:
+        z_from = float(motion["from"]) if motion.get("from") is not None else d_from
+        z_to = float(motion["to"]) if motion.get("to") is not None else d_to
+    except (TypeError, ValueError):
+        raise SystemExit("treatment.motion.from/to 必须是数字（收到 %r / %r）"
+                         % (motion.get("from"), motion.get("to"))) from None
+    if z_from < 1.0 or z_to < 1.0:
+        raise SystemExit("treatment.motion.from/to 必须 >= 1.0（1.0 = 原始取景；"
+                         "小于 1 会让画面露出边缘）：收到 %r / %r" % (z_from, z_to))
+    if kind in ("pan-left", "pan-right", "pan-up", "pan-down"):
+        # 平移必须留出位移余量：zoom=1.0 时 iw-iw/zoom=0，画面**一点都不动**（静默失效，
+        # 实测首末帧 0 像素差异）。所以平移给一个 1.12 的默认取景，并给 1.02 的硬下限；
+        # 两端同一个 zoom，避免"边平移边推镜"的晃动感。
+        if z_from <= 1.0 and z_to <= 1.0:
+            z_from = z_to = 1.12
+        z = max(1.02, z_from)
+        z_from = z_to = z
+    return kind, z_from, z_to
+
+
+def build_treatment_filter(treatment, video, motion=None, frames=None):
     """把 treatment 编译成 ffmpeg 滤镜串（切镜与抽帧共用同一份，避免"预览和成片不一样"）。
 
     treatment 字段（都可选，按顺序应用）：
@@ -234,6 +337,10 @@ def build_treatment_filter(treatment, video):
       letterbox "w:h:x:y:color"    补遮幅（默认 pad 到输出画布，颜色取 letterbox_color）
       color     "eq=..."           最后调色（统一不同素材的色差）
       fps       数字               帧率（默认取 video.fps）
+      motion    对象/预设名         仅静帧源：in/out/pan-*，from/to 是 zoom 倍数
+
+    motion 与 frames 必须成对出现：zoompan 的步长要按**本镜帧数**算，没有帧数就退化成
+    静态（宁可不动，也不要动错）。抽帧预览拿不到帧数，所以只对切镜生效。
     """
     vw = int(video.get("width") or 1920)
     vh = int(video.get("height") or 1080)
@@ -249,14 +356,64 @@ def build_treatment_filter(treatment, video):
         except ValueError:
             raise SystemExit("treatment.crop 四段都必须能转成数字（收到 %r）" % crop) from None
         chain.append("crop=" + crop)
+
+    # 静帧运动（只对图片源生效，由调用方传 motion + frames）：先把画面放大到 2x 画布再裁回，
+    # 留出推镜余量；zoompan 的 z/x/y 按**本镜帧数**线性推进，所以同一镜重渲一定同结果。
+    if motion and frames:
+        kind, z_from, z_to = _motion_params(motion)
+        n = max(2, int(frames))
+        span = max(1, n - 1)
+        if kind == "in":
+            zexpr = "%g+(%g)*on/%d" % (z_from, z_to - z_from, span)
+            xexpr, yexpr = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+        elif kind == "out":
+            zexpr = "%g+(%g)*on/%d" % (z_from, z_to - z_from, span)
+            xexpr, yexpr = "(iw-iw/zoom)/2", "(ih-ih/zoom)/2"
+        elif kind == "pan-right":
+            zexpr = "%g" % z_from
+            xexpr, yexpr = "(iw-iw/zoom)*on/%d" % span, "(ih-ih/zoom)/2"
+        elif kind == "pan-left":
+            zexpr = "%g" % z_from
+            xexpr = "(iw-iw/zoom)*(1-on/%d)" % span
+            yexpr = "(ih-ih/zoom)/2"
+        elif kind == "pan-down":
+            zexpr = "%g" % z_from
+            xexpr = "(iw-iw/zoom)/2"
+            yexpr = "(ih-ih/zoom)*on/%d" % span
+        else:                                   # pan-up
+            zexpr = "%g" % z_from
+            xexpr = "(iw-iw/zoom)/2"
+            yexpr = "(ih-ih/zoom)*(1-on/%d)" % span
+        ow, oh = vw * 2, vh * 2
+        chain.append("scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos"
+                     % (ow, oh))
+        chain.append("crop=%d:%d" % (ow, oh))
+        # d=1：每个输入帧出一帧，on 就是输出帧号；精确出 n 帧由调用方的 -frames:v 保证
+        chain.append("zoompan=z='%s':x='%s':y='%s':d=1:s=%dx%d:fps=%s"
+                     % (zexpr, xexpr, yexpr, vw, vh, fps))
+        color_eq = str(treatment.get("color") or "").strip()
+        if color_eq:
+            chain.append(color_eq)
+        chain.append("setsar=1")
+        chain.append("format=yuv420p")
+        return ",".join(chain)
+
     scale = str(treatment.get("scale") or "").strip()
+    # contain 标记：不写 crop 时改用 ffmpeg 的 force_original_aspect_ratio=decrease，
+    # 由 ffmpeg 按**素材原始宽高比**缩到能放进输出画布的最大尺寸，再居中 pad 补边。
+    # 以前这里在"没有 crop"时把缩放宽高算成输出画布本身的宽高，等于强行拉伸：
+    # 4:3 档案片、竖屏手机素材、2.39:1 宽银幕全被拉扁变形，而 docstring 承诺"不拉伸"。
+    # 用 ffmpeg 原语而不是自己算：源宽高不必传进来（调用方没有它），也不会有取整误差。
+    contain = False
     if not scale:
-        # 没有显式 scale 时：按宽度缩放到输出画布宽，高度由宽高比决定（不拉伸）
-        cw = int(float(crop.split(":")[0])) if crop else vw
-        chh = int(float(crop.split(":")[1])) if crop else vh
-        if cw and chh:
-            # 只按宽度等比缩，高度由 crop 的宽高比反推（不拉伸）。
-            scale = "%d:%d" % (vw, max(2, int(round(vw * chh / cw))))
+        if crop:
+            # 有 crop：取景窗宽高比已知，按宽度缩、高度由比例反推，不拉伸。
+            cw = int(float(crop.split(":")[0]))
+            chh = int(float(crop.split(":")[1]))
+            if cw and chh:
+                scale = "%d:%d" % (vw, max(2, int(round(vw * chh / cw))))
+        else:
+            contain = True
     if scale:
         try:
             sw, sh = [int(float(x)) for x in scale.split(":")[:2]]
@@ -270,9 +427,14 @@ def build_treatment_filter(treatment, video):
         if sh % 2:
             sh += 1
         chain.append("scale=%d:%d:flags=lanczos" % (sw, sh))
-        pad_y = max(0, (vh - sh) // 2)
         color = str(treatment.get("letterbox_color") or "0x0b0c0e")
-        chain.append("pad=%d:%d:0:%d:color=%s" % (vw, vh, pad_y, color))
+        chain.append("pad=%d:%d:0:%d:color=%s" % (vw, vh, max(0, (vh - sh) // 2), color))
+    elif contain:
+        # 不写 crop 也不写 scale：contain（等比放进画布）+ 居中补边，绝不拉伸。
+        color = str(treatment.get("letterbox_color") or "0x0b0c0e")
+        chain.append("scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos"
+                     % (vw, vh))
+        chain.append("pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=%s" % (vw, vh, color))
     color_eq = str(treatment.get("color") or "").strip()
     if color_eq:
         chain.append(color_eq)
