@@ -23,15 +23,15 @@
 
 | 项 | 当前值 | 最近核验 |
 | --- | --- | --- |
-| 运行时 CLI | `opencode-cli.exe` **2.4.0**（桌面版自带） | 2026-11-23 |
-| PATH 上的 `opencode` | **1.18.4**（WinGet 安装，v1，不要用） | 2026-11-23 |
-| superpowers pin | `#v7.0.2`（当前最新 tag） | 2026-11-23 |
-| DeepSeek 定价（USD / 1M，off-peak） | in 0.15 / out 0.60 / cache_read 0.003 / cache_write 0.15 | 2026-11-23 |
-| thinking 语义 | 默认**开**、effort 默认 `high`；思考模式忽略 `temperature` | 2026-11-23 |
-| 结构 | 1 模型 / 4 档 / 12 agents / 18 commands / 24 skills | 2026-11-23 |
-| 压缩窗口 | `limit.input` 131072 − `compaction.buffer` 16000 = 115,072 | 2026-11-23 |
+| 运行时 CLI | `opencode-cli.exe` **2.4.2**（桌面版自带） | 2026-11-29 |
+| PATH 上的 `opencode` | **1.18.4**（WinGet 安装，v1，不要用） | 2026-11-29 |
+| superpowers pin | `#v7.0.2`（当前最新 tag） | 2026-11-29 |
+| DeepSeek 定价（USD / 1M，off-peak） | in 0.15 / out 0.60 / cache_read 0.003 / cache_write 0.15 | 2026-11-29 |
+| thinking 语义 | 默认**开**、effort 默认 `high`；思考模式忽略 `temperature` | 2026-11-29 |
+| 结构 | 1 模型 / 4 档 / 12 agents / 18 commands / 24 skills | 2026-11-29 |
+| 压缩窗口 | `limit.input` 131072 − `compaction.buffer` 16000 = 115,072 | 2026-11-29 |
 
-桌面版已更新到 2.4.0，与配置 schema 同版；`update: notify` 保留，避免未来静默跨版本。若桌面版再次落后于目标版本，用独立 CLI 的 `--standalone debug config` / `debug agents` 校验同一份 `~/.config/opencode`（见 3.3）。
+桌面版已更新到 2.4.2。2.4.1/2.4.2 是补丁级：`packages/schema/src/config.ts` 与 `permission.ts` 与 2.4.0 逐字一致，`normalize.ts` / `provider.ts` / `variant.ts` 也未变（2026-11-29 用两 tag 的 raw 文件比对）；2.4.1 修复了 compaction 超过 `keep.tokens` 的保留问题，2.4.2 修复了 blanket deny 之后更窄 deny 仍向模型暴露工具的问题。`update: notify` 保留，避免未来静默跨版本。若桌面版再次落后于目标版本，用独立 CLI 的 `--standalone debug config` / `debug agents` 校验同一份 `~/.config/opencode`（见 3.3）。
 
 定价附注：peak 时段 = off-peak ×2（UTC 01–04 与 06–10 的周一至周五，不含中国法定节假日）；`cache_write` 无独立官方价，按 cache-miss 输入价映射。
 
@@ -55,8 +55,8 @@ $cli = "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.ex
 | 升级对象 | 读哪里 |
 | --- | --- |
 | CLI 行为 / 配置 schema | opencode 源码仓库 `anomalyco/opencode` 的 `packages/core/src/config/`，并对照 `& $cli debug config` 的实际输出 |
-| CLI 版本 / 发布说明 | 同仓库 GitHub 的 `/releases` 列表（**不要用 `/releases/latest`**，它仍指向 v1 线）；同时读 `Upgrade notes`，2.4.0 起权限动作、工具名与插件更新语义都有变化 |
-| v2.4.0 新键 / 权限动作 | `releases/tag/v2.4.0` 的 Upgrade notes、`packages/schema/src/config.ts`（`automations`、`update`）与 `packages/schema/src/permission.ts`（动作是开放字符串，`browser` 是新增动作）；对照 `debug config` 的实际 `info` |
+| CLI 版本 / 发布说明 | 同仓库 GitHub 的 `/releases` 列表（**不要用 `/releases/latest`**，它仍指向 v1 线）；同时读每个 tag 的 `Upgrade notes`，2.4.x 的权限动作、工具名与插件更新语义都有变化 |
+| v2.4.0 新键 / 权限动作 | `releases/tag/v2.4.0` 的 Upgrade notes、`packages/schema/src/config.ts`（`automations`、`update`）与 `packages/schema/src/permission.ts`（动作是开放字符串，`browser` 是新增动作）；2.4.1/2.4.2 未新增键（2026-11-29 比对）；对照 `debug config` 的实际 `info` |
 | v1 键的处理方式 | 同仓库 `packages/core/src/config/normalize.ts` 的 `unsupportedTopLevel`（丢弃并记诊断）与 legacy 键分支（逐键迁移后与原生键合并）；转换函数在 `packages/core/src/v1/config/migrate.ts` |
 | 模型合并语义 | 同仓库 `packages/core/src/provider.ts` 的 `mergeOverlay` |
 | 请求体如何上线路 | 同仓库 `packages/core/src/aisdk.ts`（`settings` → provider 选项）与 `packages/ai/src/protocols/openai-chat.ts`（选项 → 请求 body） |
@@ -91,8 +91,8 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 桌面版落后于目标版本时（例如目标版本刚发布、桌面版尚未更新），下载对应平台的 standalone 包，用**同一份** `~/.config/opencode` 校验目标版本：
 
 ```powershell
-& .\opencode.exe --version                         # 目标版本，例如 v2.4.0
-& .\opencode.exe --standalone debug config         # 2.4.0 loader 看到的配置（含新键）
+& .\opencode.exe --version                         # 目标版本，例如 v2.4.2
+& .\opencode.exe --standalone debug config         # 2.4.2 loader 看到的配置（含新键）
 & .\opencode.exe --standalone debug agents         # 12 个 Agent + 权限展开
 ```
 
@@ -134,7 +134,7 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 8. **带 `tools` 时必须回传历史 `reasoning_content`**，否则 API 返回 400；opencode 对所有 deepseek 模型强制回传（`openai-chat.ts` 的 `requireReasoning`），无需额外配置。
 9. **`write` 工具落盘带 UTF-8 BOM** —— 用作 commit message 前先剥掉，否则 subject 首字符是 U+FEFF。
 10. **技能名册是每轮常驻成本** —— 新增 skill 或加长 `description` 直接抬高每轮 token；不再使用的 skill 应当合并或删除。
-11. **`/releases/latest` 指错版本线** —— 2026-11-23 核对：`/releases` 顶部最新 v2 为 v2.4.0（2026-11-23 发布）；`/releases/latest` 仍指 v1 线（当前 v1.19.6，2026-11-17 发布）。判断版本只认 `/releases` 列表 + CLI `--version`，不要用 latest 重定向，也不要用 PATH 上的 1.18.4。
+11. **`/releases/latest` 指错版本线** —— 2026-11-29 核对：`/releases` 顶部最新 v2 为 v2.4.2（2026-11-26 发布）；`/releases/latest` 仍指 v1 线（当前 v1.19.6，2026-11-17 发布）。判断版本只认 `/releases` 列表 + CLI `--version`，不要用 latest 重定向，也不要用 PATH 上的 1.18.4。
 12. **插件 bump 的闸门不是字节一致** —— 要读目标 tag 的 release notes，并 diff `.opencode/plugins/superpowers.js` 在两个 tag 间的变化；该文件是整套 opencode 集成。v7.0.1→v7.0.2 为 +61/−39（BOOTSTRAP_MARKER、startsWith 守卫、钩子扩到 context/compaction/generate、裸 skill id），注入请求类型变化会改变 compaction payload（2026-11-09 核对）。v2.4.0 起只有浮动引用（`@latest`、版本范围、分支、`semver:`）会自动更新；**精确 tag / commit 仍只手动更新**——本仓库的 `#v7.0.2` 不受自动更新影响。
 13. **`max`/`ultra` 归一到 `max`，`medium`/`xhigh` 归一到 `high`** —— 上游模型有四个真实等级，`#max` 与 `#high` 有实质差别。
 14. **自建 id 为 `max` 的变体与内置 `deepseekChat` 的同名变体合并** —— `mergeOverlay` 是合并，不会多出一条。
@@ -156,7 +156,7 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 
 - [ ] `node scripts/validate-jsonc.js` 退出码 0（配置 + 12 个 agent frontmatter + 24 个 skill frontmatter + 权限放宽检查均无报错）
 - [ ] `node scripts/estimate-cost.js` 退出码 0，且输出成本估算（默认参数应约 $0.026）
-- [ ] `& $cli --version` 是目标版本（当前 2.4.0）
+- [ ] `& $cli --version` 是目标版本（当前 2.4.2）
 - [ ] `& $cli debug config` 输出中没有 unsupported / conflict 诊断；模型只有 `deepseek-flash` 四档（默认 / `#low` / `#high` / `#max`）
 - [ ] `& $cli debug agents` 列出 12 个自定义 Agent，模型引用全部可解析
 - [ ] `automations: false` 出现在 `debug config` 的 `info` 中；权限列表含 `browser: deny`
