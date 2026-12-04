@@ -89,6 +89,7 @@ import math
 import os
 import re
 import sys
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -435,6 +436,38 @@ _SUBTITLE_DEFAULTS = {
 _SUBTITLE_KEYS = tuple(_SUBTITLE_DEFAULTS.keys())
 _SUBTITLE_ALIGNS = ("center", "left")
 _FONT_FAMILIES_FOR_SUB = ("sans", "serif", "kai", "round")
+
+
+DARK_BG_LUMA = 0.18          # 深底判据：调色板 bg 的相对亮度（WCAG）低于它就是深色片
+
+
+def _pick_transition(transes, palette, pick):
+    """在候选里选转场；深色片把 wipe 剔掉（老工程不受影响，只约束新采样）。
+
+    为什么是采样阶段剔、不是校验阶段拦：wipe 是"一条硬边横扫过画面"，在浅底上
+    只是擦入，在深底上等于一连串高对比硬切——成片上被帧级门禁当成单帧闪烁，
+    而校验器此时只能报"设计不合规"，用户看到的是"设计被拒却不知道为什么"。
+    约束新产出比惩罚存量合理：已有 design.json 里的 wipe 仍然渲染，validate_design
+    只给 warning。
+
+    pick 由调用方传哈希下标（不是本函数自己哈希）：保持"每次采样结果可复现"。
+    """
+    cands = tuple(transes)
+    if cands and _bg_is_dark(palette):
+        kept = tuple(x for x in cands if str(x) != "wipe")
+        # brief 明说要 wipe、候选只剩它时不能返回空：宁可沿用显式约束，
+        # 由渲染侧照画（深底 wipe 的画面问题另有帧级门禁兜底）。
+        if kept:
+            cands = kept
+    return cands[pick % len(cands)]
+
+
+def _bg_is_dark(palette):
+    """底色相对亮度是否算深色片；取不到颜色时按"非深色"（保守：不额外剔除）。"""
+    try:
+        return ST.luminance(ST._color_of(palette["bg"], "visual.palette.bg")) < DARK_BG_LUMA
+    except Exception:                                         # noqa: BLE001
+        return False
 
 
 def subtitle_of(design):
@@ -1081,6 +1114,14 @@ def validate_design(design):
             _enum_of(tr["kind"], TRANSITIONS, "visual.transition.kind", bad)
         if "dur" in tr:
             _num(tr["dur"], "visual.transition.dur", bad, 0.0, 0.60)
+        # 深底 + wipe = 一条硬边横扫暗场，观感接近硬切，帧级门禁还会把它当单帧闪烁。
+        # 但这里**只 warn 不 error**：老工程已经用这个组合出了片，校验器一旦 fail-closed
+        # 就把它们全部作废（升级即"打不开旧工程"）。新采样由 _pick_transition 提前剔掉，
+        # 存量设计交给用户自己决定要不要改。
+        if str(tr.get("kind")) == "wipe" and _bg_is_dark(pal if isinstance(pal, dict) else {}):
+            warnings.warn("visual.transition.kind=wipe 配深色底（%r）：擦入边在暗场上像硬跳，"
+                          "成片帧级门禁可能报单帧闪烁；建议改用 dip/wash 或调亮 palette.bg"
+                          % (design.get("id"),), stacklevel=2)
 
     mo2 = vis.get("motion")
     if not isinstance(mo2, dict):
@@ -2145,8 +2186,10 @@ def _make_design(brief, index, seed, attempt, domain=None, unmatched=(), used_hu
     family = (hue, sat, val, dark)
     motifs = tuple(dom.get("motif") or _DEFAULT_MOTIFS)
     motif = motifs[(h("motif") + 3 * index) % len(motifs)]
+    # 转场**候选**在这里定、**选哪条**要等调色板求解之后：深底上 wipe 擦入边是硬跳，
+    # 采样阶段就该把它从候选里剔掉（见 palette 求完之后的过滤），而不是等校验器拦。
     transes = tuple(dom.get("transition") or TRANSITIONS)
-    trans = transes[(h("transition") + 5 * index) % len(transes)]
+    trans = None                    # 调色板求出来之后才选（需要底色亮度）
     number = NUMBERS[(h("number") + 3 * index) % len(NUMBERS)]
     moods = tuple(dom.get("mood") or MOODS)
     mood = moods[(h("mood") + 3 * index) % len(moods)]
@@ -2201,6 +2244,7 @@ def _make_design(brief, index, seed, attempt, domain=None, unmatched=(), used_hu
     # 标签必须用实际色相，否则卡片上印的 h 与画面颜色对不上。
     _pg = _solve_palette_retry(family, hue_shift, target_shift)
     palette, hue = _pg["palette"], _pg["family"][0]
+    trans = _pick_transition(transes, palette, h("transition") + 5 * index)
 
     density = _DENSITIES[(h("density") + index) % len(_DENSITIES)]
     # 动效不再四个参数各自随机：按 (energy, tone) 取一套配套口音，再在套内微抖。

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """footage_selftest.py — 素材剪辑生产线（footage 模式）的离线自检。
 
-跑法：python tools/footage_selftest.py [-v]
+跑法：python <SKILL_DIR>/tools/footage_selftest.py [-v]
 
 它自己造素材（PIL 画一张带"烧录字幕 + 右上水印"的合成画面），然后跑完整链路：
 
@@ -190,7 +190,10 @@ def gates(report):
 
 def main():
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        from stdio_setup import setup_stdio
+        setup_stdio()
     except Exception:                                        # noqa: BLE001
         pass
     print("footage 自检（离线；需要 ffmpeg + numpy + PIL）")

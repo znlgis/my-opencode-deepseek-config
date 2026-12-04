@@ -112,7 +112,7 @@ def build_audio(self, total=None, sr=SR, base_db=None, default_gain_db=0.0,
 | D1 | 人声段旁白/背景响度差 | **≥ 12 dB** | **18.2 dB** | 约 1.5 dB（配乐 -1.5、无侧链） |
 | D2 | 旁白处背景额外让位 | ≥ 4 dB | 6.0 dB | 0 |
 
-> 编号以 `tools/audio_similarity.py` 的输出为准（B 组有 B0 前置断言：空轨/全静音直接 FAIL，
+> 编号以 `<SKILL_DIR>/tools/audio_similarity.py` 的输出为准（B 组有 B0 前置断言：空轨/全静音直接 FAIL，
 > 不会让「两个空数组相等」把 B1/B3 骗成 PASS）。上表「实测」列会随实现与标定漂移，
 > **改完音频代码请重跑脚本以输出为准**，别照抄本表数字。
 > D 组守的是"旁白优先"：视频以旁白为主，BGM 与音效是可选层。`mix_film` 的
@@ -121,12 +121,14 @@ def build_audio(self, total=None, sr=SR, base_db=None, default_gain_db=0.0,
 
 另有硬性回归（任何一条红都不算完成）：
 
-> 下面每条路径都按 `<SKILL_DIR>`（本技能所在目录）写；`<SKILL_DIR>` 见 SKILL.md「五步上手」的定义。
+> 下面 1–5 的路径都按 **`<SKILL_DIR>`** 写（OpenCode 为 `~/.config/opencode/skills/video-studio`）；
+> 这些脚本留在技能目录执行，不用拷进工程目录。
 
-1. `python <SKILL_DIR>/scripts/selfcheck.py` 全 PASS（**116 条**）。
+1. `python <SKILL_DIR>/scripts/selfcheck.py` 全 PASS（**129 条**）。
 2. `python <SKILL_DIR>/scripts/musicgen.py --selftest` 全 PASS（26 项）。
 3. `python <SKILL_DIR>/scripts/sfxkit.py --selftest` 全 PASS（16 条）。
-4. 音效位置派生的逐样本可复现：`selfcheck.py` 守着这条（`sfx.content_seed=false` 时与 `seed_base + i` 同值）。
+4. `python <SKILL_DIR>/tools/audio_similarity.py --strict` 全 PASS（A/B/C/D 四组）。
+5. 音效位置派生的逐样本可复现：`selfcheck.py` 守着这条（`sfx.content_seed=false` 时与 `seed_base + i` 同值）。
 
 ## 6. 实现备注
 

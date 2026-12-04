@@ -41,26 +41,12 @@ HERE = Path(__file__).resolve().parent
 def _early_layout(argv=None):
     """在 import filmkit/previewkit **之前**把 --layout 落到环境变量。
 
-    为什么要在模块顶部做：scenes.py 写的是 `from filmkit import W, H`，而 filmkit 的 W/H
-    来自 layoutkit —— 值在导入那一刻就绑死了。等 argparse 解析完再设环境变量，此时画布
-    早就定了，`--layout portrait` 会静默失效（最坏的那种 bug：以为在出竖屏，实际是横屏）。
-    与 render.py 同一条纪律（那边是为了 `--stage frames`，这边是为了提案/校验）。
-
-    只认 `--layout X` 与 `--layout=X` 两种写法；别的参数一概不碰。
+    Thin wrapper：真正实现在 _bootstrap.early_layout（唯一一份，带白名单校验）。
+    这段以前抄了 4 份，其中三份没校验，非法值会灌进环境变量让 filmkit 在 import 期
+    抛 traceback，argparse 的 choices 报错永远到不了用户眼前。
     """
-    import os as _os, sys as _sys
-    args = list(_sys.argv[1:] if argv is None else argv)
-    want = ""
-    for i, tok in enumerate(args):
-        if tok == "--layout" and i + 1 < len(args):
-            want = args[i + 1]
-            break
-        if tok.startswith("--layout="):
-            want = tok.split("=", 1)[1]
-            break
-    if want:
-        _os.environ["VIDEO_STUDIO_LAYOUT"] = want
-
+    from _bootstrap import early_layout
+    return early_layout(argv)
 
 _early_layout()
 
@@ -81,6 +67,26 @@ SCENE_TYPES = ("hero", "statement", "list", "stat", "compare", "process",
 # 与 assets/scenes.py 的 _DRAWERS 键对齐，改一边必须改另一边。
 # （grammar.SCENE_TYPES 是同一组 10 个值，但那份顺序用于"平手取位"；这里只做成员校验，
 #  本元组的顺序只影响报错信息里的枚举列举，不影响判定。三处不要再各写一份新名单。）
+# statement 构图的大字容量：**单一真源在 assets/scenes.py**（_draw_statement 用 [:N] 硬截断）。
+# 这里从源码读那个常量，不在两边各写一份 —— 事故（2026-12-01）：29 段 statement 的 text
+# 超过 24 字被静默截尾，成片末尾缺字，而契约与门禁全绿。读不到（拷出来只带 filmcheck 时）
+# 退回 24 并在报告里记一条 warn，明说容量是猜的，别冒充查过。
+STATEMENT_MAX_CHARS = 24
+
+
+def _statement_cap():
+    """从 assets/scenes.py 源码读 STATEMENT_MAX_CHARS（不 import：那边依赖 PIL）。"""
+    src_path = HERE.parent / "assets" / "scenes.py"
+    try:
+        body = src_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return STATEMENT_MAX_CHARS, False
+    m = re.search(r"^STATEMENT_MAX_CHARS\s*=\s*(\d+)", body, re.M)
+    if not m:
+        return STATEMENT_MAX_CHARS, False
+    return int(m.group(1)), True
+
+
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
            "medium", "slow", "slower", "veryslow")
 MUSIC_MODES = ("score", "bed", "file", "off")
@@ -299,6 +305,9 @@ LINE_SPEC = {
         "kind": {"t": "str", "enum": KINDS},
         "text": {"t": "str", "nonempty": True},
         "sub": {"t": "str"},
+        # 卡片中部标签（3.3.1+）：不写则回退 sub（老剧本画面逐像素不变）。
+        # 写了 midcap，midcap 画中部、sub 仍走底部字幕带，同一句不会出现两遍。
+        "midcap": {"t": "str"},
         "big": {"t": "str"},
         "subtitle": {"t": "str"},
         "chapter": {"t": "str"},
@@ -695,6 +704,27 @@ def check_cross(script, script_path, rep, ctx):
         ids.append(lid)
     idset = set(ids)
 
+    # ---- 章节号必须单调（06 → 08 → 07 这种乱序在成片里就是编号跳号） ----
+    # 事故：为了让"顺带三条"排在收尾前，插行时把 chapter 写成 08 而收尾还是 07，
+    # 契约全绿、渲染也过（chapter 只用来分组），成片角标却是 06 → 08 → 07，
+    # 独立评审一眼看出"章节号乱序"。分组顺序是叙事结构，必须在写剧本时就拦住。
+    _chap_seen = []
+    for i, ln in enumerate(lines):
+        raw = str(ln.get("chapter") or "").strip()
+        if not raw:
+            continue
+        m = re.match(r"^\s*(\d+)", raw)
+        if not m:
+            continue                                    # 不带数字的章节标签不参与单调检查
+        _num = int(m.group(1))
+        if _chap_seen and _num < _chap_seen[-1][0]:
+            rep.warn("lines[%d].chapter" % i,
+                     "章节号倒退：%r（第 %d 段）出现在 %r（第 %d 段）之后 —— "
+                     "成片角标会跳号，观众会以为漏了一段；插行时记得把后面的章节号一起顺延"
+                     % (raw, _num, _chap_seen[-1][1], _chap_seen[-1][0]),
+                     "chapter_order")
+        _chap_seen.append((_num, i))
+
     # ---- lines[].persona 已废弃（voicekit 删掉了 PERSONA_IDS，voice_plan 对它直接 ValueError） ----
     # 本段以前从 voicekit 读枚举校验拼写；枚举删掉后辅助函数恒返回 None，整段**静默不查**——
     # 写 persona 的 film.json 契约全绿，到 TTS 阶段才崩。现在显式说清楚：写了就报错并给正确写法。
@@ -741,6 +771,45 @@ def check_cross(script, script_path, rep, ctx):
                     rep.warn("lines[%d].sides.%s.items" % (i, side),
                              "sides.%s 有 %d 条，但左右对比构图每侧只画前 3 条"
                              % (side, len(its)), "scene_capacity")
+
+    # ---- 构图容量 / 同句两现 / 原料缺失：渲染器会静默截断或静默退化 ----
+    # 这三类都是“跑得通、契约全绿、成片是错的”，而 qatext 只查框相交/越界，查不到“框内被裁”。
+    # 事故（2026-12-01 真实会话）：29 段 statement 的 text 超 24 字被 [:24] 截尾，观众看到断句；
+    # 另有 27 段 big 与 sub 同句，画面中部大字与底部字幕重复。前者的根因是绘制器容量，
+    # 后者的根因是两条字幕来源共用一个字段 —— 都要在写剧本时拦住，而不是出片后靠评审发现。
+    _cap, _cap_known = _statement_cap()
+    if not _cap_known:
+        rep.warn("$", "读不到 assets/scenes.py 的 STATEMENT_MAX_CHARS：statement 容量按档案值 %d 判，"
+                       "可能存在漂移" % STATEMENT_MAX_CHARS, "statement_cap_unknown")
+    for i, ln in enumerate(lines):
+        tname = str(ln.get("type") or "").strip()
+        # 只有显式声明才判：没写 type 的段由 grammar.py 现场打分，这里再猜一遍等于第二套真源。
+        if tname == "statement":
+            disp = str(ln.get("big") or ln.get("text") or "")
+            if len(disp) > _cap:
+                rep.err("lines[%d]" % i,
+                        "type=statement 的大字上限 %d 字（scenes.py 的 _draw_statement 会硬截断，"
+                        "成片末尾会缺字），当前 %d 字：%r。补一个 ≤%d 字的 big，"
+                        "或改用 list/chart 等能自动折行的构图"
+                        % (_cap, len(disp), disp[:20], _cap), "statement_too_long")
+        # big 与 sub 完全相同：绘制器会跳过中部大字、只在底部字幕带画一次（不是缺陷，
+        # 但作者以为有大字）。用 warn：它不产生错成片，只解释“为什么大字没出现”。
+        b_, s_ = ln.get("big"), ln.get("sub")
+        if isinstance(b_, str) and isinstance(s_, str) and b_.strip() and b_.strip() == s_.strip():
+            rep.warn("lines[%d]" % i,
+                     "big 与 sub 完全相同（%r）：绘制器会跳过中部大字、只在底部字幕带画一次。"
+                     "要两块都显示就给 big 换一句" % b_.strip()[:20], "dup_big_sub")
+        # 显式声明了需要原料的构图却缺原料：绘制器静默退回大字/封面，构图不是作者要的。
+        _need = {"stat": "stats", "chart": "series", "compare": "sides",
+                 "process": "steps", "quote": "quote"}
+        if tname in _need:
+            _fld = _need[tname]
+            _v = ln.get(_fld)
+            _has = (len(_v) if isinstance(_v, list) else bool(_v)) if _v is not None else 0
+            if not _has:
+                rep.err("lines[%d]" % i,
+                        "type=%s 需要 %s 字段，但这行没有（或为空）。绘制器会静默退回大字构图，"
+                        "你不会得到 %s 构图" % (tname, _fld, tname), "scene_payload_missing")
 
     # ---- video 块：只支持 16:9 横屏 + 下采样输出 ----
     # **不要在这里重写一遍规则**：允许列表 / 宽高比 / 上采样拒绝的权威实现在

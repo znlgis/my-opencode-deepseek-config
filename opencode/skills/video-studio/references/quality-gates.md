@@ -17,10 +17,10 @@ Agent 看不见画面、听不见声音，所以**验收必须脚本化 + 静帧
 > | G4 成片门禁（容器/时长/锐度/字幕/黑帧） | `G4` 容器 · `G5` 响度 · `G6` 锐度比 · `G7` 字幕条数 · `G8` 黑帧 | 账本把 G4 拆成 5 行 |
 > | G7 时间层门禁（闪烁/空窗/同步） | `G9` 帧级深检 | **同名不同义**：账本 G9 才是时间层 |
 > | G8 页面层门禁（web 文字重叠/出画） | web 引擎 qa_text 结果 | 只有 `--engine web` 才有 |
-> | — | `G10` 词级时间戳 · `G11` VMAF/SSIM · `G12` ASR 回读 · `G13` 版式文字冲突 · `G14` 卡点网格 · `R1` 独立终检评审包 | 详见 [delivery-gates.md](delivery-gates.md)、[word-timeline.md](word-timeline.md) 与 `SKILL.md` §7 |
+> | — | `G10` 词级时间戳 · `G11` VMAF/SSIM · `G12` ASR 回读 · `G13` 版式文字冲突 · `G14` 卡点网格 · `G15` 时长下限 · `R1` 独立终检评审包 | 详见 [delivery-gates.md](delivery-gates.md)、[word-timeline.md](word-timeline.md)、[frame-qa.md](frame-qa.md)（G13）与 `SKILL.md` §7 |
 > | — | `S13` 跨设计剪影可区分（**离线检查，不进账本**） | 不是账本 id：`tools/silhouette_qa.py` 渲合成剧本比设计骨架，由 CI 与 selfcheck 第 55 条守判据 |
 >
-> 一句话记法：**本页 G0–G8 是"查什么"，账本 G0 + G4–G13 是"哪一行判"**；`S13` 是离线检查编号，
+> 一句话记法：**本页 G0–G8 是"查什么"，账本 G0 + G4–G15（另 R1 独立终检）是"哪一行判"**；`S13` 是离线检查编号，
 > 永远不进账本（早期文档把剪影写成 G13，与账本 G13 版式文字冲突撞车，v2.7.3 起统一为 S13）。
 > 账本里**没有** `G1`/`G2`/`G3`：`G0` 之后直接从 `G4` 开始（容器），人工目检走 `signoff` 的 `stills` 闸，不进 gate matrix。
 
@@ -248,10 +248,10 @@ python webengine.py textqa ./web/index.html --step 0.2
 自检：python selfcheck.py -> PASS <实测条数> / FAIL 0 / SKIP 0
 ```
 
-`<实测条数>` 照 selfcheck.py 的真实输出填（当前 **116 条**），**不要抄示例里的旧数字**：
+`<实测条数>` 照 selfcheck.py 的真实输出填（当前 **129 条**），**不要抄示例里的旧数字**：
 这一行写死过两个过时值（先是 70、后来 85），而 selfcheck.CASES 早已不是那个数——
-死数字正是文档漂移的源头。总数口径的唯一真源是 `selfcheck.CASES`；本收编版没有第二个
-总数要同步（上游的 `tools/ci_check.py` 未搬入）。
+死数字正是文档漂移的源头。仓库里总数口径的唯一真源是 `selfcheck.CASES`；
+本收编版没有 CI 的文档总数门禁，改总数时以脚本实际输出为准。
 SKIP 必须写成 0 或逐项说明原因：SKIP != 通过。
 
 ## 附：SKILL.md 正文迁入（原 4 画质清单（这几项决定像不像专业片））
@@ -270,7 +270,7 @@ SKIP 必须写成 0 或逐项说明原因：SKIP != 通过。
 - **调色**：整片一个主色 + 一个强调色，别超过 4 个色相。
 - **音频**：母带 -16 LUFS / 真峰 ≤ -1 dBTP；旁白比间隙响 12 dB 以上；AAC 前留 1.4 dB 余量。
 
-**素材线 / hybrid 底片还要过 F8 与素材预算**（F1–F9 查素材治理与成片对齐，F8 量"画面够不够"；细则见 [references/footage.md](references/footage.md)）：
+**素材线 / hybrid 底片还要过 F8 与素材预算**（F1–F9 查素材治理与成片对齐，F8 量"画面够不够"；细则见 [references/footage.md](footage.md)）：
 
 - **素材预算**（`footagekit.source_budget`，按片长反算独立来源数）：
   `recommended = max(3, ceil(分钟数 × 3))`（推荐 **3 个独立来源/分钟**）、
@@ -319,7 +319,7 @@ SKIP 必须写成 0 或逐项说明原因：SKIP != 通过。
 >       字幕黑底白字不压正文，大字边距均匀，无空洞帧。
 > ```
 >
-> 总数别从示例里抄：发版前跑一遍把真实值填进去。真源是 `selfcheck.CASES`（当前 116 条断言）——
-> 本收编版只有这一份总数口径，没有第二处要同步（上游的 `tools/ci_check.py` 未搬入）。
+> 总数别从示例里抄：发版前跑一遍把真实值填进去。真源是 `selfcheck.CASES`（当前 129 条断言）；
+> 本收编版没有 `ci_check.py` 的自动比对，写文档时以脚本实际输出为准。
 
 > 自查口令：如果一条门禁从来没失败过，先确认它是不是根本测不到。

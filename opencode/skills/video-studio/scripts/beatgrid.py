@@ -274,8 +274,20 @@ def analyze_samples(x, sr=SR, *, fps=30, hop=HOP, bpm_hint=None, source=""):
 
     纯函数（除了 numpy），selfcheck 可以直接喂合成 click track 断言精度。
     """
+    # 采样率非法时不要抛裸异常：sr=0 是 ZeroDivisionError、sr=-1 是 numpy 的
+    # "must be non-negative"。本函数是文档声明的公开纯函数（selfcheck 直接喂合成信号），
+    # 与已有的 ok/why 失败路径保持同口径——给出可读原因，而不是栈回溯。
+    try:
+        sr_f = float(sr)
+    except (TypeError, ValueError):
+        sr_f = 0.0
+    if not (sr_f > 0) or not np.isfinite(sr_f):
+        return dict(version=1, source=source, sr=SR, fps=int(fps), bpm=0.0,
+                    t0=0.0, T=0.0, residualMs=0.0, confidence=0.0,
+                    beats=[], bars=[], hits=[], rms=np.zeros(0), sections=[], ok=False,
+                    why="采样率非法（sr=%r）：必须是正有限数" % (sr,))
     x = _mono(x)
-    x = _resample(x, sr, SR)
+    x = _resample(x, sr_f, SR)
     mag, freqs = _stft_mag(x, hop=hop)
     # 能量曲线与段落切分**不依赖节拍**：氛围乐/纯人声没有鼓点，但"哪里起来了"
     # 恰恰是这类片子唯一能拿到的结构信息。所以先算，两条失败路径都带上它。
@@ -313,40 +325,6 @@ def analyze_samples(x, sr=SR, *, fps=30, hop=HOP, bpm_hint=None, source=""):
                 beats=beats, bars=bars,
                 hits=classify_hits(mag, freqs, beats, hop=hop),
                 rms=rms, sections=sections, ok=True)
-
-
-def beat_at(data, n):
-    """第 n 拍（0 起）的绝对秒；越界返回 None。"""
-    beats = (data or {}).get("beats") or []
-    try:
-        i = int(n)
-    except (TypeError, ValueError):
-        return None
-    return float(beats[i]) if 0 <= i < len(beats) else None
-
-
-def bar_at(data, n):
-    """第 n 小节（0 起，可为小数：3.5 = 第 3 小节半）的绝对秒。"""
-    if not data:
-        return None
-    T = float(data.get("T") or 0.0)
-    t0 = float(data.get("t0") or 0.0)
-    if T <= 0:
-        return None
-    try:
-        return round(t0 + float(n) * 4.0 * T, 3)
-    except (TypeError, ValueError):
-        return None
-
-
-def nearest_beat(data, t):
-    """离 t 最近的拍（秒）与偏差（秒）。"""
-    beats = (data or {}).get("beats") or []
-    if not beats:
-        return None, None
-    arr = np.asarray(beats, dtype=np.float64)
-    i = int(np.argmin(np.abs(arr - float(t))))
-    return float(arr[i]), float(arr[i] - float(t))
 
 
 def analyze_file(path, *, fps=30, bpm_hint=None):

@@ -1550,7 +1550,10 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
                    y + i * lh + _entrance_y(th, p), size, "bold",
                    th["ink"], align, p, trk)
 
-    sub = scene.get("lead") or scene.get("sub") or ""
+    # midcap：卡片上的中部标签。缺省回退到 sub（老剧本零改动、画面逐像素不变）。
+    # 有 midcap 时底部字幕仍用 sub —— 这两处以前都取同一个 sub，于是在成片里
+    # 同一句短文案会在中部和底部各出现一次（独立评审把它列为"字幕带被标签占用"）。
+    sub = scene.get("midcap") or scene.get("lead") or scene.get("sub") or ""
     # 副标题与大字重复时不要画第二遍：模板片里 big 与 sub 都是"零素材，全代码生成"，
     # 照抄会让画面出现两行一样的字（实测踩到过）。
     if sub and (str(sub).strip() == str(big).strip()
@@ -1584,6 +1587,32 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
 
 # ---------------- 2) statement 金句（居中大字，无卡片） ----------------
 
+# statement 大字最多画几个字。为什么要有这个常量：_draw_statement 里原本是字面量
+# big[:24]，于是「门禁知道上限是 24」只能靠门禁自己再抄一遍 24——两边各写一个数，
+# 改了一边就悄悄错位（qatext 的「框内文字被裁」检测正是要拿它判上限）。
+# 渲染结果仍是 24 字：提取常量不改变任何像素。
+STATEMENT_MAX_CHARS = 24
+
+
+def display_cap(scene):
+    """scene 的大字最多显示几个字；返回 None = 本场景不做字数截断。
+
+    纯函数，只给门禁复用：qatext 用它判断「剧本里的字比画面上能出现的长」。
+    为什么不给 qatext 塞一个「上限 = 24」：statement 是唯一硬截断的构图，其余构图
+    （list/stat/quote…）按行折行、不丢字；把这条规则留在唯一知道它的渲染器旁边，
+    门禁就不会在换构图时误报。
+
+    与 _scene_type() 同一套映射：stat 没有 stats 时会回落到 _draw_statement，那条
+    路径同样会截断；这里按「类型声明的上限」给值，不给 stat 兜底——宁可少报，也不在
+    stat 上按 statement 的 24 字误判（误报会逼人去放宽门禁）。
+    """
+    t = str(scene.get("scene_type") or "").strip()
+    if not t:
+        kind = str(scene.get("kind") or "body")
+        t = {"hook": "hero", "outro": "outro", "quote": "quote",
+             "emphasis": "statement", "calm": "statement"}.get(kind, "list")
+    return STATEMENT_MAX_CHARS if t == "statement" else None
+
 def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     lang = _lang(plan, th)
     s_bg = _push_scale(th, t, dur)
@@ -1595,7 +1624,7 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     gap = _gap(th, lang)
     ph = _phase(scene)
 
-    big = str(scene.get("big") or scene.get("text") or "")[:24]
+    big = str(scene.get("big") or scene.get("text") or "")[:STATEMENT_MAX_CHARS]
     size = int(th["scale"]["display"][0] * 1.10)
     max_w = 1400.0 if var != 1 else 1180.0
     lines = _wrap(big, size, max_w, "bold", th)
@@ -1664,7 +1693,7 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
         d.line([v.x(x0), v.y(ul_y), v.x(x0 + ul_w), v.y(ul_y)],
                fill=_rgba(th["accent"], 170), width=_lw(3, lang))
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     if sub and (str(sub).strip() == str(big).strip()
                 or (len(str(sub)) >= 6 and str(sub).strip() in str(big).strip())):
         sub = ""                       # 与大字重复的落款不画（理由同 hero）
@@ -1742,7 +1771,7 @@ def _draw_list(scene, t, dur, tg, script, frame, plan, th):
                    y0 + i * lh, bsize, "bold", th["ink"], align, p1, trk)
     sub_bottom = y0 + len(lines) * lh
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     if sub:
         ssize = int(th["scale"]["body"][0])
         sy = max(sub_bottom + int(bsize * 0.30),
@@ -2684,8 +2713,11 @@ def _draw_stat_portrait(scene, t, dur, tg, script, frame, plan, th, stats):
         txt = (head + "  " + lbl) if head else lbl
         if not txt:
             continue
-        txt = _fit_size(txt, max_w, nsize, "reg", th, 18)
-        _draw_text(img, th, v, txt, W * 0.5, 1400.0 + j * step, nsize,
+        # _fit_size 返回的是**字号**，不是文本：早先这里写成 `txt = _fit_size(...)`，
+        # 竖屏数字卡的注脚行于是被画成一个整数（"28"），落定时把「1.00 未命中」整行顶掉。
+        # 横屏同位置用的是 tsize，从来没出过这个错。
+        nsize_fit = _fit_size(txt, max_w, nsize, "reg", th, 18)
+        _draw_text(img, th, v, txt, W * 0.5, 1400.0 + j * step, nsize_fit,
                    "reg", th["muted"], "center", pn)
 
     img = _apply_veil(img, th, lang, scene, t, s_bg)
@@ -2866,7 +2898,7 @@ def _draw_outro(scene, t, dur, tg, script, frame, plan, th):
                    size, "bold", th["ink"], "center", 0.02 + 0.98 * pa, trk)
     bottom = top + len(lines) * lh + _entrance_y(th, pa)
 
-    sub = scene.get("sub") or ""
+    sub = scene.get("midcap") or scene.get("sub") or ""
     # 与大字重复的副标题不画（同 hero：模板片 sub 与 big 是同一句）
     if sub and (str(sub).strip() == str(big).strip()
                 or (len(str(sub)) >= 6 and str(sub).strip() in str(big).strip())):

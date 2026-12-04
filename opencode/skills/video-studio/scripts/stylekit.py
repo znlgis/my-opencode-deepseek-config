@@ -100,13 +100,6 @@ def contrast(c1, c2):
     return (hi + 0.05) / (lo + 0.05)
 
 
-def midpoint(c1, c2):
-    """两色中点（渐变背景的中位亮度，作为文字对比度的参考底）。"""
-    return (int(round((c1[0] + c2[0]) / 2.0)),
-            int(round((c1[1] + c2[1]) / 2.0)),
-            int(round((c1[2] + c2[2]) / 2.0)))
-
-
 def _rgb(seq):
     t = tuple(int(v) for v in seq[:3])
     if len(t) != 3 or any(v < 0 or v > 255 for v in t):
@@ -607,10 +600,10 @@ def main(argv=None):
     ap.add_argument("--lint", action="store_true", help="（没有此能力）批量体检内置主题")
     ap.add_argument("--json", action="store_true", help="配合 --show 输出 JSON")
     a = ap.parse_args(argv)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:                                   # noqa: BLE001
-        pass
+    # stderr 也要切：_explain_removed 的中文全部走 stderr，而 Windows 管道默认 GBK。
+    # 唯一实现在 stdio_setup（它同时处理 stdout+stderr，且只在被重定向时切）。
+    from stdio_setup import setup_stdio
+    setup_stdio()
     if a.show or a.list or a.lint:
         _explain_removed("--list / --show / --lint")
         # 退出码 2：与 render.py 的「未知取值」口径一致（不是 1 的「跑失败」）。

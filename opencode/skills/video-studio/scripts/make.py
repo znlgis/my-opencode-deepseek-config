@@ -1,0 +1,940 @@
+# -*- coding: utf-8 -*-
+"""make.py — 一条命令推进整条产线（低 token 编排器）。
+
+为什么要有它
+------------
+这套技能的主链路有 6~8 个脚本、四百多个开关。模型每一步都要先读文档、拼命令行、
+再解析上百行日志——真正花在"做视频"上的 token 反而占少数。这个脚本把"下一步该干什么"
+交给确定性代码判断，每次只打印一条命令；auto 则把整条链跑完只回 5~10 行摘要。
+
+它不改任何现有脚本的行为：所有动作都是**转发**（intake / propose / render），
+失败时把子进程最后 20 行日志原样贴出来，不吞错、不重试、不猜。
+
+用法（都是相对当前工程目录，产出在 work/ 与 out/）
+    python <SKILL_DIR>/scripts/make.py next                  # 只读：现在到哪一步 + 只该跑的那条命令
+    python <SKILL_DIR>/scripts/make.py next --json           # 机读（给 agent 用，省一轮解析）
+    python <SKILL_DIR>/scripts/make.py new --title "一句话"   # 生成 film.json 骨架
+    python <SKILL_DIR>/scripts/make.py auto --brief "题材/时长/气质" [--candidate A] [--set topic:...]
+                                                             # 问诊→提案→确认→出片；缺输入就停
+    python <SKILL_DIR>/scripts/make.py verify                # 只跑质检，回 5 行结论
+    python <SKILL_DIR>/scripts/make.py fix                   # 只读：最小重跑命令
+    python <SKILL_DIR>/scripts/make.py report                # 只读：交付摘要（照抄 QC 报告数字）
+
+next 的状态：script → intake → propose → confirm → render → qa → review → done
+（repair = 成片与 QC 在但 work/ 缺 timeline，需先重建；done = 五道人工签核齐且指纹一致）
+
+设计约束
+--------
+1) **只读优先**：next / fix / report 绝不写盘（读不到就 SystemExit 级别地说明）。
+2) **不猜**：问诊没答完、提案没确认时直接停，打印唯一该做的那件事；不假装能跳过（铁律 2/3）。
+3) **输出预算**：每个子命令正常路径 ≤10 行。子进程日志全部落到 work/logs/make-*.log，
+   只在失败时贴尾巴——日志是给人排障的，不该每轮都灌进上下文。
+4) **零依赖**：只用标准库；Python 3.9 可运行（与仓库其他脚本同口径）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# --render-arg 的白名单：只放 render.py 的 argparse 真正认识的选项名。
+# 改 render.py 参数要同步这里——make 是"转发器"，它得能当场说清"render 不认识这个参数、
+# 它认识的有哪些"，而不是把拼错的参数丢过去让用户对着一段 argparse usage 猜错在哪。
+RENDER_ARG_ALLOW = frozenset((
+    "--scenes", "--strict-scenes", "--engine", "--jobs", "--plate", "--no-subs",
+    "--resume", "--frame-chunks", "--reset-segments", "--force-tts", "--force-music",
+    "--stills", "--gate", "--verdict", "--note", "--by", "--strict-gates",
+    "--strict-stale", "--allow-stale", "--no-gate", "--require-proposal",
+    "--llm-routing", "--llm-cache-min", "--llm-output-budget", "--no-cost",
+    "--qa-quick", "--no-asr", "--vmaf", "--no-preflight", "--deterministic", "--run-id",
+))
+
+# render.py 认识、但 make 不许透传的选项。
+# 前五个是**编排事实**（剧本/工作目录/成片路径/阶段/画布），由 make 从 film.json 与自身
+# 参数推出来，透传会打乱"一条命令跑完整条链"的语义；后两个会整体改变命令行为
+# （--batch 走批量清单、--preview 只出预览片），会让 make 算好的 --out/--work 失效。
+RENDER_ARG_BLOCKED = frozenset((
+    "--script", "--work", "--out", "--stage", "--layout", "--batch", "--preview",
+))
+
+
+def _render_arg_hint():
+    """拼错参数时贴出来的"能填什么"：按字母序，别让人滚屏找。"""
+    return ("  可透传的 render.py 参数（白名单，改 render.py 参数要同步 make.py 顶部）：\n    "
+            + " ".join(sorted(RENDER_ARG_ALLOW))
+            + "\n  只能直接传给 render.py 的（make 自己算，不透传）：\n    "
+            + " ".join(sorted(RENDER_ARG_BLOCKED)))
+
+
+def _split_render_args(argv):
+    """把 --render-arg 从 argv 里摘出来，展开成 render.py 的参数 token 列表。
+
+    为什么必须在 argparse **之前**手工摘：`--render-arg --bogus` 里 --bogus 以 "-" 开头，
+    argparse 会把它当成"下一个选项"而不是 --render-arg 的值，报"expected one argument"——
+    用户看到的是命令行语法错误，永远看不到我们准备的白名单。先扫一遍再校验，
+    才能兑现"拼错直接报错并列出允许列表"这条承诺。
+    """
+    rest, raw = [], []
+    i = 0
+    while i < len(argv):
+        cur = argv[i]
+        if cur == "--render-arg":
+            if i + 1 >= len(argv):
+                raise SystemExit("[render-arg] --render-arg 后面缺值（例如 --render-arg=--resume）\n"
+                                 + _render_arg_hint())
+            raw.append(argv[i + 1])
+            i += 2
+            continue
+        if cur.startswith("--render-arg="):
+            raw.append(cur.split("=", 1)[1])
+            i += 1
+            continue
+        rest.append(cur)
+        i += 1
+    return rest, _expand_render_args(raw)
+
+
+def _expand_render_args(values):
+    """校验并展开 --render-arg 的值：一个值可以写多个参数（"--vmaf sample --no-asr"）。
+
+    按 shell 引号规则切（shlex）而不是按空格切：stills 这类值里可能带空格/逗号，
+    简单 split 会把一个参数拆坏。负数（--llm-cache-min -1）以 "-" 开头但不是选项名，
+    必须当值放过，否则每一步带负数的透传都会被误判成"不认识这个参数"。
+    """
+    out = []
+    for raw in values:
+        _raw = str(raw)
+        if os.name == "nt":
+            # Windows 上反斜杠是**路径分隔符**，不是转义符；posix 模式的 shlex 会把
+            # C:\x\r.json 吞成 C:xr.json（实测），于是 --llm-routing/--stills 这类
+            # 带路径的透传会静默传到别的地方去。先把反斜杠加倍，让 posix 切分"还回"一个。
+            _raw = _raw.replace("\\", "\\\\")
+        try:
+            tokens = shlex.split(_raw)
+        except ValueError as e:
+            raise SystemExit("[render-arg] 引号不配对，切不开 %r：%s" % (raw, e)) from e
+        if not tokens:
+            raise SystemExit("[render-arg] --render-arg 的值是空的\n" + _render_arg_hint())
+        pending = None
+        for tk in tokens:
+            if tk.startswith("-") and not re.match(r"^-\d", tk):
+                flag = tk.split("=", 1)[0]
+                if flag in RENDER_ARG_BLOCKED:
+                    raise SystemExit(
+                        "[render-arg] %s 由 make 自己决定，不能透传（要单独用就直调 render.py）\n%s"
+                        % (flag, _render_arg_hint()))
+                if flag not in RENDER_ARG_ALLOW:
+                    raise SystemExit("[render-arg] render.py 不认识参数 %r\n%s"
+                                     % (flag, _render_arg_hint()))
+                pending = flag
+            elif pending is None:
+                raise SystemExit("[render-arg] %r 前面没有选项名（值必须跟在参数后面）\n%s"
+                                 % (tk, _render_arg_hint()))
+            out.append(tk)
+    return out
+
+
+def _render_extra(a):
+    """--render-arg 展开后的参数（缺省空）。单独抽出来，两个子命令用同一份。"""
+    return list(getattr(a, "render_args", None) or [])
+
+
+def _setup_stdio():
+    """管道/重定向时固定 UTF-8，避免 Windows 下中文日志乱码（与 render/selfcheck 同口径）。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
+def _script(name):
+    return os.path.join(HERE, name)
+
+
+def _env():
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _run(name, args, log_name, tail=20, work="work", write_log=True):
+    """跑一个技能脚本；返回 (rc, 末尾日志, 全量输出)。
+
+    work: 日志落到 <work>/logs（跟 --work 走；以前写死 cwd/work，--work 指别处时日志
+    会散落在当前目录，和"工程目录只有一个 film.json"的承诺打架）。
+    write_log: 只读命令（next/fix/report）传 False——它们承诺不写盘。
+    """
+    log_dir = os.path.join(work, "logs")
+    log_path = os.path.join(log_dir, log_name + ".log")
+    if write_log:
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+        except OSError:
+            pass
+    cmd = [sys.executable, _script(name)] + [str(a) for a in args]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=_env())
+        out, err, rc = p.stdout or "", p.stderr or "", p.returncode
+    except OSError as e:
+        return 127, "启动 %s 失败：%s" % (name, e), ""
+    text = (out + ("\n" if out and err else "") + err)
+    if write_log:
+        try:
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("$ %s\n%s\n[exit=%d %.1fs]\n" % (" ".join(cmd), text, rc, time.time() - t0))
+        except OSError:
+            pass
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return rc, "\n".join(lines[-tail:]), text
+
+
+def _json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _first_json(text):
+    """从任意输出里抠出**第一段完整 JSON**（pretty-printed 多行也算）。
+
+    以前只认"整行就是一个 {...}"，于是 intake.py --questions --json（indent=1 输出多行）
+    永远解析失败，把"还没问诊"错报成"[intake --questions] 失败（退出码 0）"。
+    """
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _end = dec.raw_decode(text[i:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, (dict, list)):
+            return obj
+    return None
+
+
+# ---------------------------------------------------------------- 状态判定
+def _proposal_state(work):
+    """复用 propose.proposal_state（唯一真源）；import 失败时退到文件级粗判。"""
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import propose as PP                                # noqa: PLC0415
+        return PP.proposal_state(work)
+    except Exception:                                       # noqa: BLE001
+        d = _json(os.path.join(work, "proposal.json")) or {}
+        if not d:
+            return "absent", "没有 work/proposal.json"
+        if str(d.get("status")) != "confirmed":
+            return "draft", "rev%s 还没确认" % d.get("rev")
+        if not os.path.exists(os.path.join(work, "design.json")):
+            return "stale", "confirmed 但缺 work/design.json"
+        return "confirmed", "已确认（粗判：不校验设计指纹）"
+
+
+def _intake_state(work):
+    """返回 (status, brief)：status ∈ absent / partial / ready / finalized。"""
+    d = _json(os.path.join(work, "intake.json"))
+    if not isinstance(d, dict):
+        return "absent", ""
+    answers = d.get("answers") if isinstance(d.get("answers"), dict) else {}
+    # 三种来源按可信度取：intake.py 自己算的 missing（最准）> 顶层 questions 契约 >
+    # 什么都没写但 status=draft（说明没答完，具体差哪题让它自己报）。
+    need = [str(x) for x in (d.get("missing") or []) if str(x).strip()]
+    if not need:
+        qs = d.get("questions") if isinstance(d.get("questions"), list) else []
+        need = [q.get("id") for q in qs if q.get("required") and q.get("id") not in answers]
+    if not need and str(d.get("status") or "") == "draft":
+        need = ["（见 intake.py --show）"]
+    brief = ""
+    try:
+        with open(os.path.join(work, "intake.brief.txt"), encoding="utf-8") as fh:
+            brief = fh.read().strip()
+    except OSError:
+        brief = ""
+    if need:
+        return "partial", "还差 %d 题：%s" % (len(need), "、".join(str(x) for x in need[:6]))
+    if not brief:
+        return "ready", "答完了，还没 --finalize"
+    return "finalized", brief
+
+
+def _signed_ids(work):
+    """已签核（verdict=approved 且内容指纹一致）的闸 id 集合。
+
+    只读 work/signoff.json 与 work/gates.json：不做签核、不改文件。
+    内容指纹对不上 = 内容改过、旧签核失效（与 gates.signoff_state 同口径）。
+    """
+    d = _json(os.path.join(work, "signoff.json"))
+    if not isinstance(d, dict):
+        return set()
+    signed = d.get("signed") if isinstance(d.get("signed"), dict) else {}
+    g = _json(os.path.join(work, "gates.json"))
+    cur = str((g or {}).get("contentHash") or "") if isinstance(g, dict) else ""
+    out = set()
+    for gid, rec in signed.items():
+        if not isinstance(rec, dict) or str(rec.get("verdict")) != "approved":
+            continue
+        rec_hash = str(rec.get("contentHash") or "")
+        if rec_hash and cur and rec_hash == cur:
+            out.add(str(gid))
+    return out
+
+
+def _signoff_summary(work):
+    """返回 (已签数, 应签闸 id 列表)。闸清单与 gates.GATE_ORDER 同源，避免两处漂移。"""
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import gates as GT                                # noqa: PLC0415
+        order = tuple(GT.GATE_ORDER)
+    except Exception:                                     # noqa: BLE001
+        order = ("style", "stills", "facts", "review", "release")
+    signed = _signed_ids(work)
+    return len([g for g in order if g in signed]), list(order)
+
+
+def _has(path):
+    return os.path.exists(path)
+
+
+def _state(film="film.json", work="work", out=""):
+    """给 next/fix 用的一行判定：返回 dict(step, why, cmd, detail)。"""
+    if not _has(film):
+        return dict(step="script", why="没有 %s（工程里唯一需要手写的文件）" % film,
+                    cmd='python <SKILL_DIR>/scripts/make.py new --title "一句话说清这条片子"',
+                    detail="骨架生成后，把 lines[].text（口语旁白）/ sub（字幕）/ kind 填成真内容")
+    film_data = _json(film)
+    if not isinstance(film_data, dict) or not (film_data.get("lines") or []):
+        return dict(step="script", why="%s 读不出或没有 lines" % film,
+                    cmd='python <SKILL_DIR>/scripts/make.py new --title "..." --force',
+                    detail="按 film.json 契约重写；字段解释见 references/script-index.md")
+    st, idesc = _intake_state(work)
+    if st in ("absent", "partial", "ready"):
+        # 注意：这里**不能**把 idesc 当 --brief 拼进命令。idesc 是诊断文本（"还差 2 题" /
+        # "答完了，还没 --finalize"），照抄会把这句话写进 answers.topic（实测会把正确答案改掉）。
+        if st == "ready":
+            return dict(step="intake", why=idesc,
+                        cmd="python <SKILL_DIR>/scripts/make.py auto --brief \"<一句话题材>\"",
+                        detail="答案齐了：直接 auto --brief 会用推荐项补选项题并出方案；"
+                               "想改成手工 brief 就先跑 intake.py --work %s --finalize" % work)
+        if st == "partial":
+            return dict(step="intake", why=idesc,
+                        cmd="python <SKILL_DIR>/scripts/make.py auto --brief \"<一句话题材>\" "
+                            "--set topic:... （缺的题它会用推荐项补）",
+                        detail="已经答过的题不会丢；先看看还缺什么：intake.py --work %s --show" % work)
+        return dict(step="intake",
+                    why=idesc or "还没问诊（8 题一次问完；铁律 2：没答完不能提案）",
+                    cmd="python <SKILL_DIR>/scripts/make.py auto --brief \"题材，时长，气质\"",
+                    detail="不确定就加 --set topic:... 直接写答案；--json-questions 可拿到题目清单")
+    pst, pdetail = _proposal_state(work)
+    if pst in ("draft", "broken") and _proposal_candidates(work):
+        first = _proposal_candidates(work)[0]
+        return dict(step="confirm", why=pdetail,
+                    cmd="python <SKILL_DIR>/scripts/make.py auto --candidate %s" % first,
+                    detail="先看 work/proposals/rev1/_compare.png；换一个就改 --candidate（候选：%s）"
+                           % " / ".join(_proposal_candidates(work)[:6]))
+    if pst in ("absent", "draft", "broken", "stale"):
+        return dict(step="propose", why=pdetail,
+                    cmd='python <SKILL_DIR>/scripts/make.py auto --brief "%s"' % (idesc or "题材")[:80],
+                    detail="出候选后亲眼看 work/proposals/rev1/_compare.png，再 --candidate <id> 确认")
+    out_path = out or os.path.join("out", "film.mp4")
+    qc = os.path.join(os.path.dirname(out_path), "QC-REPORT.md")
+    # 先看**成片**，再看 timeline：成片在而 work/ 被清掉是常见情形（换机、清理磁盘），
+    # 以前只按 timeline 判断会说"还没出片"，让人把已经交付过的片子重渲一遍。
+    if not _has(out_path):
+        return dict(step="render", why="设计已确认，还没出片",
+                    cmd="python <SKILL_DIR>/scripts/make.py auto",
+                    detail="或分步：render.py --stage all --out %s" % out_path)
+    if not _has(qc):
+        detail = "出片后必须跑质检；skipped 不等于通过"
+        if not _has(os.path.join(work, "timeline.json")):
+            detail += "。注意 work/ 里没有 timeline.json：qa 需要它，verify 报错就先 --stage layout 重建"
+        return dict(step="qa", why="成片在，但还没有交付凭据 %s" % qc,
+                    cmd="python <SKILL_DIR>/scripts/make.py verify",
+                    detail=detail)
+    if not _has(os.path.join(work, "timeline.json")):
+        # 成片与 QC 都在，但 work/ 被清理过：review / accept 都要 timeline，先重建它。
+        # 直接推 review 会让人对着一条必挂的命令重试。
+        return dict(step="repair", why="成片与 QC 报告都在，但 work/ 里缺 timeline.json（review/签核要用）",
+                    cmd="python <SKILL_DIR>/scripts/render.py --stage tts,layout",
+                    detail="重建 timeline 后再跑 make.py verify --review；不想重渲画面就别动 out/")
+    n_sign, gates = _signoff_summary(work)
+    if n_sign >= len(gates):
+        return dict(step="done", why="成片、QC 报告与 %d 道人工签核都齐了" % n_sign,
+                    cmd="python <SKILL_DIR>/scripts/make.py report",
+                    detail="要改内容就重跑；改了任何内容指纹，旧签核会自动失效")
+    missing = [g for g in gates if g not in _signed_ids(work)]
+    return dict(step="review", why="成片与 QC 报告都在，人工签核 %d/%d 道" % (n_sign, len(gates)),
+                cmd="python <SKILL_DIR>/scripts/make.py verify --review",
+                detail="派干净上下文评审 work/review/PACKET.md，然后逐道签核："
+                       + " / ".join(missing[:5]))
+
+
+def _paths(a):
+    film = a.script
+    work = a.work
+    out = a.out or os.path.join("out", "film.mp4")
+    return film, work, out
+
+
+def _layout_of(film, work="work"):
+    """从 film.json / 已冻结的 design 推断画布：宽<高 = 竖屏，需要 --layout portrait。
+
+    不写 design 也能判断：film.json 的 video 块就是最终交付尺寸。默认 ""（横屏）。
+    """
+    d = _json(film)
+    video = (d or {}).get("video") if isinstance(d, dict) else None
+    if isinstance(video, dict):
+        try:
+            w = float(video.get("width") or 0)
+            h = float(video.get("height") or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        if w and h:
+            return "portrait" if h > w else "landscape"
+    return ""
+
+
+def _intake_mode(work):
+    """问诊落的产线（mode.resolved：draw / footage / hybrid）。读不到返回 ""。"""
+    d = _json(os.path.join(work, "intake.json"))
+    if not isinstance(d, dict):
+        return ""
+    m = d.get("mode")
+    if isinstance(m, dict):
+        return str(m.get("resolved") or "").strip().lower()
+    return ""
+
+
+# ---------------------------------------------------------------- 子命令
+def cmd_next(a):
+    info = _state(a.script, a.work, a.out)
+    if a.json:
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+    print("next: %s —— %s" % (info["step"], info["why"]))
+    print("  " + info["cmd"])
+    if info.get("detail"):
+        print("  " + info["detail"])
+    return 0
+
+
+def cmd_new(a):
+    if _has(a.script) and not a.force:
+        print("已存在 %s（要覆盖加 --force）" % a.script)
+        return 2
+    n = max(1, int(a.lines))
+    lines = []
+    for i in range(n):
+        kind = "hook" if i == 0 else ("outro" if i == n - 1 else "body")
+        chap = "%02d · %s" % (i + 1, "开场" if i == 0 else ("收尾" if i == n - 1 else "正文"))
+        lines.append({"id": "l%02d" % (i + 1), "kind": kind, "chapter": chap,
+                      "text": "TODO 这一句的口语旁白（12~40 字，会被 TTS 读出来）",
+                      "sub": "TODO 上屏字幕（≤14 字）"})
+    data = {"title": a.title.strip() or "未命名", "lines": lines}
+    parent = os.path.dirname(os.path.abspath(a.script))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(a.script, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    print("已写 %s（%d 段）。下一步：把 text/sub/kind 换成真内容，再跑 make.py next" % (a.script, n))
+    return 0
+
+
+def _gate_summary(text, work="work", out=""):
+    """从 render 日志 / QC 报告里抠出"门禁汇总 + 失败项 + 没执行项"。
+
+    不解析就只剩一大段日志。三个来源各有分工：
+      * counts：render stdout 的"门禁汇总：pass N · fail N · skipped N"（一行汇总）；
+      * fails：stdout 里 `- [Gx] ...` 行（--strict-gates 时才有逐条列表）；
+      * skips：**默认没有逐条列表**（stdout 只给一句"有 N 项没执行"），
+        所以优先读同一次运行的 QC-REPORT.md 表格（"| 门禁 | ... | **skipped** |"），
+        并且必须与 counts 的指纹/数量对得上；对不上就明说"明细不可用"，绝不猜。
+    """
+    m = re.search(r"门禁汇总：pass (\d+) · fail (\d+) · skipped (\d+)", text)
+    counts = m.groups() if m else None
+    fails = [ln.strip()[2:].strip() for ln in text.splitlines()
+             if ln.strip().startswith("- [") and "本次**没有执行**" not in ln]
+    skips = []
+    want = int(counts[2]) if counts else 0
+    if want <= 0:
+        return counts, fails, skips
+    qc = ""
+    if out:
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md"),
+                      encoding="utf-8") as fh:
+                qc = fh.read()
+        except OSError:
+            qc = ""
+    # 只读「门禁矩阵」那一节的表格：报告后半部分的「人工签核」表也有一堆 skipped 行，
+    # 但它们已汇总进 signoff 一行，重复计入会变成"说 3 项却列出 8 项"。
+    in_matrix = False
+    for ln in qc.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            in_matrix = "门禁矩阵" in s
+            continue
+        if not in_matrix or not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) >= 4 and cells[2].replace("*", "") == "skipped":
+            gid = cells[0].replace("**", "").replace("`", "").strip()
+            if gid and gid not in skips:
+                skips.append(gid)
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("- [") and "本次**没有执行**" in s:
+            gid = s[2:].split("：")[0].replace("**", "").strip()
+            if gid and gid not in skips:
+                skips.append(gid)
+    if len(skips) > want:
+        # QC 报告里 skipped 行还包含"门禁矩阵"下方的签核分项（style/stills/…），
+        # 它们已汇总在 signoff 一行里；按汇总数截断，避免"说 3 项、列 8 项"。
+        dropped = len(skips) - want
+        skips = skips[:want]
+        skips.append("另有 %d 项未逐条列出（见 QC-REPORT.md）" % dropped)
+    elif len(skips) < want:
+        skips.append("另有 %d 项未逐条列出（见 QC-REPORT.md）" % (want - len(skips)))
+    return counts, fails, skips
+
+
+def _note(a, msg):
+    """人类可读的进度提示：--json 时走 stderr，避免污染机读 stdout。"""
+    if getattr(a, "json", False):
+        sys.stderr.write(msg + "\n")
+    else:
+        print(msg)
+
+
+def _fail(step, rc, tail, log_name):
+    print("[%s] 失败（退出码 %d）。日志：work/logs/%s.log" % (step, rc, log_name))
+    print(tail)
+    return 1
+
+
+def _ensure_intake(a, brief):
+    """把问诊推到 finalized。
+
+    两条路径分开，别混：
+      - 有 --set / --brief：直接写答案（--brief 只填 topic，其余选项题用 --defaults 补齐，
+        并在输出里明写"用推荐项补齐了 N 项"——这是显式调用 auto 的语义，不是静默替用户决定）。
+      - 一条答案都没有：打印题目（--json-questions 时给 JSON）并返回 2，让调用方去问用户。
+    注意 --questions 在 intake.py 里是**提前返回**的分支，跟 --set 一起传不会写盘，
+    这正是第一版的坑。
+    """
+    st, detail = _intake_state(a.work)
+    if st == "finalized":
+        return 0, detail
+    sets = list(a.sets or [])
+    if not sets and brief:
+        sets = ["topic:" + brief]
+    if not sets:
+        args = ["--work", a.work, "--questions"]
+        if a.json_questions or a.json:
+            args.append("--json")
+        rc, tail, out = _run("intake.py", args, "intake-questions", work=a.work)
+        q = _first_json(out)
+        if isinstance(q, dict) and q.get("questions"):
+            need = [x.get("id") for x in q["questions"] if x.get("required")]
+            if a.json:
+                # --json 的契约是 stdout 只有 JSON：人类可读提示一律走 stderr。
+                sys.stderr.write("[intake] 先问用户这几题（一次问完）：%s\n"
+                                 % "、".join(str(x) for x in need))
+                print(json.dumps(dict(ok=False, need="intake", questions=q.get("questions"),
+                                      why="还没回答问诊（8 题一次问完）",
+                                      cmd="make.py auto --brief \"<一句话>\""),
+                                 ensure_ascii=False))
+            else:
+                print("[intake] 先问用户这几题（一次问完）：%s" % "、".join(str(x) for x in need))
+                print('  python <SKILL_DIR>/scripts/make.py auto --brief "<一句话>" '
+                      '--set topic:<答案> [--set duration:30s ...]')
+                if a.json_questions:
+                    print(json.dumps(q, ensure_ascii=False))
+            return 2, ""
+        if rc == 0:
+            # rc==0 却解析不出题目：说明 intake 的输出格式变了，不能当成"跑失败"去重试。
+            print("[intake] 还没问答完，但题目解析失败（intake.py 的输出格式变了？）。"
+                  "先跑：python <SKILL_DIR>/scripts/intake.py --work %s --questions" % a.work)
+            return 2, ""
+        return _fail("intake --questions", rc, tail, "intake-questions"), ""
+    if not any(str(s).startswith("topic:") for s in sets) and brief:
+        sets = ["topic:" + brief] + list(sets)
+    args = ["--work", a.work]
+    for s in sets:
+        args += ["--set", s]
+    # 用户已经通过 --set 明确给了答案；**没给的选项题**用推荐项补齐（输出会明写补了几项）。
+    # 以前只在"恰好只给 topic"时补，于是 `--set duration:at_least_1m` 这种会给答案但漏其他题的
+    # 调用会停在"还缺 mode/tone/voice/music"——多一轮往返，正是这个脚本要消灭的东西。
+    args.append("--defaults")
+    rc, tail, out = _run("intake.py", args, "intake", work=a.work)
+    if rc != 0:
+        return _fail("intake --set", rc, tail, "intake"), ""
+    rc, tail, out = _run("intake.py", ["--work", a.work, "--finalize"], "intake-finalize", work=a.work)
+    if rc == 2:
+        # 还缺必答题：把缺的题名点出来（这是"要用户回答"，不是错误）
+        m = re.search(r"还没答完（\d+）：([^\n]+)", out)
+        print("[intake] 还缺必答题：%s" % (m.group(1) if m else "见日志"))
+        print('  python <SKILL_DIR>/scripts/make.py auto --brief "<一句话>" '
+              '--set topic:<答案> [--set duration:30s ...]')
+        return 2, ""
+    if rc != 0:
+        return _fail("intake --finalize", rc, tail, "intake-finalize"), ""
+    st, detail = _intake_state(a.work)
+    if st != "finalized":
+        print("[intake] 还没答完：%s" % detail)
+        return 2, ""
+    return 0, detail
+
+
+def _proposal_candidates(work):
+    d = _json(os.path.join(work, "proposal.json")) or {}
+    ids = []
+    for c in (d.get("candidates") or []):
+        cid = c.get("id") or c.get("label")
+        if cid and str(cid) not in ids:
+            ids.append(str(cid))
+    return ids
+
+
+def _ensure_proposal(a, brief):
+    pst, pdetail = _proposal_state(a.work)
+    if pst == "confirmed":
+        return 0
+    if pst in ("draft", "broken"):
+        if not a.candidate:
+            ids = _proposal_candidates(a.work)
+            first = (ids or ["A"])[0]
+            if a.json:
+                print(json.dumps(dict(ok=False, need="confirm", why=pdetail,
+                                      candidates=ids[:6],
+                                      cmd="make.py auto --candidate " + first),
+                                 ensure_ascii=False))
+                return 2
+            print("[propose] %s。挑一个（看完 work/proposals/rev1/_compare.png）：" % pdetail)
+            print("  python <SKILL_DIR>/scripts/make.py auto --candidate " + first)
+            if ids:
+                print("  候选：" + " / ".join(ids[:6]))
+            return 2
+        # 必须带 --script：propose.py 按它算 scriptHash。不带的话它按 cwd 的 film.json 算，
+        # --script 指向别处时"剧本改了"的 stale 保护会静默失效（实测 scriptHash 被清空）。
+        rc, tail, out = _run("propose.py", ["--work", a.work, "--script", a.script,
+                                            "--confirm", "--candidate", a.candidate],
+                             "propose-confirm", work=a.work)
+        if rc != 0:
+            return _fail("propose --confirm", rc, tail, "propose-confirm")
+        # --json 的契约是 stdout 只有 JSON：进度类提示走 stderr。
+        _note(a, "[propose] 已确认候选 %s，设计冻结到 work/design.json" % a.candidate)
+        return 0
+    args = ["--work", a.work, "--script", a.script, "--brief", brief or a.brief or "未命名"]
+    # 竖屏：propose 起渲静帧也要 --layout portrait，否则 film.json 的 1080x1920 与横屏画布冲突。
+    if _layout_of(a.script) == "portrait":
+        args += ["--layout", "portrait"]
+    if a.seed:
+        args += ["--seed", str(a.seed)]
+    rc, tail, out = _run("propose.py", args, "propose", work=a.work)
+    if rc != 0:
+        return _fail("propose", rc, tail, "propose")
+    ids = _proposal_candidates(a.work)
+    first = ids[0] if ids else "A"
+    if a.json:
+        print(json.dumps(dict(ok=False, need="confirm", candidates=ids[:6],
+                              cmd="make.py auto --candidate " + first,
+                              compare="work/proposals/rev1/_compare.png"),
+                         ensure_ascii=False))
+        return 2
+    print("[propose] 候选已出（work/proposals/rev1/_compare.png）。挑一个再确认：")
+    print("  python <SKILL_DIR>/scripts/make.py auto --candidate " + first)
+    return 2
+
+
+def cmd_auto(a):
+    if a.full and getattr(a, "qa_quick", False):
+        raise SystemExit("[auto] --full 与 --qa-quick 冲突：一个要交付档完整 QA，一个要跳过"
+                         " VMAF/ASR，只能选一个（默认就是快速档，不需要 --qa-quick）")
+    film, work, out = _paths(a)
+    info = _state(film, work, out)
+    if info["step"] == "script":
+        if a.json:
+            print(json.dumps(dict(ok=False, need="script", why=info["why"], cmd=info["cmd"]),
+                             ensure_ascii=False))
+        else:
+            print("[make] 先写剧本：" + info["why"])
+            print("  " + info["cmd"])
+        return 2
+    # 问诊说走素材线 / hybrid 时，别把用户骗进画线（propose→render）。
+    # 这里只**转发**到对应的现成脚本，不改它们的语义。
+    mode = _intake_mode(work)
+    if mode in ("footage", "hybrid") and _intake_state(work)[0] == "finalized":
+        tool = "footage.py" if mode == "footage" else "hybrid.py"
+        cmd = ("python <SKILL_DIR>/scripts/%s --work %s " % (tool, work)
+               + ("--footage footage.json " if mode == "footage" else "--script " + film + " ")
+               + "--out " + out + " --stage all")
+        msg = dict(ok=False, need=mode, why="问诊选的产线是 %s，不是零素材线" % mode,
+                   cmd=cmd, detail="素材线契约见 references/footage.md 与 references/hybrid-overlay.md")
+        if a.json:
+            print(json.dumps(msg, ensure_ascii=False))
+        else:
+            print("[make] 问诊选的产线是 %s —— 这条线不走 propose/render：" % mode)
+            print("  " + cmd)
+            print("  " + msg["detail"])
+        return 2
+    brief = a.brief
+    st, b = _intake_state(work)
+    if st == "finalized" and not brief:
+        brief = b
+    if st != "finalized":
+        rc, brief2 = _ensure_intake(a, brief)
+        if rc:
+            return rc
+        brief = brief2 or brief
+    rc = _ensure_proposal(a, brief)
+    if rc:
+        return rc
+    out_dir = os.path.dirname(os.path.abspath(out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    args = ["--script", film, "--work", work, "--out", out, "--stage", "all"]
+    # 竖屏片必须显式 --layout portrait（filmkit 会校验 16:9/9:16），从 film.json 的 video 块推。
+    if _layout_of(film) == "portrait":
+        args += ["--layout", "portrait"]
+    # 默认快速档：迭代期跑全量 VMAF(≈130-180s)+ASR(≈40s) 是最大的单笔等待，而这两项
+    # 只有"交付前"才有意义。交付凭据要求完整 QA 时加 --full（或之后 verify --strict）。
+    quick = not a.full
+    if quick:
+        args += ["--qa-quick", "--vmaf", "off"]
+    # 并行度：单进程渲一万帧是每改一句话都要等的那笔开销，把它接出来（render.py 本来就有）。
+    if int(getattr(a, "jobs", 0) or 0) > 0:
+        args += ["--jobs", str(int(a.jobs))]
+    # 透传放在**最后**：argparse 后出现的值覆盖前面的，所以用户手写的 --render-arg
+    # 能盖掉上面的默认档（例如 --render-arg=--vmaf=sample 做半量 VMAF 试跑）。
+    # 编排参数（--script/--work/--out/--stage/--layout）不在白名单里，盖不掉。
+    args += _render_extra(a)
+    t0 = time.time()
+    rc, tail, text = _run("render.py", args, "render-all", tail=40, work=work)
+    if rc != 0:
+        counts, fails, skips = _gate_summary(text, work, out)
+        if a.json:
+            print(json.dumps(dict(ok=False, stage="render", rc=rc, gates=counts,
+                                  fails=fails, log="work/logs/render-all.log"),
+                             ensure_ascii=False))
+            return 1
+        print("[render] 失败（退出码 %d，用时 %.0fs）。日志：work/logs/render-all.log"
+              % (rc, time.time() - t0))
+        for f in fails[:8]:
+            print("  - " + f)
+        if not fails:
+            print(tail)
+        return 1
+    counts, fails, skips = _gate_summary(text, work, out)
+    if a.json:
+        print(json.dumps(dict(ok=True, out=out, seconds=round(time.time() - t0, 1),
+                              gates=counts, skipped=skips,
+                              report=os.path.join(os.path.dirname(os.path.abspath(out)),
+                                                  "QC-REPORT.md")),
+                         ensure_ascii=False))
+        return 0
+    print("[render] 成片：%s（用时 %.0fs%s）"
+          % (out, time.time() - t0, "，快速档：跳过了 VMAF/ASR" if quick else ""))
+    if counts:
+        print("  门禁：pass %s · fail %s · skipped %s" % counts)
+    if skips:
+        print("  没执行（不等于通过）：" + " / ".join(skips[:6]))
+    qc = os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md")
+    if _has(qc):
+        print("  交付凭据：" + qc)
+    if quick:
+        print("  交付前必跑：python <SKILL_DIR>/scripts/make.py verify --strict --full-qa"
+              "（补 VMAF/ASR，skipped 也算失败）")
+    else:
+        print("  下一步：python <SKILL_DIR>/scripts/make.py verify")
+    return 0
+
+
+def cmd_verify(a):
+    if a.full_qa and getattr(a, "qa_quick", False):
+        raise SystemExit("[verify] --full-qa 与 --qa-quick 冲突：一个要补跑 VMAF/ASR，一个要跳过，"
+                         "只能选一个")
+    film, work, out = _paths(a)
+    if not _has(out):
+        print("没有 %s：先出片（make.py auto）" % out)
+        return 2
+    if a.review:
+        rc, tail, text = _run("render.py", ["--script", film, "--work", work,
+                                           "--out", out, "--stage", "review"], "review")
+        if rc != 0:
+            return _fail("review", rc, tail, "review")
+        print("[review] 评审包已出：work/review/PACKET.md（派干净上下文评审者，15 分钟内给结论）")
+        n, gates = _signoff_summary(work)
+        missing = [g for g in gates if g not in _signed_ids(work)]
+        print("  人工签核 %d/%d：%s" % (n, len(gates), "、".join(gates)))
+        if missing:
+            print("  还差：" + " / ".join(missing))
+            print("  逐道签：python <SKILL_DIR>/scripts/render.py --script %s --work %s "
+                  "--stage accept --gate <名字>" % (film, work))
+        else:
+            print("  签核齐了：make.py next 会报 done")
+        return 0
+    args = ["--script", film, "--work", work, "--out", out, "--stage", "qa"]
+    if a.strict:
+        args.append("--strict-gates")
+    if a.full_qa:
+        # 交付档：把默认快速档跳过的 G11 VMAF / G12 ASR 补跑回来（重跑 qa 会覆盖账本条目）
+        args += ["--vmaf", "full"]
+    if getattr(a, "qa_quick", False):
+        args.append("--qa-quick")
+    if int(getattr(a, "jobs", 0) or 0) > 0:
+        args += ["--jobs", str(int(a.jobs))]
+    # 透传最后追加（同上：用户显式给的覆盖默认档）。
+    args += _render_extra(a)
+    rc, tail, text = _run("render.py", args, "qa", tail=30, work=work)
+    counts, fails, skips = _gate_summary(text, work, out)
+    if counts:
+        print("[qa] pass %s · fail %s · skipped %s" % counts)
+    if fails:
+        print("  未通过：")
+        for f in fails[:10]:
+            print("  - " + f)
+    if skips:
+        print("  没执行（不等于通过）：" + " / ".join(skips[:6]))
+    if rc != 0:
+        # 失败时直接把"最小重跑 / 该修什么"贴出来：省一次 `make.py fix`，也省模型自己翻日志。
+        print("  下一步：python <SKILL_DIR>/scripts/make.py fix    # 最小重跑命令")
+        print("  日志：work/logs/qa.log")
+        return 1
+    print("  报告：%s" % os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md"))
+    return 0
+
+
+def cmd_fix(a):
+    film, work, out = _paths(a)
+    if not _has(work):
+        print("还没有 work/：先出片（make.py auto）")
+        return 2
+    rc, tail, text = _run("render.py", ["--script", film, "--work", work, "--stage", "explain"],
+                          "explain")
+    if rc != 0:
+        return _fail("explain", rc, tail, "explain")
+    bad = [ln for ln in text.splitlines() if ln.startswith("!!")]
+    if not bad:
+        print("[fix] 没有过时的阶段（work/manifest.json 判定）。")
+        return 0
+    print("[fix] %d 个阶段过时：" % len(bad))
+    for ln in bad[:8]:
+        print("  " + ln[3:].strip())
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("- ") and ("重跑" in s or "python" in s):
+            print("  " + s[2:])
+            break
+    return 0
+
+
+def cmd_report(a):
+    film, work, out = _paths(a)
+    qc = os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md")
+    if not _has(qc):
+        print("没有 %s：先跑 make.py verify" % qc)
+        return 2
+    with open(qc, encoding="utf-8") as fh:
+        txt = fh.read()
+    keep = []
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if s.startswith("| 门禁合计") or s.startswith("| 内容指纹") or s.startswith("| 引擎"):
+            keep.append(s.replace("**", ""))
+    print("交付摘要（照抄 out/QC-REPORT.md，不要自己编数字）：")
+    for k in keep[:14]:
+        print("  " + k)
+    return 0
+
+
+def main(argv=None):
+    _setup_stdio()
+    # --render-arg 要在 argparse 之前摘（理由见 _split_render_args 的注释），
+    # 校验也在那里做：拼错的白名单参数不会走到任何子命令。
+    raw, render_args = _split_render_args(list(sys.argv[1:] if argv is None else argv))
+    ap = argparse.ArgumentParser(
+        description="一条命令推进整条产线（低 token 编排器；转发给 intake/propose/render，不改它们的行为）",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--script", default="film.json", help="剧本路径（默认 film.json）")
+    common.add_argument("--work", default="work", help="中间产物目录（默认 work）")
+    common.add_argument("--out", default="", help="成片路径（默认 out/film.mp4）")
+    common.add_argument("--json", action="store_true", help="机读输出（next）")
+
+    def _passthrough(parser):
+        """auto / verify 共用的透传三件套（两处各抄一份必然漂移，抽成一处）。"""
+        parser.add_argument("--render-arg", dest="render_arg", action="append", default=[],
+                            metavar="ARG",
+                            help="透传给 render.py 的参数（可多次，一个值可写多个参数），"
+                                 "先过 make.py 顶部的白名单；拼错直接报错并列允许列表")
+        parser.add_argument("--jobs", type=int, default=0,
+                            help="渲染并行度（0=自动，传 render.py --jobs）")
+        parser.add_argument("--qa-quick", action="store_true", dest="qa_quick",
+                            help="快速档：G11 VMAF / G12 ASR 记 skipped（交付前别用）")
+
+    p_next = sub.add_parser("next", parents=[common], help="只读：现在到哪一步 + 只该跑的那条命令")
+    p_next.set_defaults(func=cmd_next)
+    p_new = sub.add_parser("new", parents=[common], help="生成 film.json 骨架")
+    p_new.add_argument("--title", default="", help="片子一句话标题")
+    p_new.add_argument("--lines", type=int, default=3, help="预置段数（默认 3）")
+    p_new.add_argument("--force", action="store_true", help="覆盖已存在的剧本")
+    p_new.set_defaults(func=cmd_new)
+    p_auto = sub.add_parser("auto", parents=[common], help="问诊→提案→确认→出片（缺输入就停）")
+    p_auto.add_argument("--brief", default="", help="一句话需求（问诊没答完时用）")
+    p_auto.add_argument("--set", dest="sets", action="append", default=[], metavar="ID:VALUE",
+                        help="问诊答案（可多次），如 --set topic:... --set duration:30s")
+    p_auto.add_argument("--candidate", default="", help="已看过的候选 id（A/B/C）；给了就确认并继续出片")
+    p_auto.add_argument("--seed", default="", help="提案种子（复现某一次采样）")
+    p_auto.add_argument("--fast", action="store_true",
+                        help="（默认即快速档；保留此开关兼容旧命令）")
+    p_auto.add_argument("--full", action="store_true",
+                        help="出片时跑完整 QA（VMAF+ASR），交付档用；默认快速档")
+    p_auto.add_argument("--json-questions", action="store_true", dest="json_questions",
+                        help="问诊缺答案时打印题目 JSON")
+    _passthrough(p_auto)
+    p_auto.set_defaults(func=cmd_auto)
+    p_ver = sub.add_parser("verify", parents=[common], help="只跑质检，回 5 行结论")
+    p_ver.add_argument("--strict", action="store_true", help="skipped 也算失败（--strict-gates）")
+    p_ver.add_argument("--full-qa", action="store_true", dest="full_qa",
+                       help="补跑完整 QA（VMAF 全量 + ASR）；交付前用")
+    p_ver.add_argument("--review", action="store_true", help="生成独立终检评审包")
+    _passthrough(p_ver)
+    p_ver.set_defaults(func=cmd_verify)
+    p_fix = sub.add_parser("fix", parents=[common], help="只读：最小重跑命令")
+    p_fix.set_defaults(func=cmd_fix)
+    p_rep = sub.add_parser("report", parents=[common], help="只读：交付摘要")
+    p_rep.set_defaults(func=cmd_report)
+
+    a = ap.parse_args(raw)
+    # argparse 看不到 --render-arg（已被摘掉），把校验过的 token 挂回去。
+    a.render_args = render_args
+    if render_args and getattr(a, "cmd", "") not in ("auto", "verify"):
+        raise SystemExit("[render-arg] 只有 auto / verify 能透传 render.py 参数（当前子命令：%s）"
+                         % (getattr(a, "cmd", "") or "无"))
+    if not getattr(a, "cmd", None):
+        ap.print_help()
+        return 2
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -39,7 +39,7 @@ sha1），指纹不同直接 skipped（跨机不误报）；指纹相同还变�
 
 CLI
 ---
-    python tools/golden_frames.py [--check | --write] [--json] [--strict]
+    python <SKILL_DIR>/tools/golden_frames.py [--check | --write] [--json] [--strict]
                                   [--script PATH] [--scenes PATH] [--design PATH]
                                   [--golden PATH] [--frames 56,168,380]
                                   [--layout landscape|portrait] [--compose]
@@ -127,7 +127,7 @@ def _sha256_image(img):
 
 
 def _rel(path):
-    """尽量把路径写成相对仓库根的 posix 形式（基线文件要跨机器可读）。"""
+    """尽量把路径写成相对技能根的 posix 形式（基线文件要跨机器可读）。"""
     try:
         rel = os.path.relpath(os.path.abspath(str(path)), ROOT)
     except ValueError:                                      # 跨盘符

@@ -102,6 +102,12 @@ def load_footage(path):
         ids.add(sid)
         if not (s.get("path") or s.get("url")):
             raise SystemExit("sources[%s] 必须给 path（本地文件）或 url（远程）" % sid)
+        # kind 的 enum 以前只写在 schema 里，运行期没人执行：写 "movie-garbage" 也能过。
+        # fail-closed 才能让"契约"名副其实（schema 是给人和编辑器的，执行者是本函数）。
+        kind = str(s.get("kind") or "video").strip().lower()
+        if kind not in ("video", "audio", "image"):
+            raise SystemExit("sources[%s].kind=%r 非法（video / audio / image）"
+                             % (sid, s.get("kind")))
     for ln in lines:
         shot = ln.get("shot")
         if not shot:
@@ -111,6 +117,12 @@ def load_footage(path):
         if str(shot.get("source") or "") not in ids:
             raise SystemExit("lines[%s].shot.source=%r 不在 sources 里"
                              % (ln.get("id"), shot.get("source")))
+    sub = d.get("subtitle")
+    if isinstance(sub, dict):
+        fam = str(sub.get("family") or "").strip().lower()
+        # family 的 enum 同理：写错族名 filmkit 会静默退 sans，那正是 schema 注释想防的事。
+        if fam and fam not in ("sans", "serif", "kai", "round"):
+            raise SystemExit("subtitle.family=%r 非法（sans / serif / kai / round）" % sub.get("family"))
     d["_base"] = str(base)
     return d
 
@@ -274,14 +286,6 @@ def treatment_for(footage, src):
                          "letterbox_color/motion）—— 写错的键不能静默失效" % unknown)
     base.update(per)
     return base
-
-
-def is_still(src):
-    """这个源是不是静帧（图片）。kind=image 或扩展名在 IMAGE_EXT 里都算。"""
-    if str((src or {}).get("kind") or "").lower() == "image":
-        return True
-    sfx = Path(str((src or {}).get("path") or "")).suffix.lower()
-    return sfx in IMAGE_EXT
 
 
 def _motion_params(motion):
@@ -728,25 +732,6 @@ def transcribe(media, work, *, model="small", lang="zh", force=False,
     out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     log("  [asr] %d 句 -> %s（%.0fs）" % (len(segs), out.name, data["cost_s"]))
     return data
-
-
-def merge_segments(segs, gap=1.6, max_chars=120):
-    """把逐句合并成"阅读行"：间隔 < gap 且不超长的接在一起，便于人读与检索。"""
-    out, cur = [], None
-    for s in segs:
-        t = str(s.get("t") or "").strip()
-        if not t:
-            continue
-        if cur is None or s["a"] - cur["b"] > gap or len(cur["t"]) >= max_chars:
-            if cur:
-                out.append(cur)
-            cur = {"a": s["a"], "b": s["b"], "t": t}
-        else:
-            cur["b"] = s["b"]
-            cur["t"] = cur["t"] + t
-    if cur:
-        out.append(cur)
-    return out
 
 
 # ============================================================================

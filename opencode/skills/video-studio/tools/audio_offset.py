@@ -11,8 +11,8 @@
 相位/频谱改动不敏感，但对"声音在哪一毫秒"很敏感，正好是我们要的东西。
 
 用法：
-    python tools/audio_offset.py --video out/film.mp4 --audio work/audio.wav --fps 30
-    python tools/audio_offset.py --video out/film.mp4 --audio work/audio.wav --json
+    python <SKILL_DIR>/tools/audio_offset.py --video out/film.mp4 --audio work/audio.wav --fps 30
+    python <SKILL_DIR>/tools/audio_offset.py --video out/film.mp4 --audio work/audio.wav --json
 
 退出码：0 = 测得（即使偏移是 0）；2 = 测不了（缺 ffmpeg / 音轨为空 / 两边太不像），
 此时**不要**瞎填偏移，0 就是对的（默认不补偿）。

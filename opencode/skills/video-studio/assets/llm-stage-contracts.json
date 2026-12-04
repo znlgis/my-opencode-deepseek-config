@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "note": "阶段输入契约（紧凑版）。每阶段只发这一段 + 稳定前缀，不重发整份 reference；这是缓存命中率的来源，改动会改变所有阶段的前缀 id。",
+  "stages": {
+    "intake.classify": {
+      "input": "用户原话/题材一句话；可选：intake.py --recommend 输出的 recommended 与理由。",
+      "output": "一行 JSON：{\"mode\":\"draw|footage|hybrid\",\"reason\":\"≤30 字\"}。",
+      "must_not": "不要复述题目、不要编造用户没说过的偏好；规则已能给出推荐时不要调用本阶段。"
+    },
+    "script.draft": {
+      "input": "题材 + 时长下限 + 气质 + 声线 + 画幅 + 已有 FACTS 编号（如有）。",
+      "output": "两轮：①骨架 JSON {lines:[{id,kind,chapter,point}]}；②逐段补 text/sub/big 的 JSON。text 是口语旁白，每句 12–40 字；sub ≤ 14 字；不写 style。",
+      "must_not": "不要一次写完整脚本长文；不要加 schema 之外的字段；不要把 sub 当作 text 复读。"
+    },
+    "script.polish": {
+      "input": "当前 film.json 的受影响行 id + 一句修改要求（例如「第 3 段更短」）。",
+      "output": "只含改动行的 JSON 补丁：{\"lines\":[{\"id\":\"l03\",\"text\":\"…\"}]}。",
+      "must_not": "不要重写未涉及的行；不要改 id；不要顺手改 kind/chapter。"
+    },
+    "storyboard.prompts": {
+      "input": "film.json 摘要（段数 / 每段 kind 与 text 首句 / 时长）+ 版式语法（10 类构图名）。",
+      "output": "storyboard JSON：每段 {id,scene_type,layout,motion}，枚举值必须是语法表里的。",
+      "must_not": "不要新增或合并段；不要发明新构图名。"
+    },
+    "scene.code": {
+      "input": "目标段的 scene dict + 可用 API（filmkit 的 hash2/hash3/vnoise/snap）+ 一段正确的绘制器示例。",
+      "output": "一个 Python 片段：实现该段绘制分支，签名与 assets/scenes.py 一致。",
+      "must_not": "不要 import 新包；不要用 random/time()；不要改全局状态。默认关闭，只有显式开启才生成。"
+    },
+    "timeline.replan": {
+      "input": "work/manifest.json 的 stage 指纹 + work/gates.json 的失败项。",
+      "output": "一行最小重跑命令（python render.py --stage …）。",
+      "must_not": "规则（render.py --stage explain / stagewatch）已给出答案时不要调用模型；不要建议整片重渲除非上游指纹变了。"
+    },
+    "qc.assertion": {
+      "input": "门禁摘要：每项 {id,status,实测值} 与判据阈值。",
+      "output": "JSON 数组 [{id,status,reason}]，status 只能是 pass/fail/skipped，reason ≤ 40 字。",
+      "must_not": "不要新增未测项；不要把 skipped 写成 pass；不要改写实测数值。"
+    },
+    "qc.attribution": {
+      "input": "失败项列表 + explain 输出的过时阶段与原因。",
+      "output": "{\"cause\":\"≤40 字\",\"command\":\"一行重跑命令\"}。",
+      "must_not": "不要建议删产物绕过指纹；不要建议放宽阈值。"
+    },
+    "review.final": {
+      "input": "work/review/_sheet.png + 4 张关键帧 + PACKET.md + out/QC-REPORT.md。",
+      "output": "结论（可交付/有阻断项）+ Q1–Q5 逐条结论（各附帧文件名）+ 阻断项 + 无法验证项。",
+      "must_not": "不要逐张扫 40 帧；不要写「整体感觉不错」；缺证据写「无法验证」；15 分钟内交结论。"
+    },
+    "delivery.report": {
+      "input": "out/QC-REPORT.md 的门禁矩阵与实测值（响度/真峰/锐度比/VMAF/字幕数）。",
+      "output": "≤200 字中文摘要 + 逐项照抄的实测值清单。",
+      "must_not": "不要改写任何数值；不要宣称报告里没有的结论；skipped 项必须逐条说明。"
+    },
+    "aesthetic.final": {
+      "input": "3 张母版静帧 + design.json 的 visual 块。",
+      "output": "5 条判据的评分与依据（各附帧名）。",
+      "must_not": "默认不自动调用；没有人工复核就不要出结论；不要把主观分当交付门禁。"
+    }
+  }
+}

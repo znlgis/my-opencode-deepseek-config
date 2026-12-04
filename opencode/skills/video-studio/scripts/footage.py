@@ -226,6 +226,16 @@ def _load_tts(work, foot):
     if not p.exists():
         raise SystemExit("缺 work/tts.json：先跑 --stage tts")
     rows = _load_json(p)
+    # 契约文件被手改 / 半截写入是素材线常态：顶层不是数组时给一句人话，
+    # 而不是 TypeError: string indices must be integers（实测过，栈里没有任何定位信息）。
+    if not isinstance(rows, list):
+        raise SystemExit("work/tts.json 顶层必须是句子数组（现在是 %s）：重跑 --stage tts"
+                         % type(rows).__name__)
+    broken = [i for i, r in enumerate(rows)
+              if not isinstance(r, dict) or "id" not in r or "dur" not in r]
+    if broken:
+        raise SystemExit("work/tts.json 第 %s 项缺 id/dur：重跑 --stage tts"
+                         % "、".join(str(i + 1) for i in broken[:6]))
     known = {str(r["id"]) for r in rows}
     missing = [str(l["id"]) for l in foot["lines"] if str(l["id"]) not in known]
     if missing:
@@ -256,6 +266,10 @@ def st_edl(foot, work, args):
             log("    - %s" % p)
         if args.strict_edl:
             raise SystemExit("EDL 有问题（--strict-edl）：修好 lines[].shot 再跑")
+        # 默认不阻断（历史行为），但必须明说"这次没拦"：否则只跑 --stage edl 的人
+        # 看到 exit 0 会以为 EDL 干净，而 F1 其实已经报了问题（全链 qa 才会判 fail）。
+        log("  [F1] 本次未加 --strict-edl：以上问题**不阻断**，edl.json 已照常写出；"
+            "交付前请跑 --stage qa 确认 F1")
     else:
         log("  [F1] EDL 通过（%d 镜 / %.2fs）"
             % (len(edl["shots"]), sum(s["len"] for s in edl["shots"])))
@@ -450,14 +464,16 @@ def _resolve_stages(raw, names):
     if text == "all":
         return "all"
     want = [x.strip() for x in text.split(",") if x.strip()]
-    bad = [x for x in want if x not in names and x != "all"]
-    side = [x for x in want if x in SIDE_STAGES]
-    if side:
-        return side                          # accept / explain 就是独立动作，不进链路
+    # 未知阶段必须先校验，再处理 side 阶段：以前 side 的提前 return 在 bad 校验之前，
+    # 于是 `--stage accept,typo` 把 typo 静默吞掉（只跑 accept 并退 0），
+    # 而 `--stage cut,typo` 却会报错——同一个开关两种行为。实测复现过。
     bad = [x for x in want if x not in names and x != "all"]
     if bad:
         raise SystemExit("--stage 里有未知阶段 %s（合法：all、%s）"
                          % (bad, "、".join(names)))
+    side = [x for x in want if x in SIDE_STAGES]
+    if side:
+        return side                          # accept / explain 就是独立动作，不进链路
     if "all" in want:
         return "all"
     return [n for n in ORDER if n in want]
@@ -502,10 +518,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     stages_req = _resolve_stages(args.stage, list(STAGES.keys()))
 
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:      # noqa: BLE001  —— 老终端不支持时不阻塞
-        pass
+    _setup_stdio()
 
     t0 = time.time()
     foot = _load(args)

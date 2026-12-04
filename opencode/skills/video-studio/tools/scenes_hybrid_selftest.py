@@ -6,7 +6,7 @@
   · 返回缓存对象本身 -> 帧依赖渲染历史、文字重影（实测 VMAF 97 -> 62.9，单帧看不出来）
   · 缓存键与选素材索引不一致 -> 不同进程命中不同素材（参考帧对不上）
 
-用法：python tools/scenes_hybrid_selftest.py
+用法：python <SKILL_DIR>/tools/scenes_hybrid_selftest.py
 """
 import hashlib
 import importlib.util
@@ -42,12 +42,12 @@ def build_script():
 
 
 def _setup_stdio():
-    """Windows 管道默认 gbk：中文/箭头会乱码或 UnicodeEncodeError（同 studio.py）。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    scripts = os.path.join(SK, "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def main():

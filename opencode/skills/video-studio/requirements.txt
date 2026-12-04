@@ -2,7 +2,7 @@
 #
 #   pip install -r requirements.txt     # 必需 + 强烈建议（可选项默认注释，按需打开）
 #
-# 分三档，与 README「环境前提」（必需 / 可选两段）对应；references/script-index.md 写了每个文件依赖谁。
+# 分三档，与 README「环境前提」（必需 / 可选两段）对应；SKILL.md §10 的脚本表写了每个文件依赖谁。
 # 强烈建议档在这里单独列出（README 把它并进"可选"一句话里，档位以本文件为准）。
 
 # ---- 必需：缺任何一条，主体流程跑不起来 ----
@@ -39,19 +39,18 @@ opencv-python-headless>=4.8,<6
 # ---- 纯标准库模块（**不需要**任何 pip 包，也不用拷到工程目录）----
 #   scripts/gates.py        门禁账本 / QC 报告 / 人工签核（render.py 直接 import）
 #   scripts/stagewatch.py   阶段新鲜度（render.py 直接 import）
-#   scripts/filmcheck.py    film.json 契约校验（收编版直接手调；selfcheck 也用它）
+#   scripts/filmcheck.py    film.json 契约校验（selfcheck 与出片前手动校验会调）
 #   scripts/preflight.py    渲染前资源闸门（可选：缺了就记 skipped，门禁不冒充通过）
 #   scripts/qavmaf.py       全片 VMAF/SSIM（可选：缺了就 skipped）
 #   scripts/qaasr.py        ASR 回读（可选：缺了就 skipped）
-#   tools/estimate.py       开渲前成本预演（技能自带工具）
-#   tools/golden_frames.py  金帧回归（技能自带工具）
+#   tools/estimate.py       开渲前成本预演（技能工具）
+#   tools/golden_frames.py  金帧回归（技能工具）
 # 三个可选门禁都**不是** render.py 的硬依赖（用了 _try_module），缺了只让对应门禁
 # 记 skipped，不会 ModuleNotFoundError；但 qa 报告里会明确写"本次没查"。
 
-# ---- 契约样例校验（可选，不是技能运行期依赖）----
-# schemas/*.schema.json 是字段契约的真源；要在本机当 JSON Schema 真跑一遍校验就装 jsonschema
-# （纯手调：python -c "import json,jsonschema; ..."），不装也不影响出片与 selfcheck。
-# jsonschema>=4.0,<5
+# ---- 收编版不包含仓库体检工具 ----
+# 上游的 tools/ci_check.py 与 jsonschema 依赖不在本收编版分发；契约校验用
+# scripts/filmcheck.py 与 footagekit.load_footage。不要把 jsonschema 加进运行期依赖。
 
 # ---- 不需要 ----
 # moviepy / pydub / soundfile / librosa / manim：本技能一行都不 import。

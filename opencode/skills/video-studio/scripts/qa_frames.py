@@ -734,7 +734,7 @@ def sync_check(cues, events, tol=SYNC_TOL) -> list[dict]:
       0. **cue 自带视觉锚点**：cue 里写了数值 visual_at / visual_t 时，
          直接拿它当"这条音效对应的画面时刻"自校验，不需要 events。
          这条是给 PIL 路线补的口子——pil 引擎没有 window.getEvents()，events 恒空，
-         没有这条口子 sync 检查在 PIL 路线**永远是空的**，但 references/frame-qa.md §2.5 把"
+         没有这条口子 sync 检查在 PIL 路线**永远是空的**，但 SKILL.md §7 把"
          dt ≤ 60 ms"写成通用门禁（文档承诺、代码没做到）。
          用法：scenes.py 的 cues() 钩子里返回
              {"at": "l03+0.35", "type": "impact", "visual_at": "abs:12.42"}
@@ -1071,6 +1071,31 @@ def _static_segments(drift, fps, blacks=None) -> list[tuple[float, float]]:
     return out
 
 
+def _in_transition_window(t, windows):
+    """t 落在哪个转场窗口里 -> (t0, t1)；不在任何窗口返回 None。
+
+    纯函数、容错到底：windows 可能是 None/空/脏数据（调用方从设计里算出来的，
+    设计文件可以被手改）。脏项跳过而不是抛异常——这条路在 report() 的主干上，
+    一条坏窗口不该让整份帧级深检 fail。
+    """
+    if not windows:
+        return None
+    try:
+        tv = float(t)
+    except (TypeError, ValueError):
+        return None
+    for w in windows:
+        try:
+            t0, t1 = float(w[0]), float(w[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if t1 < t0:
+            t0, t1 = t1, t0
+        if t0 - 1e-9 <= tv <= t1 + 1e-9:
+            return (t0, t1)
+    return None
+
+
 def _static_warnings(drift, fps, blacks=None) -> list[str]:
     """画面长时间"完全没有运动"（卡帧 / 忘了加动画）-> 中文警告文本。
 
@@ -1101,7 +1126,8 @@ def _write_json(rep, out_json):
 
 
 def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
-           out_json=None, out_png=None, require_sync=None) -> dict:
+           out_json=None, out_png=None, require_sync=None, luma_max=None,
+           transition_windows=None) -> dict:
     """对成片做帧级深检，返回 CONTRACT §4.5 结构的 dict（并可选写 JSON / PNG）。
 
     一次流式解码同时得到：亮度曲线、单帧闪烁、画面空窗、静止段；音频轨另解一次得到响度曲线。
@@ -1112,10 +1138,18 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
       二阶差分必然产生孤立尖峰。传了它，切点 ±SHOT_WIN 内的候选降级为 warning
       并单独记录条数（报告字段 flicker_shot_cut），既不误报也不隐藏。
 
+    transition_windows：转场窗口 [(t0, t1), ...]（秒）。设计里的 dip/wipe 是**场景切换**
+      的过渡，成片上表现为跨若干帧的整体亮度推拉，帧级差分同样给出孤立尖峰——但它是
+      结构不是缺陷。落在窗口内、且符号一致度达标（agree >= FLICKER_AGREE_MIN）的候选
+      降级为 warning，条数写进报告字段 flicker_transition。窗口由调用方按 transition.dur
+      算（render.py 知道场景起点），本模块不猜时间轴。
+      注意：这条只**加分档依据**，不动 FLICKER_THRESH / FLICKER_AGREE_MIN /
+      FLICKER_RETURN_RATIO —— 放宽阈值会让真实单帧闪烁一起漏掉。
+
     require_sync：把"音画同步门禁没能执行"从 warning 升级为 error。
       默认 None = 读环境变量 QA_REQUIRE_SYNC（1/true/yes/on 时开启），便于不改进 render.py
       就整体开闸（render.py 的 st_qa 调的正是本函数）。
-      背景：references/frame-qa.md §2.5 把"音画同步 dt ≤ 60 ms"写成通用门禁，但 --engine pil 时 cues.json
+      背景：SKILL.md §7 把"音画同步 dt ≤ 60 ms"写成通用门禁，但 --engine pil 时 cues.json
       没有 events（只有 web 引擎导 getEvents），sync 恒为空却静默 PASS。
       两种修法配合使用：① cue 写 visual_at 锚点（pil 路线自校验）；② 开 require_sync 让
       "一条都没查"变成 FAIL 而不是静默通过。
@@ -1143,7 +1177,10 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     suppressed: list = []
     flicker = _flicker_from_scores(scores, boxes, fps, FLICKER_THRESH,
                                    returns=returns, suppressed=suppressed)
-    blacks = _black_from_means(means, fps, BLACK_LUMA_MAX, BLACK_MIN_DUR, HEAD_SKIP, TAIL_SKIP)
+    luma_th = BLACK_LUMA_MAX if luma_max is None else float(luma_max)
+    if not math.isfinite(luma_th) or luma_th <= 0:
+        raise ValueError("luma_max 必须是正有限数，收到 %r" % (luma_max,))
+    blacks = _black_from_means(means, fps, luma_th, BLACK_MIN_DUR, HEAD_SKIP, TAIL_SKIP)
 
     if require_sync is None:
         require_sync = str(os.environ.get("QA_REQUIRE_SYNC") or "").strip().lower() in (
@@ -1160,10 +1197,16 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     for fl in flicker:
         fl["at_shot_cut"] = (not fl.get("expected")) and any(
             abs(fl["t"] - st) <= SHOT_WIN for st in _shots)
+    # 转场窗口同口径：这里只标“落在哪个窗口”，降级判定留给下面的分档循环，
+    # 报告里 fl 仍带着原始数值，人工复核能看到它其实在窗口边缘。
+    for fl in flicker:
+        fl["at_transition"] = (not fl.get("expected")) and (
+            _in_transition_window(fl["t"], transition_windows) is not None)
 
     errors = []
     textured = []
     cut_downgraded = []
+    trans_downgraded = []
     for fl in flicker:
         if fl.get("expected"):
             continue
@@ -1184,7 +1227,22 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
             textured.append(msg + ("，符号一致度 %.2f < %.2f → 判为纹理/动画扰动"
                                    % (float(fl["agree"]), FLICKER_AGREE_MIN)))
             continue
+        # 转场边界：整块像素同向变化（agree 高）但它是设计好的过渡，不是单帧闪。
+        # 放在 agree 门槛之后：符号有增有减的候选早已按“纹理”降级，这里只接“看起来
+        # 像闪、但时间点正好落在转场窗口里”的那些；agree 取不到（None）时宁可报 error。
+        _win = _in_transition_window(fl["t"], transition_windows)
+        if _win is not None:
+            trans_downgraded.append(msg + ("，转场边界（t=%.3fs，场景起点 %.2fs，"
+                                           "dur=%.2fs），非单帧闪烁"
+                                           % (fl["t"], _win[0], _win[1] - _win[0])))
+            continue
         errors.append("单帧闪烁 " + msg)
+    if trans_downgraded:
+        warnings.append("已按转场边界降级 %d 条孤立尖峰（设计里的 dip/wipe 过渡，"
+                        "非单帧闪烁）：%s"
+                        % (len(trans_downgraded),
+                           "；".join(trans_downgraded[:3])
+                           + ("…" if len(trans_downgraded) > 3 else "")))
     if cut_downgraded:
         warnings.append("已按镜头切点降级 %d 条孤立尖峰（--shots 声明的剪辑结构，非缺陷）：%s"
                         % (len(cut_downgraded), "；".join(cut_downgraded[:3])
@@ -1207,7 +1265,7 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
                FLICKER_RETURN_RATIO))
     for w in blacks:
         errors.append("画面空窗 %.2f–%.2fs（持续 %.2fs 近黑，阈值 %.3f，片头/片尾 %.1fs 内不计）"
-                      % (w["t0"], w["t1"], w["t1"] - w["t0"], BLACK_LUMA_MAX, HEAD_SKIP))
+                      % (w["t0"], w["t1"], w["t1"] - w["t0"], luma_th, HEAD_SKIP))
     for s in sync:
         errors.append("音画同步超差：cue '%s' @ %.3fs 与视觉事件 @ %.3fs（dt=%+.3fs，容差 ±%.3fs）"
                       % (s["cue"], s["cue_t"], s["event_t"], s["dt"], SYNC_TOL))
@@ -1223,7 +1281,7 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
         errors.append(
             "音画同步门禁未执行（require_sync=开）：%d 条 cue 里没有一条能判定 dt"
             "（既没有 cue 自带的 visual_at 锚点，也没有同名 kind 的事件）。"
-            "references/frame-qa.md §2.5 承诺了 dt ≤ %.0f ms，这条门禁必须真的在查。"
+            "SKILL.md §7 承诺了 dt ≤ %.0f ms，这条门禁必须真的在查。"
             % (len(cues), SYNC_TOL * 1000.0))
     if expect_duration is not None:
         try:
@@ -1251,6 +1309,8 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     warnings.extend(_static_warnings(drift, fps, blacks=blacks))
 
     rep = {"flicker": flicker, "flicker_shot_cut": cut_downgraded,
+           # 条数（不是列表）：报告读者只需要知道"转场降级了几条"，逐条明细在 warnings。
+           "flicker_transition": len(trans_downgraded),
            "black_windows": blacks, "luma": luma, "loudness": loud,
            "sync": sync, "errors": errors, "warnings": warnings,
            # sync_info：同步门禁到底查了多少（render.py:1172 一直在读 deep["sync_info"]["judged"]，
@@ -1516,12 +1576,9 @@ def _draw_png(rep, film, fps, duration, events, out_png):
 
 # ---------------------------------------------------------------- 命令行输出
 def _utf8_stdout():
-    """CLI / selftest 里把 stdout/stderr 设成 UTF-8，避免 Windows 控制台编码炸中文。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:               # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _print_summary(rep, film, out_json=None, out_png=None):

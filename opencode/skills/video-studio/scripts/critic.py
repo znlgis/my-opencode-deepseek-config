@@ -150,15 +150,19 @@ def _balance(box, shape):
 
 
 def _looks_like_single_frame(h, w):
-    """宽高比接近画布 = 单帧；否则当作联系表/拼图，跳过安全区判定。
+    """宽高比接近已知画布 = 单帧；否则当作联系表/拼图，跳过安全区判定。
 
-    用 1.6:1 到 2.2:1 的宽区间而不是精确 16:9：候选联系表也可能是 2 帧或 4 帧拼成，
-    只要明显更"宽"就说明它不是一个 16:9 的画框。
+    横屏 16:9 与竖屏 9:16 **都**要认：以前区间写死 1.6~2.2，竖屏单帧（1080x1920，
+    ar=0.5625）被当成多帧拼图，于是"文字压出安全区"在竖屏候选上永远不判分——
+    同一内容横屏 49 分、竖屏 71 分（实测）。联系表是 N 帧并排，明显更宽（ar > 2.2）；
+    N 帧竖排则明显更高（ar < 0.45），所以只在两段区间之间才算单帧。
     """
     if h <= 0:
         return False
     ar = w / float(h)
-    return 1.6 <= ar <= 2.2
+    if 1.6 <= ar <= 2.2:            # 16:9 / 2:1 一类的单帧
+        return True
+    return 0.45 <= ar <= 0.65       # 9:16 竖屏单帧（1080x1920 = 0.5625）
 
 
 def _safe_rect(h, w):
@@ -343,12 +347,9 @@ def _run_vlm(cmd, paths):
 
 
 def _setup_stdio():
-    """Windows 管道下默认 gbk，会把中文打印成乱码——其它脚本都这么兜过。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                      # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def main(argv=None):

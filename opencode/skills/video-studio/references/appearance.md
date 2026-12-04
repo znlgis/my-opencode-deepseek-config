@@ -159,7 +159,7 @@ python propose.py --brief "科技发布会，深蓝，要遮幅" --script film.j
 python render.py --script film.json --stage all     # 前提：work/design.json 已存在
 ```
 
-详细契约见 [references/proposal.md](references/proposal.md) 与 `schemas/design.schema.json`。
+详细契约见 [references/proposal.md](proposal.md) 与 `schemas/design.schema.json`。
 
 ## 附：SKILL.md 正文迁入（原 5.5 设计 DSL：外观的唯一来源）
 
@@ -177,7 +177,7 @@ python <SKILL_DIR>/scripts/propose.py --confirm --candidate A --work work   # ->
 python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage style   # 看这份设计到底定成什么样
 ```
 
-`design.json` 的六块（完整契约见 [references/proposal.md](references/proposal.md) 与
+`design.json` 的六块（完整契约见 [references/proposal.md](proposal.md) 与
 `<SKILL_DIR>/schemas/design.schema.json`）：
 
 | 块 | 决定什么 | 关键字段 |
@@ -196,6 +196,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage styl
 | `palette` | 11 个颜色角色 | **连续色相空间**里的一点（`hsv` 求解），每套都必须过 `theme_lint` 对比度体检 |
 | `family` | `sans` / `serif` / `kai` / `round` | 字族 |
 | `typography` | `tracking` / `line_gap` / `number`（8 种编号写法）/ `ratio` / `align` | 排版 |
+| `lines[].midcap` | 卡片中部标签（可选） | 写了就画中部，`sub` 仍走底部字幕带（同一句不会出现两遍）；不写回退 `sub`，老剧本逐像素不变 |
 | `motif` | 9 种装饰母题 × 密度（默认 `plain`） | `plain` 是**素净**：装饰层整层不画、底纹为 none、卡片无描边——默认设计不带任何细线。其余 8 种才是显式选择：`brackets` / `hairlines` / `handdrawn` / `slabs` / `minimal` / `letterbox` / `signal` / `rays`（brief 点名「括角 / 细线 / 手绘 / 色块 / 极简 / 遮幅 / 信号 / 放射」即可采到） |
 | `transition` | 6 种段界转场 + 时长 | `dip` / `wash` / `paper` / `wipe` / `cut` / `iris` |
 | `motion` | `ease`（4 档）/ `enter` / `push` / `breathe_hz` | 入场与**背景**镜头缓推。默认 `push=0`（不推）：慢速推镜在整数光栅上必然变成 1px 台阶抖动，所以前景永远锁定、只有背景板缩放 |
@@ -203,7 +204,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage styl
 | `layout` | `left-stack` / `center-stack` / `split-right` | 默认版式 |
 | `layout_cycle` | 版式数组（可选） | 按章节轮换，见下 |
 | `hud` | `chip-left` / `corner-line` / `none`（默认 `none`） | 页眉装饰。默认关闭：`chip-left` 是「6px 通栏进度条 + 1px 胶囊描边」，`corner-line` 更是一组细线 |
-| `size` / `fps` | `1920x1080` / `30` | 横屏 16:9（1920x1080，可下采样 720p/540p）与**竖屏 9:16**（1080x1920，experimental）都支持；竖屏要配 `--layout portrait`，见 [portrait-and-motion.md](portrait-and-motion.md) |
+| `size` / `fps` | `1920x1080` / `30` | 横屏 16:9（1920x1080，可下采样 720p/540p）与**竖屏 9:16**（1080x1920，experimental）都支持；竖屏要配 `--layout portrait`，见 §7.5.1 |
 | `subtitle` | 字幕样式（可选） | 见下 |
 
 离散维度合计 **9 母题 × 6 转场 × 4 缓动 × 8 编号 × 3 版式 × 3 HUD × 4 字族 × 7 情绪 × 2 调式 =

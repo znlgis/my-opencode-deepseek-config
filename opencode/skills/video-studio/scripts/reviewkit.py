@@ -32,7 +32,6 @@ ffmpeg 的 AAC 编码器会在音轨前面留 priming 帧，mux 出来的 mp4 �
 """
 from __future__ import annotations
 
-DEFAULT_OUT_OFFSET_FRAMES = 0.0    # 默认不补偿：不改既有成片的音频，回归才不漂
 
 # 两个帧都离段边界多远（秒）。数值是经验值：进入 0.55s 处主体动作已过半，
 # 落定留 0.25s 让缓动收尾完成、同时避开下一段的第一帧。
@@ -99,11 +98,6 @@ def review_marks(timeline):
         # 评审时要"每段两张"：这里先算总数，评审包拿它核对有没有漏段
         "expect_frames": len(marks) * 2,
     }
-
-
-def marks_for_scenes(scenes, fps):
-    """便利入口：给评包用（不进 timeline 也能量）。"""
-    return review_marks({"fps": fps, "scenes": scenes})
 
 
 # ---------------------------------------------------------------- 音轨偏移

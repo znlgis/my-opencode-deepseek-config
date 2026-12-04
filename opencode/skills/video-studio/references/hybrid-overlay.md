@@ -16,6 +16,16 @@
 | 2 | **整屏卡片覆盖** | 在素材上盖满屏卡片 | 70~100% | **基本不该用**：素材被遮掉，等于没用素材（实测中试过，观感是"两部片拼一起"） |
 | 3 | **素材打底 + 小面积叠加** | `compose.py`：素材就是画面，按时间窗叠小元素 | **≤15%** | 纪实/考据/解说类：画面靠素材立住，只需要少量精确信息 |
 
+> **形态 1 用 `hybrid.py`，不要手拼 ffmpeg。** 一条命令串起素材段 → 图文段 → 可选片尾卡：
+> ```bash
+> python <SKILL_DIR>/scripts/hybrid.py --footage footage.json --script film.json \
+>     --work work --out out/film.mp4 --stage all --end-card work/endcard.png
+> ```
+> 它会先把三段统一到 `yuv420p` + limited range + 30fps + aac 192k/48k/立体声再拼
+> （素材段常是 `yuvj420p` full-range，直接 copy 会偏色；时基不一致时 `avg_frame_rate` 会走形），
+> 无音轨的分段自动补等长静音轨，最后校验"拼接时长 == 分段之和"。
+> 改了台词只重跑图文段：`--stage graphic,normalize,concat`。
+
 判断顺序（推荐从 3 开始往回想）：
 1. 把自绘全去掉，只留素材 + 旁白，这片还成立吗？**成立 → 用形态 3**（连 15% 都不用给）
 2. 不成立，是因为缺"对比/数据/流程"这类**结构信息**吗？是 → 形态 1（图文段独立成段）

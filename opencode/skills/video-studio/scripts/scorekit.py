@@ -151,14 +151,9 @@ def _require(cond, msg: str) -> None:
 
 
 def _setup_stdio() -> None:
-    """被管道/文件重定向时把 stdout/stderr 切到 UTF-8，避免中文输出按 ANSI 代码页乱码；
-    真实控制台（isatty）保持系统编码，交互运行时中文照样正常。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            if stream is not None and not stream.isatty():
-                stream.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup；本文件以前漏了 errors="replace"）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _ns(dur: float, sr: int = SR) -> int:
@@ -399,7 +394,6 @@ class _Bank:
         self._cache: dict = {}
         self._pad_cores: dict = {}
         self._pad_envs: dict = {}
-        self._str_cores: dict = {}
         self._pad_n = max(16, _ns(self.bar_s * 1.02 + 1.3, self.sr))
         self._pad_dur = self.bar_s * 1.02
         # 鼓组：预渲染几套变体，交替使用，避免机械重复
@@ -1551,6 +1545,7 @@ def render(duration, bpm: float = 120.0, key: str = "Dm", anchors=None, sections
     其它风格 id 一律抛 ValueError 并指向 musicgen.py —— 本仓库不提供配乐模板。
     mood / fingerprint / music_plan / pace 是为了签名兼容而保留的**废参数**：
     它们只影响风格层，风格层不存在就一律忽略（不要靠它们调音色，那是模板思维）。
+    签名不能删：selfcheck 与外部示例按这个签名调用；vulture 报的 unused 是预期的。
     """
     sid = "" if style is None else str(style).strip().lower()
     if sid not in ("", "legacy"):

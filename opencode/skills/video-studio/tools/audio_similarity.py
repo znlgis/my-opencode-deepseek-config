@@ -3,9 +3,9 @@
 """audio_similarity.py — 配乐/音效同质化诊断 + 音频改造验收（只读，不产片）。
 
 用法：
-    python tools/audio_similarity.py                 # 打印 4 组对照
-    python tools/audio_similarity.py --strict        # 额外按契约阈值判定，失败 exit 1
-    python tools/audio_similarity.py --out dir/      # 把对照样本写成 wav 便于人耳试听
+    python <SKILL_DIR>/tools/audio_similarity.py                 # 打印 4 组对照
+    python <SKILL_DIR>/tools/audio_similarity.py --strict        # 额外按契约阈值判定，失败 exit 1
+    python <SKILL_DIR>/tools/audio_similarity.py --out dir/      # 把对照样本写成 wav 便于人耳试听
 
 四组对照（阈值来自 skills/video-studio/references/audio-variation.md §5）：
 

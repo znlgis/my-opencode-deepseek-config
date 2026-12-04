@@ -1,0 +1,89 @@
+{
+  "$comment": "示例路由配置：能力档位 → 实现的映射。所有模型名都在这里，不在代码里；用 LLM_ROUTING_JSON 或 --routing 指向同构对象。凭证由 OpenCode 的 provider 配置提供，本文件只写引用名。本仓库唯一允许的模型是 deepseek/deepseek-flash；三档分别用它的 thinking 变体。",
+  "schema": 1,
+  "tiers": {
+    "fast": {
+      "title": "快档：高频、输入重、输出轻",
+      "impls": [
+        {
+          "id": "deepseek-flash#low",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        },
+        {
+          "id": "deepseek-flash",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        }
+      ]
+    },
+    "balanced": {
+      "title": "均衡档：中长输出 + 多模态评审",
+      "impls": [
+        {
+          "id": "deepseek-flash#high",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        },
+        {
+          "id": "deepseek-flash",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        }
+      ]
+    },
+    "quality": {
+      "title": "终审档：主观判断，默认不自动调用",
+      "impls": [
+        {
+          "id": "deepseek-flash#max",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        },
+        {
+          "id": "deepseek-flash#high",
+          "provider": "deepseek",
+          "credentialRef": "opencode.provider.deepseek"
+        }
+      ]
+    }
+  },
+  "stages": {
+    "script.draft": {
+      "tier": "fast"
+    },
+    "script.polish": {
+      "tier": "balanced"
+    },
+    "storyboard.prompts": {
+      "tier": "fast"
+    },
+    "scene.code": {
+      "tier": "balanced"
+    },
+    "timeline.replan": {
+      "tier": "fast"
+    },
+    "qc.assertion": {
+      "tier": "fast"
+    },
+    "qc.attribution": {
+      "tier": "fast"
+    },
+    "review.final": {
+      "tier": "balanced"
+    },
+    "delivery.report": {
+      "tier": "balanced"
+    },
+    "aesthetic.final": {
+      "tier": "quality"
+    }
+  },
+  "costGate": {
+    "cacheHitMin": 0.8,
+    "outputBudgetBase": 8000,
+    "outputBudgetPerMinute": 2500,
+    "staleIsFail": true
+  }
+}

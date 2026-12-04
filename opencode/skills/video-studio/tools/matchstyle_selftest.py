@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """matchstyle_selftest.py — hybrid 风格对齐（matchstyle.py）的离线自检。
 
-跑法：python tools/matchstyle_selftest.py [-v]
+跑法：python <SKILL_DIR>/tools/matchstyle_selftest.py [-v]
 
 为什么单独一个自检文件而不是塞进 footage_selftest：那个文件验的是"素材怎么剪"，
 这个验的是"两条产线怎么长得像一个片子"。同一台机器上一个缺 ffmpeg 就整份跳过，
@@ -96,7 +96,8 @@ def write_footage(tmp, src):
 def write_design(work, motif=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    d = json.loads((ROOT / "assets" / "design_fixture.json").read_text(encoding="utf-8"))
+    d = json.loads((ROOT / "assets"
+                    / "design_fixture.json").read_text(encoding="utf-8"))
     if motif:
         d["visual"]["motif"] = {"kind": motif, "density": 0.3,
                                 "detail": {"top": 40, "bottom": 44}}
@@ -254,14 +255,11 @@ def main():
 
 
 def _setup_stdio():
-    """重定向到管道/文件时切 UTF-8：Windows 默认代码页是 GBK，本文件输出里有
-    em dash（—）与中文，Agent 用 subprocess 抓输出时既会乱码，也可能
-    UnicodeEncodeError 直接崩。与 selfcheck.py / render.py 同一口径。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                   # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 if __name__ == "__main__":

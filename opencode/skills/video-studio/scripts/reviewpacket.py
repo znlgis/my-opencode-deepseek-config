@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 FENCE = chr(96) * 3
-CHECK_BOX = chr(45) + chr(32) + chr(91) + chr(32) + chr(93) + chr(32)
 
 # 分组沿用判例式审美准则的编号体系（R/Q/S/C/P），检查项按「能不能拿到证据」重排：
 # 拿不到证据的检查项写进包里等于制造假通过，所以每条都标了证据位置。

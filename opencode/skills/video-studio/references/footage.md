@@ -162,7 +162,12 @@ minimum      = min(recommended, max(3, ceil(分钟数 × 2)))  # 硬下限：2 �
 ```bash
 python footage.py --footage footage.json --stage edl --allow-sparse-sources   # 低于硬下限也继续；F8 仍记 fail
 python footage.py --footage footage.json --stage all --allow-missing-sources  # 有源下载失败也继续（默认 fail-closed）
+python footage.py --footage footage.json --stage edl --strict-edl            # EDL 越界/缺镜头直接失败（默认只告警）
 ```
+
+> `--stage edl` 默认 **只告警不阻断**（exit 0，`edl.json` 照常写出，并打印一行"未加
+> `--strict-edl`"）。要当场拦，加 `--strict-edl`；全链 `--stage qa` 的 F1 仍会判 fail，
+> 所以只跑 edl 阶段时别把 exit 0 当成"EDL 干净"。
 
 ## 3. 素材定位：从"我要讲这句话"到"用第几秒"
 
@@ -353,13 +358,13 @@ python footage.py ... --stage qa --strict-qa                 # fail 或 skipped 
 > 两边都占 → 两者结合。用户怎么选就怎么走；显式选择永远优先于推荐。
 > 上表的"顺序"是**推荐逻辑**，不是"agent 自己猜"——别跳过这一问替用户定产线。
 
-- **footage 线的契约是 `footage.json`**（不是 `film.json`）：见 [references/footage.md](references/footage.md)。
+- **footage 线的契约是 `footage.json`**（不是 `film.json`）：见 [references/footage.md](footage.md)。
 - **素材不必提前准备好**：`sources[]` 可以写 `url`，`--stage fetch` 负责下载；
   本地 `path` 更可复现。
 - 两条线都遵守 §0 的其它铁律（音频先做、时间轴由实测驱动、采样级混音、交付前跑门禁）。
 - 走了素材线，**提案层（`propose.py` / 设计 DSL）不适用**——外观由素材本身的调色与遮幅决定，
   不是"采样几个设计选一个"（`propose.py` 会在问诊记录 `mode=footage` 时明确提示这一点）。
-- **"两者结合"有三种形态，先选对再动手**（详见 [references/hybrid-overlay.md](references/hybrid-overlay.md)）：
+- **"两者结合"有三种形态，先选对再动手**（详见 [references/hybrid-overlay.md](hybrid-overlay.md)）：
   1. **按段拼接**：素材段走 `footage.py`、图文段走 `render.py`，最后 `concat`（图文段占 30~90%）。
      **只有形态 1 才这么干，且必须显式选择**：`intake.py --hybrid-form 1`
   2. **整屏卡片覆盖**：基本不该用——素材被遮掉，等于没用素材

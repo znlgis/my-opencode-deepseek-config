@@ -784,11 +784,8 @@ def _print_report(p):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                    # noqa: BLE001
-            pass
+    from stdio_setup import setup_stdio
+    setup_stdio()
     ap = argparse.ArgumentParser(
         prog="matchstyle.py",
         description="把素材的整体风格测出来，锚到 work/design.json 的调色板上（hybrid 专用）")

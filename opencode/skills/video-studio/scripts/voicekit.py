@@ -914,12 +914,9 @@ def calibrate(voices=None, log=None):
 # 九、CLI
 # ============================================================================
 def _setup_stdio():
-    """Windows 控制台默认 GBK，中文/箭头会炸；能改就改，改不了不致命。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:               # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _cli_list():

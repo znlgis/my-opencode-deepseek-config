@@ -61,12 +61,9 @@ DEFAULT_TARGET_TP = -2.2     # AAC 会抬高真峰 0.5~1.1 dB，见 filmkit.loud
 
 
 def _utf8_stdout():
-    """Windows 控制台默认 GBK：打印中文/子进程回显会抛 UnicodeEncodeError。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                 # noqa: BLE001 —— 老 Python / 非 tty 直接跳过
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def log(msg):

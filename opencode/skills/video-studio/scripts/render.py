@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -51,27 +52,12 @@ sys.path.insert(0, str(HERE))
 def _early_layout(argv=None):
     """在 import filmkit **之前**把 --layout 落到环境变量。
 
-    为什么要在模块顶部做：`scenes.py` 写的是 `from filmkit import W, H`，而 filmkit
-    的 W/H 来自 layoutkit —— 值在**导入那一刻**就绑死了。等到 argparse 解析完再设
-    环境变量，此时画布早就定了，`--layout portrait` 会静默失效（最坏的那种 bug：
-    用户以为在出竖屏，实际出的是横屏）。所以这里先扫一遍 argv，argparse 后面照常解析。
-
-    只认 `--layout X` 与 `--layout=X` 两种写法；别的参数一概不碰。
+    Thin wrapper：真正实现在 _bootstrap.early_layout（唯一一份，含白名单校验）。
+    必须在模块顶部、业务 import 之前调用：scenes.py 的 `from filmkit import W, H`
+    在导入那一刻就绑死了画布。
     """
-    args = list(sys.argv[1:] if argv is None else argv)
-    want = ""
-    for i, tok in enumerate(args):
-        if tok == "--layout" and i + 1 < len(args):
-            want = args[i + 1]
-            break
-        if tok.startswith("--layout="):
-            want = tok.split("=", 1)[1]
-            break
-    # 只认 argparse 允许的两个值：非法值（--layout bogus / --layout --stage）若先灌进
-    # 环境变量，filmkit 会在 import 期抛 RuntimeError traceback，argparse 的 choices
-    # 报错永远到不了用户眼前。
-    if want in ("landscape", "portrait"):
-        os.environ["VIDEO_STUDIO_LAYOUT"] = want
+    from _bootstrap import early_layout
+    return early_layout(argv)
 
 
 _early_layout()
@@ -83,6 +69,12 @@ import stagewatch as SW
 STAGES = ("style", "tts", "layout", "cues", "score", "sfx", "audio", "frames",
           "mux", "qa", "beats", "stills", "review", "editlist", "jianying",
           "accept", "explain", "all")
+
+# 两处直接调 ffmpeg 的超时上限（秒）：filmkit._run 统一 900s 并转成可读 RuntimeError，
+# 这两个附带动作以前是裸 subprocess.run —— 坏输入会让整条管线无限挂起。
+# GIF 只是"快速看一眼"的派生产物；抽一帧更该是秒级。
+GIF_TIMEOUT_S = 300
+FRAME_EXTRACT_TIMEOUT_S = 120
 
 # _render_range 每帧都要主题：按 script 对象缓存一次，避免每帧重新解析（几百毫秒的浪费）
 _THEME_CACHE = {}
@@ -121,6 +113,66 @@ def _file_sha1(path):
         return h.hexdigest()[:16]
     except OSError:
         return "missing"
+
+
+def _scene_frame_bounds(tl):
+    """把时间轴切成"每段一条"的帧区间，返回 [(i, f0, f1), ...]，恰好铺满 [0, frames)。
+
+    为什么按段切而不是按固定帧数切：固定 2400 帧的块横跨若干段，改任意一句都会让整块
+    （以及所有随后的块）的指纹失效 —— 实测一部 27 段 6 分钟片，改一行文案就要重渲 9767 帧
+    约 100 s。按段切之后，受影响的只有被改那一段（约 2–13 s / 60–400 帧）。
+
+    边界用 round(start*fps) 而不是累加：累加会漂，而 tl["scenes"] 的 start/end 本来就是
+    由同一套取整算出来的，round 回去与时间轴逐帧对齐。最后一段强制收到 frames 上，
+    保证没有尾帧被漏掉（也不会越界）。
+    """
+    fps = float(tl["fps"])
+    total = int(tl["frames"])
+    out = []
+    scenes = tl.get("scenes") or []
+    for i, s in enumerate(scenes):
+        f0 = int(round(float(s.get("start") or 0.0) * fps))
+        f1 = total if i == len(scenes) - 1 else int(round(float(s.get("end") or 0.0) * fps))
+        # 相邻段必须首尾相接：时间轴有 min_dur 夹持时，个别段可能算成 0 帧或倒挂。
+        if out and f0 != out[-1][2]:
+            f0 = out[-1][2]
+        f1 = max(f0, min(f1, total))
+        if f0 >= total:
+            break
+        out.append((i, f0, f1))
+    if not out:
+        return [(0, 0, total)]
+    # 兜底：最后一段必须收到 total
+    i, f0, f1 = out[-1]
+    out[-1] = (i, f0, total)
+    return out
+
+
+def _scene_chunk_stamp(tl, script, scenes_path, idx, f0, f1, crf, preset, engine):
+    """单段分块的指纹：只含这一段自己的输入。
+
+    刻意**不含**整份 timeline / 整份 script：那正是固定分块的问题——任何改动都会让全部
+    块失效。这里只放这一段的 scene（含 start/end/dur/sub/type/items…）与该段用到的
+    全局量（总帧数、fps、画幅、主题指纹、scenes.py 内容、编码参数）。
+
+    仍然安全的理由：场景函数是 draw_frame(scene, t_local, dur, t_global, script, frame)，
+    对同一 (scene, t_local, dur, t_global, script 中本段相关的字段) 是纯函数；
+    跨段连续动效走 t_global/frame，而这两者由本段 f0 与 fps 唯一确定 —— 所以
+    "本段 f0 变了" 一定会进指纹（f0 在 payload 里），不会出现"复用了错位帧"。
+    """
+    scene = (tl.get("scenes") or [])[idx] if idx < len(tl.get("scenes") or []) else {}
+    keep = ("id", "start", "end", "dur", "text", "sub", "midcap", "big", "subtitle",
+            "chapter", "kicker", "kind", "type", "tone", "items", "stats", "series",
+            "sides", "steps", "quote", "by", "voice", "words_abs")
+    slim = {k: scene.get(k) for k in keep if scene.get(k) is not None}
+    script_slim = {k: script.get(k) for k in ("video", "subtitle", "_total") if script.get(k) is not None}
+    payload = dict(f0=int(f0), f1=int(f1), fps=int(tl["fps"]), frames=int(tl["frames"]),
+                   crf=int(crf), preset=str(preset), engine=str(engine),
+                   scenes=_file_sha1(scenes_path),
+                   theme=str(script.get("_theme_fp") or ""),
+                   script=json.dumps(script_slim, sort_keys=True, ensure_ascii=False, default=str),
+                   scene=json.dumps(slim, sort_keys=True, ensure_ascii=False, default=str))
+    return hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def _frames_plan_stamp(tl, script, scenes_path, chunk):
@@ -276,13 +328,18 @@ def _to_gif(mp4, gif, fps=12, width=640):
     不是交付物：它没有声音、色彩也被量化。真正的交付仍是 mp4。
     """
     pal = gif + ".palette.png"
-    _run_ff = K._run if hasattr(K, "_run") else None
     vf1 = "fps=%d,scale=%d:-1:flags=lanczos,palettegen=stats_mode=diff" % (fps, width)
     vf2 = "fps=%d,scale=%d:-1:flags=lanczos,paletteuse=dither=bayer:bayer_scale=3" % (fps, width)
     for args in ([K.FFMPEG, "-y", "-v", "error", "-i", str(mp4), "-vf", vf1, pal],
                  [K.FFMPEG, "-y", "-v", "error", "-i", str(mp4), "-i", pal,
                   "-lavfi", vf2, "-loop", "0", str(gif)]):
-        p = subprocess.run(args, capture_output=True)
+        # 必须带 timeout：这里以前是裸 subprocess.run，坏输入/卡死的 ffmpeg
+        # 会把整条管线无限挂起，而 GIF 只是"快速看一眼"的附带产物。
+        try:
+            p = subprocess.run(args, capture_output=True, timeout=GIF_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("GIF 生成超时（>%d s）：%s"
+                               % (GIF_TIMEOUT_S, os.path.basename(gif))) from None
         if p.returncode != 0:
             raise RuntimeError("GIF 生成失败: " + p.stderr.decode("utf-8", "replace")[:400])
     try:
@@ -292,46 +349,12 @@ def _to_gif(mp4, gif, fps=12, width=640):
     return gif
 
 
-def _atomic_json_retry(path, obj, tries=3, sleep_s=0.1):
-    """原子写 JSON + 有限退避。
-
-    Windows 上文件被杀毒/预览进程短暂占用时，一次写入失败会让**整片**跑挂。
-    只对"可重试的写状态"退避，不对内容生成盲目重试（那会掩盖真错误）。
-    """
-    last = None
-    for i in range(max(1, int(tries))):
-        try:
-            d = os.path.dirname(os.path.abspath(str(path)))
-            if d:
-                os.makedirs(d, exist_ok=True)
-            tmp = str(path) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(obj, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, str(path))
-            return True
-        except OSError as e:                                # noqa: BLE001
-            last = e
-            time.sleep(sleep_s * (i + 1))
-    print("   [WARN] 写 %s 失败（重试 %d 次）：%s" % (path, tries, last))
-    return False
-
-
 def _need(cond, msg):
     if not cond:
         raise SystemExit("[前置产物缺失] " + msg)
 
 
 # ---------------------------------------------------------------- 风格解析
-def _stylekit():
-    """惰性 import stylekit；缺文件时给一句能照着做的错，而不是 ModuleNotFoundError。"""
-    try:
-        import stylekit as ST
-        return ST
-    except Exception as e:                                  # noqa: BLE001
-        raise SystemExit("[缺少 stylekit] render.py 需要同目录的 stylekit.py"
-                         "（<SKILL_DIR>/scripts/stylekit.py）：%s" % e) from None
-
-
 def _design_path(work):
     return os.path.join(str(work), "design.json") if work else ""
 
@@ -425,6 +448,12 @@ def resolve_style(script, work=None, verbose=True):
     plan = _plan_from_design(script, work, verbose=verbose)
     if plan is not None:
         script["_style"] = plan
+        # 主题指纹：scene 分块（_scene_chunk_stamp）与 chunk 计划指纹都读它。
+        # 以前全仓只有读取、没有赋值，于是 design.json 改了配色/字幕样式后
+        # `--resume` 仍会复用旧段（"本段输入未变"），成片沿用旧主题却退 0。
+        _fp_full = (plan.get("fingerprint") or {}).get("full")
+        if _fp_full:
+            script["_theme_fp"] = str(_fp_full)
         if work and verbose:
             try:
                 os.makedirs(work, exist_ok=True)
@@ -529,10 +558,6 @@ def _print_style(plan):
           % (p["lead"], p["tail"], p["min_dur"], p["item_stagger"]))
 
 
-def st_style(script, work):
-    print("== Style")
-    plan = resolve_style(script, work)
-    _print_style(plan)
     return plan
 
 
@@ -1076,7 +1101,7 @@ def st_beats(script, work):
 
 
 # ---------------------------------------------------------------- 提示点
-def st_cues(script, work, tl, engine="pil"):
+def st_cues(script, work, tl, engine="pil", deterministic=False):
     """画面提示点 -> work/cues.json。
 
     三个来源按顺序合并（后写的覆盖同类型同时间的项不做去重，音效叠加是合理行为）：
@@ -1162,7 +1187,7 @@ def st_cues(script, work, tl, engine="pil"):
     n_web = 0
     events = []
     if engine == "web":
-        from_web = _st_cues_web(script, work)
+        from_web = _st_cues_web(script, work, deterministic=deterministic)
         for it in from_web.get("cues") or []:
             row = dict(it)
             row["src"] = "web"
@@ -1190,7 +1215,7 @@ def st_cues(script, work, tl, engine="pil"):
     return payload
 
 
-def _st_cues_web(script, work):
+def _st_cues_web(script, work, deterministic=False):
     """调用 webengine.export_cues 导出页面提示点（engine=web 时）。"""
     we = _opt_module("webengine", "浏览器逐帧渲染需要 webengine.py；只用 PIL 路线可以不改 engine")
     entry = _web_entry(script)
@@ -1203,7 +1228,9 @@ def _st_cues_web(script, work):
         tl = {}
     style = _web_style_payload(we, script, tl, work)
     vp = (tl.get("video") or {})
-    data = we.export_cues(entry, style=style,
+    # export_cues 也要跟着确定性开关走：cues 是从**同一份页面**导出的，
+    # 非确定性光栅下拉出的时间点可能与帧渲染不一致（尤其着色器/粒子页面）。
+    data = we.export_cues(entry, style=style, deterministic=deterministic,
                           width=int(vp.get("out_w") or K.W),
                           height=int(vp.get("out_h") or K.H),
                           fps=int(tl.get("fps") or K.FPS))
@@ -1284,6 +1311,10 @@ def st_score(script, work, tl):
     明确报错并给迁移指引，不用 scorekit 的配乐模板兜底（零模板）。
     """
     print("== Score")
+    # 先解析设计：music_plan 要读 script["_style"] 里由 design 落下来的
+    # audio.music.* 覆盖（bpm/mode/gain_db）。以前这里先算 music_plan、后 resolve_style，
+    # 于是单跑 --stage score 时设计里的 bpm / mode=off 全部不生效（--stage all 反而对）。
+    plan_s_pre = resolve_style(script, work)
     mus = script.get("music") or {}
     music_path = os.path.join(work, "music.wav")
     plan, why = K.music_plan(script, has_music_file=os.path.exists(music_path))
@@ -1301,7 +1332,7 @@ def st_score(script, work, tl):
     # scorekit 没有风格表（本技能不提供模板），它的 render() 只剩 legacy 逐样本兼容路径。
     # 所以这里**没有 scorekit 回退**：scorekit 一旦回来当兜底，成片音乐就又变成一套
     # 固定模板，与"每条视频都不一样"直接冲突。
-    plan_s0 = resolve_style(script, work)
+    plan_s0 = plan_s_pre
     if plan_s0.get("legacy"):
         raise SystemExit(
             "[score] legacy 配乐路径已移除（零模板）：\n"
@@ -1477,6 +1508,9 @@ def st_audio(tl, work, script):
     total = float(tl["total"])
     voice = _voice_track(tl, script)
 
+    # 先解析设计再算 music_plan：design.audio.music.*（mode/gain_db/duck_db）要先进
+    # script 的缺省位，否则单跑 --stage audio 会把"设计说不要配乐"判成"沿用旧 music.wav"。
+    plan_s = resolve_style(script, work)
     mus = script.get("music") or {}
     music = None
     music_path = os.path.join(work, "music.wav")
@@ -1519,7 +1553,6 @@ def st_audio(tl, work, script):
         sfx = bus.bus[: int(round(total * K.SR))].copy()
         print("   音效: 旧版转场 whoosh（没有 cues.json）")
 
-    plan_s = resolve_style(script, work)
     # 风格化的 duck 深度：轻快/极简风格的配乐更"薄"，让位可以浅一点；
     # 电影/史诗要压得更狠。用户显式写 music.duck_db 时永远以用户为准。
     # 整体 +1 dB 的来由：更低的值（2.0/2.5/3.0/4.5）下配乐只比音效低 1.5 dB、duck 仅 3 dB，
@@ -1781,10 +1814,18 @@ def _render_chunk_worker(args):
     return out_path
 
 
-def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil"):
+def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil",
+              deterministic=False, reset_segments=False):
     print("== Frames（engine=%s）" % engine)
+    if reset_segments:
+        import shutil as _shutil
+        _sd = os.path.join(str(work), "segments")
+        if os.path.isdir(_sd):
+            _shutil.rmtree(_sd, ignore_errors=True)
+            print("   [reset-segments] 已清空 %s（本次全量重渲）" % _sd)
     if engine == "web":
-        return _st_frames_web(tl, work, script, jobs=jobs, resume=resume)
+        return _st_frames_web(tl, work, script, jobs=jobs, resume=resume,
+                              deterministic=deterministic)
     script = dict(script)
     script["_total"] = tl["total"]           # 场景算全局进度条要用
     # 分块 worker 是 spawn 出来的新进程：主题必须随快照走，否则子进程算出的
@@ -1806,24 +1847,40 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil"):
     seg_dir = os.path.join(work, "segments")
     os.makedirs(seg_dir, exist_ok=True)
     jobs = max(1, int(jobs))
-    chunk = int(script.get("chunk_frames") or 0) or \
-        int(round(total_frames / float(jobs) / float(tl["fps"]) / 4.0)) * 4 * int(tl["fps"])
-    chunk = max(int(tl["fps"]) * 2, int(round(chunk / int(tl["fps"]))) * int(tl["fps"]))
-    plan = []
-    f = 0
-    while f < total_frames:
-        f1 = min(total_frames, f + chunk)
-        plan.append((f, f1))
-        f = f1
-    print("   分块: %d 段 x 约 %d 帧，并行 %d" % (len(plan), chunk, jobs))
+    # 分块模式：
+    #   scene（默认）—— 一段一文件，指纹只含本段输入，改一句只重渲那一段；
+    #   chunk        —— 固定 N 帧一整块，块内任一句改动都要重渲整块（--frame-chunks 显式选）。
+    # 想回到旧行为：--frame-chunks，或 film.json 写 "chunk_mode": "chunk"。
+    chunk_mode = str(script.get("chunk_mode") or "").strip().lower()
+    if chunk_mode not in ("scene", "chunk"):
+        chunk_mode = "scene"
+    if script.get("chunk_frames"):
+        chunk_mode = "chunk"                       # 显式给 chunk_frames = 明确要固定块
+    if chunk_mode == "scene":
+        scene_bounds = _scene_frame_bounds(tl)
+        plan = [(f0, f1) for (_i, f0, f1) in scene_bounds]
+        chunk = 0
+        print("   分块: scene 模式 %d 段（按场景边界，改一句只重渲该段），并行 %d"
+              % (len(plan), jobs))
+    else:
+        scene_bounds = []
+        chunk = int(script.get("chunk_frames") or 0) or \
+            int(round(total_frames / float(jobs) / float(tl["fps"]) / 4.0)) * 4 * int(tl["fps"])
+        chunk = max(int(tl["fps"]) * 2, int(round(chunk / int(tl["fps"]))) * int(tl["fps"]))
+        plan = []
+        f = 0
+        while f < total_frames:
+            f1 = min(total_frames, f + chunk)
+            plan.append((f, f1))
+            f = f1
+        print("   分块: chunk 模式 %d 段 x 约 %d 帧，并行 %d" % (len(plan), chunk, jobs))
 
     script_path = os.path.join(work, "_script_snapshot.json")
     json.dump(script, open(script_path, "w", encoding="utf-8"), ensure_ascii=False)
     tl_path = os.path.join(work, "timeline.json")
     scenes_path = script.get("_scenes") or os.path.join(script["_dir"], "scenes.py")
 
-    # ---- 断点续跑的前置校验：计划变了就不许复用旧分块 ----
-    stamp = _frames_plan_stamp(tl, script, scenes_path, chunk)
+    # ---- 断点续跑的前置校验 ----
     stamp_path = os.path.join(seg_dir, "_plan.json")
     old_stamp = None
     if os.path.exists(stamp_path):
@@ -1831,14 +1888,40 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil"):
             old_stamp = (json.load(open(stamp_path, encoding="utf-8")) or {}).get("stamp")
         except Exception:                                   # noqa: BLE001
             old_stamp = "unreadable"
-    if resume and old_stamp and old_stamp != stamp:
-        raise SystemExit(
-            "[断点续跑] 分块计划已变化（timeline / scenes.py / 剧本 / 编码参数改过），\n"
-            "  旧分块会画出与当前时间轴不符的画面，拒绝拼接。\n"
-            "  确认要重渲就删掉分块目录再跑：rm -rf %s" % seg_dir)
+    scene_stamps = {}
+    if chunk_mode == "scene":
+        # scene 模式：整体计划指纹只用来发现"分块模式/总长/fps 变了"，**逐段复用**由
+        # _scene_stamps.json 决定（下面按段比对）。这样改一句台词不会掀翻整目录。
+        stamp = _frames_plan_stamp(tl, script, scenes_path, total_frames)
+        stamp_meta = dict(stamp=stamp, mode="scene", total=tl["total"],
+                          frames=tl["frames"], fps=int(tl["fps"]))
+        old_mode = ""
+        try:
+            with open(stamp_path, encoding="utf-8") as _fh:
+                old_mode = str((json.load(_fh) or {}).get("mode") or "")
+        except Exception:                                   # noqa: BLE001
+            old_mode = ""
+        if old_mode and old_mode != "scene" and not reset_segments and resume:
+            print("   [分块] 检测到上一轮是 %r 模式的旧分块：本轮按 scene 模式全量重渲"
+                  "（旧块不会被拼接）" % old_mode)
+            resume = False
+        sstamp_path = os.path.join(seg_dir, "_scene_stamps.json")
+        try:
+            with open(sstamp_path, encoding="utf-8") as _fh:
+                scene_stamps = json.load(_fh) or {}
+        except Exception:                                   # noqa: BLE001
+            scene_stamps = {}
+    else:
+        stamp = _frames_plan_stamp(tl, script, scenes_path, chunk)
+        stamp_meta = dict(stamp=stamp, mode="chunk", total=tl["total"],
+                          frames=tl["frames"], chunk=chunk)
+        if resume and old_stamp and old_stamp != stamp and not reset_segments:
+            raise SystemExit(
+                "[断点续跑] 分块计划已变化（timeline / scenes.py / 剧本 / 编码参数改过），\n"
+                "  旧分块会画出与当前时间轴不符的画面，拒绝拼接。\n"
+                "  确认要重渲：加 --reset-segments（等价于 rm -rf %s）" % seg_dir)
     with open(stamp_path, "w", encoding="utf-8") as fh:
-        json.dump(dict(stamp=stamp, total=tl["total"], frames=tl["frames"], chunk=chunk),
-                  fh, ensure_ascii=False)
+        json.dump(stamp_meta, fh, ensure_ascii=False)
 
     todo = []
     planned = set()
@@ -1851,12 +1934,25 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil"):
                 os.remove(os.path.join(seg_dir, n))
             except OSError:
                 pass
-    for (f0, f1) in plan:
+    new_scene_stamps = {}
+    for k, (f0, f1) in enumerate(plan):
         seg = os.path.join(seg_dir, "seg_%06d_%06d.mp4" % (f0, f1))
         planned.add(os.path.basename(seg))
-        if resume and _seg_usable(seg, int(f1) - int(f0)):
-            print("   skip 段 %d-%d（已存在）" % (f0, f1))
-            continue
+        if chunk_mode == "scene":
+            sidx = scene_bounds[k][0]
+            sst = _scene_chunk_stamp(tl, script, scenes_path, sidx, f0, f1, crf, preset, engine)
+            new_scene_stamps[os.path.basename(seg)] = sst
+            usable = resume and _seg_usable(seg, int(f1) - int(f0))
+            if usable and scene_stamps.get(os.path.basename(seg)) == sst:
+                print("   skip 段 %d-%d（本段输入未变）" % (f0, f1))
+                continue
+            if usable:
+                print("   rerun 段 %d-%d（本段内容变了：%s -> %s）"
+                      % (f0, f1, scene_stamps.get(os.path.basename(seg)), sst))
+        else:
+            if resume and _seg_usable(seg, int(f1) - int(f0)):
+                print("   skip 段 %d-%d（已存在）" % (f0, f1))
+                continue
         if os.path.exists(seg):
             # 存在但不可用（半截 / 时长不符）：删掉重渲，别让它混进拼接
             print("   [WARN] 段 %d-%d 已存在但帧数/时长对不上，重渲（%d 字节）"
@@ -1868,6 +1964,12 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil"):
         part = os.path.join(seg_dir, "_part_" + os.path.basename(seg))
         todo.append((tl_path, scenes_path, script_path, f0, f1, seg, crf, preset, part,
                      str(work)))
+    if chunk_mode == "scene":
+        try:
+            with open(os.path.join(seg_dir, "_scene_stamps.json"), "w", encoding="utf-8") as fh:
+                json.dump(new_scene_stamps, fh, ensure_ascii=False, indent=1)
+        except OSError:
+            pass
 
     # 旧计划留下的分块不会参与拼接，但会一直占盘：说出来，不静默
     stale = [n for n in os.listdir(seg_dir)
@@ -1937,7 +2039,7 @@ def _web_style_payload(we, script, tl=None, work=None):
         return None
 
 
-def _st_frames_web(tl, work, script, jobs=1, resume=True):
+def _st_frames_web(tl, work, script, jobs=1, resume=True, deterministic=False):
     """浏览器逐帧渲染：交给 webengine.render_full（分块并行 + 断点续跑 + 缺口检测）。
 
     页面的 window.DURATION / window.FPS 是切块与校验的唯一真值来源：
@@ -1983,7 +2085,11 @@ def _st_frames_web(tl, work, script, jobs=1, resume=True):
                              crf=int(script.get("crf", 17)),
                              preset=str(script.get("preset", "slow")),
                              style=style, width=canvas_w, height=canvas_h,
-                             fps=int(tl["fps"]))
+                             fps=int(tl["fps"]),
+                             # 页面的 random/时钟/光栅差异会让同一帧两次截图不同字节：
+                             # 要跨会话字节级复现必须显式打开（同 WEBENGINE_DETERMINISTIC=1），
+                             # 代价约 +22%/帧，所以不做默认。
+                             deterministic=bool(deterministic))
     except ValueError as e:
         # webengine 的断点续跑会比对块目录里的 _plan.json 指纹（页面/帧率/块长/crf/preset/画布），
         # 不一致就拒绝复用旧块。这里转成一行中文 + 可执行修法，别把 ValueError 的 traceback
@@ -2091,7 +2197,11 @@ def _qa_gates(lg, rep, deep, tl, work):
     srt = os.path.join(str(work), "sub.srt")
     got = 0
     if os.path.exists(srt):
-        got = len([b for b in open(srt, encoding="utf-8").read().strip().split("\n\n") if b.strip()])
+        # with：读句柄必须显式关闭。Windows 上杀软扫描窗口里未关闭的句柄会短暂锁文件，
+        # 紧接着 _finish_gates 里 gate 报告要写同一目录，偶发 PermissionError 会被记成
+        # "QC 报告写入失败"，把一次成功的渲染说成交付失败。
+        with open(srt, encoding="utf-8") as fh:
+            got = len([b for b in fh.read().strip().split("\n\n") if b.strip()])
     want = len(tl["scenes"])
     if not os.path.exists(srt):
         # 文件根本没有：sub 阶段没跑过，记 skipped（skipped != 通过）。
@@ -2112,10 +2222,21 @@ def _qa_gates(lg, rep, deep, tl, work):
         black_n = None
     else:
         black_n = rep.get("black_segments")
+    # black_segments 是**读第三方产物**（qa_frames 报告）：旧版本/手改成 "0 段" 这类
+    # 非数字值时，int() 会直接抛，让 st_qa 整个炸掉——而这里该记的是"判不了"。
+    _bn = None
+    if black_n is not None:
+        try:
+            _bn = int(black_n)
+        except (TypeError, ValueError):
+            _bn = None
     if black_n is None:
         lg.skip("G8", "首尾之外无长黑帧", "检测未执行（blackdetect 失败），本次没查")
-    elif int(black_n) > 0:
-        lg.fail("G8", "首尾之外无长黑帧", "检测到 %d 段长黑帧" % int(black_n))
+    elif _bn is None:
+        lg.skip("G8", "首尾之外无长黑帧",
+                "black_segments 不是整数（%r）：本次判不了" % (black_n,))
+    elif _bn > 0:
+        lg.fail("G8", "首尾之外无长黑帧", "检测到 %d 段长黑帧" % _bn)
     else:
         lg.ok("G8", "首尾之外无长黑帧", "0 段")
 
@@ -2373,7 +2494,7 @@ QA_ASR_RECALL_PASS = 0.85
 QA_ASR_RECALL_WARN = 0.72
 
 
-def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None):
+def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None, skip=False):
     """ASR 回读门禁：把成片音轨转回文字，和剧本逐句对账。
 
     为什么值得：容器/响度/帧级质检都默认"音轨里念的就是剧本那几句"。TTS 缓存串了、
@@ -2382,6 +2503,12 @@ def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None):
     """
     qa = cfg if isinstance(cfg, dict) else {}
     a = qa.get("asr") if isinstance(qa.get("asr"), dict) else {}
+    if skip:
+        # --qa-quick / --no-asr：迭代期跳过。**必须记 skipped 并写明原因**——
+        # "没执行"不等于"通过"，交付前的完整 qa 才是凭据。
+        lg.skip("G12", "ASR 回读（原稿 vs 成片旁白）",
+                "本次显式跳过（--qa-quick / --no-asr）：迭代期快速 QA 不跑 ASR，交付前请重跑完整 qa")
+        return None
     if a.get("enabled") is False:
         lg.skip("G12", "ASR 回读（原稿 vs 成片旁白）",
                 "本次显式关闭（qa.asr.enabled=false）")
@@ -2428,7 +2555,7 @@ def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None):
     return res
 
 
-def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode=""):
+def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=False):
     print("== QA")
     th = _theme_for(script, work) if script is not None else None
     shots, refs = [], []             # refs: [(frac 下标, PIL 原图)]
@@ -2509,7 +2636,9 @@ def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode=""):
     if sheet:
         print("   联系表:", sheet, "  <- 必须亲眼看")
     # ---- 帧级深检：单帧闪烁 / 画面空窗 / 音画同步 / 响度曲线 ----
-    deep = _qa_deep(film, work, tl, script)
+    # 转场边界由设计决定：plan 里有 transition.dur 才生成窗口，拿不到就老行为。
+    deep = _qa_deep(film, work, tl, script, theme=_theme_for(script, work),
+                    transition_windows=_qa_transition_windows(tl, _plan))
     if deep:
         for w in deep.get("warnings") or []:
             print("   [WARN][deep]", w)
@@ -2536,12 +2665,124 @@ def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode=""):
         _qa_beat_gate(lg, tl, work, script)
         _qa_duration_gate(lg, tl, script)
         _qa_vmaf_gate(lg, film, tl, work, scenes_mod, script, mode=vmaf_mode)
+        _qa_llm_cost_gate(lg, work, tl, script,
+                          routing_path=getattr(st_qa, "_llm_routing", ""),
+                          cache_min=getattr(st_qa, "_llm_cache_min", None),
+                          output_budget=getattr(st_qa, "_llm_output_budget", None))
         # ASR 回读最便宜（模板片 6 s），放最后跑：前面已经 fail 的片没必要再花这 6 秒。
-        _qa_asr_gate(lg, film, work, script, tl, cfg=((script or {}).get("qa") or {}))
+        _qa_asr_gate(lg, film, work, script, tl, cfg=((script or {}).get("qa") or {}),
+                     skip=bool(asr_skip))
     return errors
 
 
-def _qa_deep(film, work, tl, script):
+def _read_json_quiet(path):
+    """读 JSON，读不到/坏文件返回 None（用于"有没有上次的记录"这类不影响主流程的判断）。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def _qa_llm_cost_gate(lg, work, tl, script=None, routing_path="", cache_min=None,
+                      output_budget=None):
+    """G16 LLM 成本门禁：按 work/llm-cost.jsonl 判"便宜是不是真的"。
+
+    为什么放在这里、而不是脚本里自动记账：这条产线的代码**不调用 LLM**，真正的
+    推理发生在会话里的 agent 回合。所以账本只能由 agent 自己写（llmroute.py --record），
+    本函数负责**审计**：可缓存前缀占比、加权命中率、本可规则却调模型、输出预算、
+    旧内容记录。判据与阈值都在 llmroute.py 里（唯一真源），这里只做接线与记账。
+
+    三档语义照抄其它门禁：pass / fail / skipped（没账本 = 没查，**不是通过**）。
+    fail 是 advisory：不阻断成片（见 gates.ADVISORY_GATES），但报告里必须给修复建议。
+    """
+    lr = _try_module("llmroute")
+    if lr is None:
+        lg.skip("G16", "LLM 成本（能力档位 / 缓存命中 / 输出预算）",
+                "没有 llmroute.py（拷一份进 scripts/ 才能判成本）")
+        return None
+    content_hash = str(getattr(lg, "content_hash", "") or "")
+    try:
+        routing = lr.load_routing(routing_path or "")
+        res = lr.gate(str(work), content_hash,
+                      duration_s=(float(tl.get("total") or 0) if isinstance(tl, dict) else None),
+                      routing=routing,
+                      overrides={"cacheHitMin": cache_min, "outputBudgetBase": output_budget})
+    except Exception as e:                                  # noqa: BLE001
+        # 门禁自身出错必须记 fail（G11/G12 同一口径）：裸抛会让 --stage qa 连报告都写不出，
+        # 而"成本检查崩了"被静默当成通过，正是本模块最该防的那类假绿。
+        lg.fail("G16", "LLM 成本（能力档位 / 缓存命中 / 输出预算）", "门禁自身失败：%s" % e)
+        print("   [FAIL][G16]", e)
+        return None
+    status = res.get("status")
+    title = "LLM 成本（能力档位 / 缓存命中 / 输出预算）"
+    detail = str(res.get("detail") or "")
+    if status == "pass":
+        lg.ok("G16", title, detail)
+    elif status == "fail":
+        lg.fail("G16", title, detail)
+        print("   [WARN][G16] 成本门禁未达标（advisory：不阻断成片，但交付前该修）：", detail)
+        for f in res.get("fixes") or []:
+            print("       修复建议:", f)
+    else:
+        lg.skip("G16", title, detail)
+    # 摘要给 QC 报告渲染"成本修复建议"小节（gates.render_report 读 gates.json 的 llmCost）
+    lg.llm_cost = dict(status=status, detail=detail, metrics=res.get("metrics") or {},
+                       fixes=res.get("fixes") or [],
+                       thresholds=res.get("thresholds") or {},
+                       durationSec=res.get("durationSec"), records=res.get("records"))
+    return res
+
+
+def _qa_transition_windows(tl, plan):
+    """设计里的转场窗口 [(t0, t1), ...]；拿不到返回 None（= 不降级，旧行为）。
+
+    为什么窗口在 render.py 算而不是让 qa_frames 自己推：只有这里同时握着
+    "每个场景的起点" 和 "设计里 transition.dur"。qa_frames 只看成片像素，
+    它不知道场景从哪开始；让它去猜时间轴等于在门禁里复制一份时间轴逻辑，
+    两份一旦不同步就是下一条假红/假绿。窗口只覆盖转场本身（start -> start+dur），
+    不额外放宽：放宽会把转场之后真正的单帧闪烁一起吞进"结构"里。
+    """
+    if not isinstance(plan, dict):
+        return None
+    lang = plan.get("language")
+    tr = lang.get("transition") if isinstance(lang, dict) else None
+    if not isinstance(tr, dict):
+        return None
+    try:
+        dur = float(tr.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(dur) or dur <= 0.0:
+        return None                     # 硬切（dur=0）没有过渡带，不降级任何候选
+    out = []
+    for s in (tl or {}).get("scenes") or []:
+        try:
+            st0 = float(s.get("start") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(st0):
+            continue
+        out.append((st0, st0 + dur))
+    return out or None
+
+
+def _qa_theme_luma_max(theme):
+    """从主题里取空窗阈值（0–1）；取不到/非法返回 None（交给 qa_frames 的默认值）。
+
+    为什么必须传：designkit 对暗色主题推导 luma_max=0.030 并写进 theme，QC 报告也照它
+    打印"空窗阈值 luma_max=0.030"，但 qa_frames 内部写死 0.045。同一份报告两个口径，
+    暗底片（逐帧均值 0.039–0.053）会被判"画面空窗"，逼着人把整片提亮重渲。这里是
+    唯一该决定阈值的地方——报告里印的和判据用的必须是同一个数。
+    """
+    try:
+        v = float(((theme or {}).get("qa") or {}).get("luma_max"))
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+def _qa_deep(film, work, tl, script, theme=None, transition_windows=None):
     """调用 qa_frames.py 做帧级/时间轴级深检；没有这个模块就跳过（不阻断）。"""
     qf = _try_module("qa_frames")
     if qf is None:
@@ -2550,11 +2791,27 @@ def _qa_deep(film, work, tl, script):
     qa_dir = os.path.join(work, "qa")
     os.makedirs(qa_dir, exist_ok=True)
     cues_path = os.path.join(work, "cues.json")
+    luma_max = _qa_theme_luma_max(theme)
+    if luma_max is not None:
+        print("   [deep] 空窗阈值取自主题：luma_max=%.3f" % luma_max)
+    # 旧版 qa_frames 不认 transition_windows：盲传会抛 TypeError，被下面的通用 except
+    # 记成 _failed，G9 就从"降级了 N 条"退化成"深检没执行"——比误报更糟。
+    _tw_kw = {}
+    if transition_windows:
+        try:
+            _params = inspect.signature(qf.report).parameters
+        except (TypeError, ValueError):
+            _params = {}
+        if "transition_windows" in _params:
+            _tw_kw["transition_windows"] = transition_windows
+        else:
+            print("   [deep] qa_frames.py 不认 transition_windows（旧版），转场边界不参与降级")
     try:
         deep = qf.report(film, cues_json=cues_path if os.path.exists(cues_path) else None,
                          expect_duration=float(tl["total"]),
                          out_json=os.path.join(qa_dir, "deep.json"),
-                         out_png=os.path.join(qa_dir, "deep.png"))
+                         out_png=os.path.join(qa_dir, "deep.png"),
+                         luma_max=luma_max, **_tw_kw)
     except Exception as e:                                  # noqa: BLE001
         # 不能只打印就 return None：G9 的 skipped 文案会把"qa_frames 缺失"与"深检自己炸了"
         # 混成同一句，报告里看不出真实的失败原因（例如 0 帧解码、坏文件）。
@@ -2597,6 +2854,33 @@ def st_review(tl, work, script, out_mp4, report_path=""):
     outdir = os.path.join(work, "review")
     fdir = os.path.join(outdir, "frames")
     os.makedirs(fdir, exist_ok=True)
+    # ---- 来源指纹：成片换了就整目录作废重新抽帧（P0）----
+    # 帧名 = 段号_id_enter/settle_秒数。改章节号、改卡片文案都不改秒数 -> 文件名不变，
+    # 旧实现只判 os.path.exists 就直接复用，于是评审包整包是上一版的画面，评审者照着
+    # 错帧写结论（实测发生：帧 mtime 09:23，被评审的 mp4 已经是 10:17 的那一版）。
+    src_meta = dict(mp4=os.path.abspath(str(out_mp4)),
+                    size=int(os.path.getsize(out_mp4)),
+                    mtime=round(float(os.path.getmtime(out_mp4)), 3),
+                    frames=len(marks) * 2)
+    src_path = os.path.join(outdir, "_source.json")
+    prev_src = _read_json_quiet(src_path)
+    reuse = bool(prev_src) and all(prev_src.get(k) == src_meta[k] for k in ("mp4", "size", "mtime"))
+    if not reuse:
+        if prev_src:
+            print("   [review] 成片变了（size/mtime 与上次不同），作废旧验收帧重抽")
+        try:
+            for name in os.listdir(fdir):
+                if name.endswith(".png"):
+                    os.remove(os.path.join(fdir, name))
+        except OSError:
+            pass
+        try:
+            with open(src_path, "w", encoding="utf-8") as fh:
+                json.dump(src_meta, fh, ensure_ascii=False, indent=1)
+        except OSError:
+            pass
+    else:
+        print("   [review] 复用验收帧（成片未变）")
     made, missing = [], []
     for i, m in enumerate(marks):
         sid = str(m.get("id") or ("s%02d" % i))
@@ -2613,7 +2897,8 @@ def st_review(tl, work, script, out_mp4, report_path=""):
             cmd = [K.FFMPEG, "-y", "-v", "error", "-ss", "%.4f" % sec, "-i", str(out_mp4),
                    "-frames:v", "1", p]
             try:
-                r = subprocess.run(cmd, capture_output=True)
+                # 与 K._run 同口径：抽一帧不该无限等（坏成片会让 review 阶段挂死）
+                r = subprocess.run(cmd, capture_output=True, timeout=FRAME_EXTRACT_TIMEOUT_S)
             except Exception as e:                          # noqa: BLE001
                 missing.append("%s %s: %s" % (sid, kind, e))
                 continue
@@ -2759,11 +3044,11 @@ def _qa_beat_gate(lg, tl, work, script):
     任何既有门禁都量不到。而它恰恰是卡点片最容易翻车的点：BGM 换了、剪辑重排了、
     bpm 手改过，beat_data.json 还是上一版，音效就整片偏半拍。
 
-    三档口径：
-      * 没有音乐 / 没有卡点锚点  -> skipped（不假装通过）
-      * 网格算不出来(ok=false)   -> fail（有音乐却定不了拍，卡点片不可能对）
-      * 网格有、但残差 > 30ms    -> fail（"等距"不成立，卡点必然漂）
-      * 网格有、cue 有 beat 锚点 -> 复算每个 cue 与最近拍的距离，> 1 帧记问题
+    三档口径（判的是**锚点**，不是"有没有音乐"）：
+      * 没有 beat:/bar: 锚点         -> skipped（本片不做卡点，没有判定对象）
+      * 有锚点但没有网格 / ok=false  -> fail（卡点片定不了拍，落点必然漂）
+      * 网格有、但残差 > 30ms        -> fail（"等距"不成立，卡点必然漂）
+      * 网格有、锚点对不上           -> fail（按声明值精确复算，容差 1 帧）
     """
     has_music = bool((_music_path(script or {}, work)))
     data = None
@@ -2774,12 +3059,34 @@ def _qa_beat_gate(lg, tl, work, script):
                 data = json.load(fh)
         except Exception:                                       # noqa: BLE001
             data = None
-    if not has_music and not (data or {}).get("beats"):
-        lg.skip("G14", "节拍网格（卡点片 BPM/落点）", "没有音乐、也没有节拍网格：非卡点片")
+    # 先读"本片到底有没有卡点锚点"。旧逻辑只看 has_music：score 路线也有 work/music.wav，
+    # 没写任何 beat:/bar: 锚点时 G14 本来没有判定对象，却被往下判成 fail（把"没查"写成
+    # "查了没过"）；单跑 --stage qa 时 beat_data.json 还不存在，同样会踩。
+    anchors, cues_err = [], ""
+    cues_p = os.path.join(work, "cues.json")
+    if os.path.exists(cues_p):
+        try:
+            with open(cues_p, encoding="utf-8") as fh:
+                cj = json.load(fh)
+            anchors = [c for c in (cj.get("cues") or [])
+                       if str(c.get("at") or "").startswith(("beat:", "bar:"))]
+        except Exception as e:                                  # noqa: BLE001
+            cues_err = str(e)
+    if cues_err:
+        lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
+                "cues.json 读不了（%s）：无法判断本片有没有卡点锚点" % cues_err)
+        return
+    if not anchors:
+        why = "本片没有 beat:/bar: 锚点"
+        if not has_music and not (data or {}).get("beats"):
+            why = "没有音乐、也没有节拍网格"
+        lg.skip("G14", "节拍网格（卡点片 BPM/落点）",
+                why + "：G14 没有判定对象（非卡点片）")
         return
     if not data:
         lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
-                "有音乐但 work/beat_data.json 不存在（先跑 --stage beats）")
+                "有 %d 条卡点锚点但 work/beat_data.json 不存在（先跑 --stage beats）"
+                % len(anchors))
         return
     if not data.get("ok"):
         lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
@@ -2799,53 +3106,37 @@ def _qa_beat_gate(lg, tl, work, script):
         lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
                 "网格残差 %.1fms > 30ms（等距不成立，卡点会漂）" % resid)
         return
-    # cue 落点复算：只有写了 beat:/bar: 锚点的才需要对账
-    cues_p = os.path.join(work, "cues.json")
-    bad, offgrid, nbeat = [], [], 0
-    if os.path.exists(cues_p):
+    # 锚点落点复算：与写入端**共用同一个函数**（filmkit.cue_time），不再各写一份解析。
+    # 旧实现给 bar: 锚点留了 8.0 秒容差（beat: 却按 1 帧判），而写入端 cue_time 会把声明
+    # 里的偏移（如 bar:3+0.1）算进落点：漏掉偏移只会差 0.1s，永远落不进 8s 容差；
+    # 反过来，真的偏 5 秒也照样放过——这条判据当时基本不生效。
+    bad = []
+    try:
+        beats = [float(b) for b in (data.get("beats") or [])]
+    except (TypeError, ValueError):
+        beats = []
+    for c in anchors:
+        at = str(c.get("at") or "")
         try:
-            with open(cues_p, encoding="utf-8") as fh:
-                cj = json.load(fh)
-            beats = [float(b) for b in (data.get("beats") or [])]
-            for c in cj.get("cues") or []:
-                at = str(c.get("at") or "")
-                if not (at.startswith("beat:") or at.startswith("bar:")):
-                    continue
-                nbeat += 1
-                t = float(c.get("t") or 0.0)
-                if not beats:
-                    continue
-                if at.startswith("bar:"):
-                    T = float(data.get("T") or 0.0)
-                    t0 = float(data.get("t0") or 0.0)
-                    if T <= 0:
-                        continue
-                    # 小节锚点带偏移时，偏差就是它自己声明的偏移量
-                    num = at[4:].split("+")[0].split("-")[0]
-                    try:
-                        base = t0 + float(num) * 4.0 * T
-                    except ValueError:
-                        bad.append(at)
-                        continue
-                    if abs(t - base) > 8.0:
-                        bad.append(at)
-                    continue
-                nearest = min(beats, key=lambda b: abs(b - t))
-                if abs(nearest - t) > 1.0 / fps:
-                    offgrid.append("%s 偏 %.0fms" % (at, (t - nearest) * 1000))
-        except Exception as e:                                  # noqa: BLE001
-            bad.append("cues.json 读不了：%s" % e)
+            t = float(c.get("t") or 0.0)
+        except (TypeError, ValueError):
+            bad.append("%s 的落点 t 不是数字（%r）" % (at, c.get("t")))
+            continue
+        try:
+            want = float(K.cue_time(at, beat_data=data))
+        except (ValueError, TypeError) as e:
+            bad.append("%s 解析不了（%s）" % (at, e))
+            continue
+        if abs(t - want) > 1.0 / fps:
+            bad.append("%s 声明 %.3fs / 落点 %.3fs（差 %.0fms）"
+                       % (at, want, t, (t - want) * 1000))
     if bad:
         lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
-                "%d 条节拍锚点落不到网格上：%s" % (len(bad), "、".join(bad[:4])))
-        return
-    if offgrid:
-        lg.fail("G14", "节拍网格（卡点片 BPM/落点）",
-                "%d 条 cue 离最近拍超过 1 帧：%s" % (len(offgrid), "、".join(offgrid[:4])))
+                "%d 条卡点锚点对不上声明落点：%s" % (len(bad), "、".join(bad[:4])))
         return
     lg.ok("G14", "节拍网格（卡点片 BPM/落点）",
-          "%.2f BPM，%d 拍，残差 %.1fms；%d 条节拍 cue 全部在 1 帧内"
-          % (float(data.get("bpm") or 0), len(data.get("beats") or []), resid, nbeat))
+          "%.2f BPM，%d 拍，残差 %.1fms；%d 条卡点锚点全部在 1 帧内"
+          % (float(data.get("bpm") or 0), len(beats), resid, len(anchors)))
 
 def st_editlist(script, work, out_mp4=""):
     """剪辑交接清单 -> work/editlist.json + work/EDITLIST.md。
@@ -3037,6 +3328,16 @@ def _finish_gates(a, persist=True):
         mine_bypassed = [dict(b) for b in lg.bypassed]
         try:
             _rel = _reload_ledger_from_disk(a.work, lg)
+            if getattr(lg, "llm_cost", None) is None:
+                # 本轮没跑 qa（mux/accept 等）时把上一轮的 G16 摘要搬过来：
+                # 报告是交付凭据，不能越签越少（成本修复建议被擦掉等于没给法）。
+                try:
+                    _gj = json.load(open(os.path.join(a.work, "gates.json"),
+                                         encoding="utf-8"))
+                    if isinstance(_gj.get("llmCost"), dict):
+                        lg.llm_cost = dict(_gj["llmCost"])
+                except (OSError, json.JSONDecodeError, AttributeError):
+                    pass
         except Exception as e:                              # noqa: BLE001
             _rel = 0
             print("   [WARN] 旧门禁账本没能合并（%s）：本次报告只含本轮条目" % e)
@@ -3232,7 +3533,7 @@ def run_batch(a):
         if j.get("scenes"):
             cmd += ["--scenes", j["scenes"]]
         cmd += ["--engine", a.engine] if a.engine else []
-        cmd += ["--cost"] if a.cost else []
+        cmd += ["--no-cost"] if not a.cost else []
         cmd += ["--strict-gates"] if a.strict_gates else []
         # --layout 必须透传：父进程的 _early_layout 只作用于父进程，子进程是独立进程，
         # argv 里没有 --layout 就按横屏渲——批量出竖屏片会静默全变横屏。
@@ -3324,7 +3625,7 @@ def _proposal_gate(a):
 
 # ---------------------------------------------------------------- 场景模块定位
 def _builtin_scenes() -> str:
-    """本技能内置的场景绘制模块路径（<SKILL_DIR>/assets/scenes.py）。"""
+    """本技能内置的场景绘制模块路径（技能目录下的 assets/scenes.py）。"""
     cand = (Path(__file__).resolve().parent.parent / "assets" / "scenes.py")
     return str(cand) if cand.exists() else ""
 
@@ -3371,10 +3672,14 @@ def main():
                          "（默认只打印来源与指纹，不阻断）")
     ap.add_argument("--out", default="out/film.mp4")
     ap.add_argument("--work", default="work")
-    ap.add_argument("--stage", default="all", choices=STAGES)
+    ap.add_argument("--stage", default="all",
+                    help="阶段：all（默认）/ 单个阶段 / 逗号分隔多个（如 tts,layout —— 按依赖顺序归一，"
+                         "与 footage.py 的 --stage 口径一致）。合法值：%s" % " / ".join(STAGES))
     ap.add_argument("--engine", default="", choices=("", "pil", "web"),
                     help="渲染引擎：pil=逐帧 Pillow（默认）；web=无头浏览器（需 webengine.py + 页面）")
-    ap.add_argument("--jobs", type=int, default=1, help="分块并行渲染进程数（frames 阶段）")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="分块并行渲染进程数（frames 阶段）。0（默认）= 自动："
+                         "min(4, max(1, cpu//2))；1 = 单进程整片渲染（--resume 不生效）")
     ap.add_argument("--plate", default="",
                     help="干净画面 mp4（无字幕无音效）；--stage jianying 用它当素材盘")
     ap.add_argument("--no-subs", action="store_true",
@@ -3383,7 +3688,14 @@ def main():
                     help="画布布局：landscape=1920x1080（默认）；portrait=1080x1920（**实验性**，"
                          "版式骨架与 compare/process/chart 的构图内部都已竖屏原生，"
                          "但排版节奏（停留窗口、estimate 耗时基准）未按竖屏复核）")
-    ap.add_argument("--resume", action="store_true", help="复用已存在的分块")
+    ap.add_argument("--resume", action="store_true",
+                    help="复用已存在的分块（计划变了会拒绝复用，见 --reset-segments）")
+    ap.add_argument("--frame-chunks", action="store_true",
+                    help="分块模式改回『固定 N 帧一整块』（旧行为）。默认 scene 模式："
+                         "一段一文件、指纹只含本段，改一句只重渲该段")
+    ap.add_argument("--reset-segments", action="store_true",
+                    help="frames 前先删掉 work/segments（计划变化后强制重渲时用，"
+                         "等价于手动 rm -rf；与 --resume 同时给时本参数优先）")
     ap.add_argument("--force-tts", action="store_true", help="丢弃 TTS 缓存重新合成")
     ap.add_argument("--force-music", action="store_true", help="丢弃配乐重出（score 阶段）")
     ap.add_argument("--stills", default="", help="stills 阶段用：逗号分隔的 id:秒")
@@ -3403,21 +3715,87 @@ def main():
                     help="跳过人工签核检查（会在 QC 报告里留痕，不算通过）")
     ap.add_argument("--require-proposal", action="store_true",
                     help="把'提案未确认'当成失败（默认只警告；先跑 propose.py 再出片）")
-    ap.add_argument("--cost", action="store_true",
-                    help="每个 stage 往 work/cost.jsonl 记一行实测耗时")
+    ap.add_argument("--llm-routing", default="",
+                    help="路由配置路径（缺省用 assets/llm-routing.example.json；G16 用同一份判档位）")
+    ap.add_argument("--llm-cache-min", type=float, default=None,
+                    help="覆盖 G16 的可缓存前缀占比/命中率下限（缺省 0.80）")
+    ap.add_argument("--llm-output-budget", type=int, default=None,
+                    help="覆盖 G16 的输出 token 预算基数（缺省 8000，另加 2500/分钟）")
+    ap.add_argument("--no-cost", action="store_true",
+                    help="不写 work/cost.jsonl（默认写：每个 stage 一行实测耗时，事后归因靠它）")
     # ---- 批量 / 画质门禁 ----
     ap.add_argument("--batch", default="",
                     help="批量清单（JSON 数组或 {\"films\":[...]}，≤100 条）："
                          "先全量预检，再逐条渲染，单条失败不阻断其余")
+    ap.add_argument("--qa-quick", action="store_true",
+                    help="迭代期快速 QA：跳过 G11 VMAF/SSIM 与 G12 ASR 回读（其余照跑；"
+                         "报告里记 skipped 并写明原因，不算通过）。交付前必须再跑一次完整 qa")
+    ap.add_argument("--no-asr", action="store_true",
+                    help="只跳过 G12 ASR 回读（VMAF 照跑）")
     ap.add_argument("--vmaf", default="", choices=("", "full", "sample", "off"),
                     help="qa 阶段的全片 VMAF/SSIM 模式（缺省读 film.json 的 qa.vmaf.mode）")
     ap.add_argument("--no-preflight", action="store_true",
                     help="跳过渲染前资源预检（会在 QC 报告里留痕，不算通过）")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="浏览器引擎（--engine web）跨会话字节级可复现：软件光栅，代价约 +22%%/帧。"
+                         "PIL 引擎本身就是确定性的，不需要它。（等价于 WEBENGINE_DETERMINISTIC=1）")
     ap.add_argument("--preview", default="",
                     help="只渲前 N 秒做预览片（出 out/preview/*.mp4 + .gif），不写交付报告")
     ap.add_argument("--run-id", default="",
                     help="本次运行的标签（写进 QC 报告，便于对照多版本）")
     a = ap.parse_args()
+    # ---- 参数归一化（都放在这一处，后文只读归一化后的值）----
+    # 1) --cost 反转为 --no-cost：耗时台账默认写（事后归因全靠它），要省 IO 才关。
+    a.cost = not bool(getattr(a, "no_cost", False))
+    # 2) --jobs 0 = 自动：默认单进程会让"改一句重渲 9767 帧"变成每次 8 分钟的等待。
+    if int(getattr(a, "jobs", 0) or 0) <= 0:
+        try:
+            _cpu = os.cpu_count() or 4
+        except Exception:                                   # noqa: BLE001
+            _cpu = 4
+        a.jobs = max(1, min(4, max(1, _cpu // 2)))
+    # 3) --stage 支持逗号分隔多值（与 footage.py 一致）：拆开后**逐个 stage 重入本命令**，
+    #    而不是在进程内循环——每个 stage 的收尾（gates/manifest 落盘、退出码）都按单 stage
+    #    语义写好了，进程内循环会把"一次运行的结论"拆散。重入用环境变量防无限递归。
+    _stage_raw = str(getattr(a, "stage", "all") or "all").strip()
+    # 单值也要校验：以前 --stage typo 会穿过所有分支，最后只打印"门禁汇总 pass 0 · fail 0"
+    # 并退出 0——看上去像"这个阶段跑完了"，实际一步没跑（多值路径早就在校验，单值漏了）。
+    _stage_parts = [s.strip() for s in _stage_raw.split(",") if s.strip()]
+    _bad_any = [s for s in _stage_parts if s not in STAGES]
+    if _bad_any:
+        raise SystemExit("[stage] 不认识这些阶段：%s\n  合法值：%s"
+                         % ("、".join(_bad_any), " / ".join(STAGES)))
+    if "," in _stage_raw and not os.environ.get("FILMKIT_STAGE_REENTRY"):
+        _wanted = _stage_parts
+        _order = {n: i for i, n in enumerate(STAGES)}
+        _wanted = sorted(dict.fromkeys(_wanted), key=lambda s: _order.get(s, 999))
+        print("[stage] 多阶段：%s（按依赖顺序逐个执行）" % " → ".join(_wanted))
+        _env = dict(os.environ, FILMKIT_STAGE_REENTRY="1")
+        for _st in _wanted:
+            _argv = [sys.executable, os.path.abspath(__file__)]
+            for _k, _v in vars(a).items():
+                # 只跳过 None / False / 空串：数值 0 是**有效开关值**
+                # （--llm-cache-min 0 / --llm-output-budget 0 / --jobs 0 等），
+                # 以前用 `or _v in (..., 0)` 把它一起丢掉，子进程会按默认值跑。
+                if _k in ("stage", "cost", "jobs"):
+                    continue
+                if _v is None or _v is False or _v == "":
+                    continue
+                _flag = "--" + _k.replace("_", "-")
+                if isinstance(_v, bool):
+                    _argv.append(_flag)
+                elif isinstance(_v, list):
+                    _argv.extend([_flag] + [str(x) for x in _v])
+                else:
+                    _argv.extend([_flag, str(_v)])
+            _argv.extend(["--stage", _st, "--jobs", str(a.jobs)])
+            if not a.cost:
+                _argv.append("--no-cost")
+            _rc = subprocess.call(_argv, env=_env)
+            if _rc != 0:
+                print("[stage] 阶段 %s 失败（退出码 %d），后续阶段不再执行" % (_st, _rc))
+                return _rc
+        return 0
     if a.layout:
         _early_layout(["--layout", a.layout])    # 与顶部扫描同一逻辑（--batch 也走这里）
     if (os.environ.get("VIDEO_STUDIO_LAYOUT") or "").strip().lower() in (
@@ -3508,7 +3886,9 @@ def main():
     # --stage all 的真实顺序（与下面 dispatch 的先后一致）：beats 必须排在 cues 前
     # （cue 的 beat: 锚点要靠网格解析），editlist 排在 qa 后（要读 cues.json 的音效落点）。
     # jianying 不在里面：它是出口（要 --no-subs 的干净画面），不是出片必经。
-    _ALL_ORDER = ("style", "tts", "layout", "beats", "cues", "score", "sfx", "audio",
+    # 顺序必须与下面的 dispatch 一致：**score 在 beats/cues 之前**——cues 要对着这一版的
+    # music.wav 解拍（G14 的 musicFp 校验），排后面会拿上一轮的音乐建网格。
+    _ALL_ORDER = ("style", "tts", "layout", "score", "beats", "cues", "sfx", "audio",
                   "frames", "mux", "qa", "editlist")
 
     def _planned(stage_name):
@@ -3894,7 +4274,8 @@ def main():
     if stage in ("all", "cues"):
         tl = tl if stage == "all" else ensure_tl()
         _t0 = _stage_begin("cues")
-        cues = st_cues(script, a.work, tl, engine=engine)
+        cues = st_cues(script, a.work, tl, engine=engine,
+                       deterministic=bool(a.deterministic))
         _stage_end("cues", _t0,
                    n_cues=(len((cues or {}).get("cues") or []) if isinstance(cues, dict) else None))
     if stage in ("all", "sfx"):
@@ -3995,7 +4376,12 @@ def main():
             except SystemExit as _e:
                 print("   [WARN] 没解析出 design（G13 版式门禁会记 skipped）：%s" % _e)
         _t0 = _stage_begin("qa")
-        errs = st_qa(a.out, tl, a.work, scenes_mod=mod, script=script, vmaf_mode=a.vmaf)
+        st_qa._llm_routing = a.llm_routing
+        st_qa._llm_cache_min = a.llm_cache_min
+        st_qa._llm_output_budget = a.llm_output_budget
+        errs = st_qa(a.out, tl, a.work, scenes_mod=mod, script=script,
+                     vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
+                     asr_skip=bool(a.qa_quick or a.no_asr))
         _stage_end("qa", _t0)
         _check_signoff("qa")
         rc = _finish_gates(a)
@@ -4023,8 +4409,11 @@ def main():
             if engine == "pil":
                 mod = load_scenes()
             _t0 = _stage_begin("frames")
+            if a.frame_chunks:
+                script = dict(script, chunk_mode="chunk")
             silent = st_frames(tl, a.work, mod, script, jobs=a.jobs, resume=a.resume,
-                               engine=engine)
+                               reset_segments=bool(a.reset_segments),
+                               engine=engine, deterministic=bool(a.deterministic))
             _stage_end("frames", _t0, frames=int(tl["frames"]))
             if stage == "frames":
                 _LEDGER.ok("frames", "逐帧渲染", "%d 帧（%s）" % (int(tl["frames"]), engine))
@@ -4046,8 +4435,12 @@ def main():
                 return 1 if (rc or _LEDGER.fails()) else 0
             if stage == "all":
                 _t0 = _stage_begin("qa")
+                st_qa._llm_routing = a.llm_routing
+                st_qa._llm_cache_min = a.llm_cache_min
+                st_qa._llm_output_budget = a.llm_output_budget
                 errs = st_qa(film, tl, a.work, scenes_mod=mod, script=script,
-                             vmaf_mode=a.vmaf)
+                             vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
+                             asr_skip=bool(a.qa_quick or a.no_asr))
                 _stage_end("qa", _t0)
                 rc = _finish_gates(a)
                 if errs or rc:

@@ -3044,12 +3044,9 @@ def list_recipes() -> list:
 # 自检
 # ============================================================================
 def _ensure_utf8_stdout() -> None:
-    """Windows 控制台/管道默认不是 UTF-8：自检与 CLI 打印中文前先切一下（import 时不动）。"""
-    for s in (sys.stdout, sys.stderr):
-        try:
-            s.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                  # 非 tty / 老环境：忽略
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _find_ffmpeg() -> str:

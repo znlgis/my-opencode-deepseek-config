@@ -382,10 +382,15 @@ def _next_steps(mode, brief, work, form=3):
         overlay = ("python <SKILL_DIR>/scripts/compose.py --footage footage.json "
                    "--overlay overlay.json --work %s --out out/film.mp4 --stage all" % work)
         if form == 1:
-            return [footage,
-                    "形态 1（按段拼接）的图文段：" + propose,
-                    "拼之前跑 matchstyle.py 把图文段配色/画幅锚到素材上；再 ffmpeg concat"
-                    "（两段拼接必然有风格断层，先看 references/hybrid-overlay.md §0 的取舍）"]
+            hybrid = ("python <SKILL_DIR>/scripts/hybrid.py --footage footage.json "
+                      "--script film.json --work %s --out out/film.mp4 --stage all" % work)
+            return [propose,
+                    "图文段提案确认后，一条命令串起两段（素材段 + 图文段 + 可选片尾卡）：" + hybrid,
+                    "hybrid.py 会自动统一 pix_fmt / 时基 / 音频再拼接——这三样手拼各错一次就废一次"
+                    "（yuvj420p vs yuv420p 的颜色范围、copy 后 avg_frame_rate 走形、音频码率不一致）；"
+                    "要片尾来源卡就加 --end-card work/endcard.png",
+                    "想让图文段配色贴近素材：先跑 matchstyle.py 再重新 --adopt "
+                    "（两段拼接仍有风格断层，先看 references/hybrid-overlay.md §0）"]
         return [footage,
                 "然后写 overlay.json（素材打底 + 只在必要处叠小面积信息，自绘面积目标 <=15%，机器审计 warn 20% / fail 30%），再跑：" + overlay,
                 "默认走形态 3：素材就是画面，不需要 propose / matchstyle。\n"
@@ -461,11 +466,6 @@ def question_payload(topic=""):
             row["recommend_reason"] = rec["why"]
         rows.append(row)
     return rows
-
-
-def _default_answers():
-    return {q["id"]: q["default"] for q in QUESTIONS
-            if q.get("default") and q["kind"] != "text"}
 
 
 def _norm_value(q, raw):

@@ -3,7 +3,7 @@
 
 用法
 ----
-    python tools/estimate.py --script film.json [--work work] [--jobs 4]
+    python <SKILL_DIR>/tools/estimate.py --script film.json [--work work] [--jobs 4]
                              [--engine pil|web] [--rerender 1.4] [--json]
 
 做四件事
@@ -26,7 +26,7 @@
 
 基准来源
 --------
-  所有速度常量集中在下面"基准常量"一节，出处是 skills/video-studio/references/machine-facts.md §12
+  所有速度常量集中在下面"基准常量"一节，出处是 skills/video-studio/references/machine-facts.md
   （作者机器 2026-11-07 实测：Ryzen AI 9 HX 370 / 12C24T / 无 NVIDIA）。
   换机后先重测再采信——这些数字决定预演准不准，别凭感觉调。
 """
@@ -80,17 +80,17 @@ QA_SEC_PER_SEC = (0.12, 0.25)       # 随片长：帧级深检流式解码 + 响
 UNMEASURED_BAND = 0.30              # 没有实测的阶段（layout/cues/sfx/audio）给 ±30% 的区间，别假装精确
 # G11（全片 VMAF/SSIM）：参考帧由场景函数**重渲一遍**再喂 libvmaf，成本跟帧数走、
 # 与 frames 阶段同量级。实测口径差异极大：qavmaf 作者 29 s 片 12.0 s（≈0.40× 片长）；
-# references/machine-facts.md §12 同一部夹具片 14.2 s；同机另一轮负载下 28.8 s。这里取 0.40–1.00× 片长
+# SKILL.md §12 同一部夹具片 14.2 s；同机另一轮负载下 28.8 s。这里取 0.40–1.00× 片长
 # （下限=干净机、上限=争 CPU 的长片外推），固定开销单独列 1–2 s。
 # 注：1.0–1.6× 这类没有实测支撑的系数会把 29 s 片算成 31–50 s（实际 12–29 s），
 # 预演总量系统性偏大近 2 倍——"拍脑袋的悲观系数"比低估更糟：排期会按假的数字走。
 VMAF_BASE_SEC = (1.0, 2.0)          # 起渲染进程 + 参考帧管线搭建
 VMAF_SEC_PER_SEC = (0.40, 1.00)     # 每片长秒（参考帧重渲 + libvmaf 逐帧比）
 
-# 校准出处：换成你自己的机器前，请按 references/machine-facts.md §12 重测并回填——这些数字决定预演准不准。
+# 校准出处：换成你自己的机器前，请按 SKILL.md §12 重测并回填——这些数字决定预演准不准。
 CALIBRATION = dict(
     machine=("AMD64 Family 26 Model 36 Stepping 0（24 逻辑核）/ Windows；"
-             "references/machine-facts.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T / Radeon 890M"
+             "SKILL.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T / Radeon 890M"
              "（是否同一台未核实，只保证这些数字是在上述 24 逻辑核机器上测的）"),
     measured_at="2026-11-10",
     sdk="video-studio scripts（ffmpeg 自带 x264）",
@@ -110,7 +110,7 @@ VIDEO_MBPS = (1.2, 3.0)              # crf17 @1080p30 图文内容（暗底大�
 AUDIO_MBPS = 0.192                   # AAC 192 kbps
 QA_DISK_BYTES = 12 * 1024 * 1024     # 联系表 + 静帧 + deep.png
 BASELINE_NOTE = ("区间来自本机实测（机型/样本见下方 calibration；"
-                 "references/machine-facts.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T）；换机请先重测再采信")
+                 "SKILL.md §12 记录的作者机是 Ryzen AI 9 HX 370 / 12C24T）；换机请先重测再采信")
 
 def _canvas():
     """当前画布与是否为竖屏。
@@ -119,7 +119,7 @@ def _canvas():
     三条路都不抛异常：estimate 是"开渲前预演"，它自己不该因为取不到画布而崩。
     """
     try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
         import layoutkit                                # noqa: PLC0415
         return int(layoutkit.W), int(layoutkit.H)
     except Exception:                                   # noqa: BLE001
@@ -166,7 +166,7 @@ STAGE_LABELS = {
 def _setup_stdio():
     """输出被管道/文件重定向时把 stdout/stderr 切到 UTF-8（与 render.py 同一口径）。
 
-    Windows 下 python tools/estimate.py ... | tee log 的 stdout 默认是 GBK 代码页，
+    Windows 下 python <SKILL_DIR>/tools/estimate.py ... | tee log 的 stdout 默认是 GBK 代码页，
     中文会乱码；真实控制台保持系统编码，交互运行时中文照样正常。
     """
     for stream in (sys.stdout, sys.stderr):
@@ -196,7 +196,7 @@ def load_script(path, as_json=False):
     p = Path(path).expanduser()
     if not p.exists():
         _die("找不到剧本 %s（--script 指向你自己的 film.json；"
-             "技能自带的测试样例是 <SKILL_DIR>/assets/film.json，"
+             "技能里只有一个用于测试的样例 skills/video-studio/assets/film.json，"
              "它不是要抄的模板）" % p, as_json)
     try:
         raw = p.read_text(encoding="utf-8")
@@ -249,7 +249,7 @@ def _pad(s, width):
 
 
 def _fmt_bytes(n):
-    """十进制单位（1 GB = 10^9 B）：和 references/machine-facts.md §12 的口径一致（1080p30 的 30 s ≈5.6 GB）。"""
+    """十进制单位（1 GB = 10^9 B）：和 SKILL.md §12 的口径一致（1080p30 的 30 s ≈5.6 GB）。"""
     n = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if n < 1000.0 or unit == "TB":
@@ -280,7 +280,7 @@ def _qavmaf_sample_step(vcfg=None):
     except (TypeError, ValueError):
         pass
     try:
-        scripts = str(Path(__file__).resolve().parent.parent / "scripts")
+        scripts = str(Path(__file__).resolve().parent / "scripts")
         if scripts not in sys.path:
             sys.path.insert(0, scripts)
         import qavmaf
@@ -497,7 +497,7 @@ def build_report(script_path, script, args):
     # 预演必须跟着走，否则 720p 片会被按 1080p 估帧数与磁盘。
     try:
         import sys as _sys
-        _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+        _sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
         import filmkit as _FK
         _vp = _FK.video_plan(script)
     except ImportError as e:
@@ -645,11 +645,11 @@ def build_report(script_path, script, args):
         vmaf_note = "本次不跑（--vmaf off 或 engine=web）"
     elif vmaf_mode == "sample":
         vmaf_note = ("sample 模式每 %d 帧取 1 帧：逐帧成本只算 1/%d，参考帧管线固定开销照付。"
-                     "同机负载不同实测能差近 2×（references/machine-facts.md §12：14.2 s / 另一轮 28.8 s）"
+                     "同机负载不同实测能差近 2×（SKILL.md §12：14.2 s / 另一轮 28.8 s）"
                      % (vmaf_step, vmaf_step))
     else:
         vmaf_note = ("全片逐帧比较（参考帧=场景函数重渲染，不是成片抽帧）。同机负载不同"
-                     "实测能差近 2×（references/machine-facts.md §12：14.2 s / 另一轮 28.8 s）")
+                     "实测能差近 2×（SKILL.md §12：14.2 s / 另一轮 28.8 s）")
 
     stages = [
         dict(stage="tts", lo=tts_lo, hi=tts_hi, measured=True,

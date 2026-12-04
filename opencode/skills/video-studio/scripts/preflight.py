@@ -55,26 +55,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _early_layout(argv=None):
     """在 import filmkit/previewkit **之前**把 --layout 落到环境变量。
 
-    为什么要在模块顶部做：scenes.py 写的是 `from filmkit import W, H`，而 filmkit 的 W/H
-    来自 layoutkit —— 值在导入那一刻就绑死了。等 argparse 解析完再设环境变量，此时画布
-    早就定了，`--layout portrait` 会静默失效（最坏的那种 bug：以为在出竖屏，实际是横屏）。
-    与 render.py 同一条纪律（那边是为了 `--stage frames`，这边是为了提案/校验）。
-
-    只认 `--layout X` 与 `--layout=X` 两种写法；别的参数一概不碰。
+    Thin wrapper：真正实现在 _bootstrap.early_layout（唯一一份，带白名单校验）。
+    这段以前抄了 4 份，其中三份没校验，非法值会灌进环境变量让 filmkit 在 import 期
+    抛 traceback，argparse 的 choices 报错永远到不了用户眼前。
     """
-    import os as _os, sys as _sys
-    args = list(_sys.argv[1:] if argv is None else argv)
-    want = ""
-    for i, tok in enumerate(args):
-        if tok == "--layout" and i + 1 < len(args):
-            want = args[i + 1]
-            break
-        if tok.startswith("--layout="):
-            want = tok.split("=", 1)[1]
-            break
-    if want:
-        _os.environ["VIDEO_STUDIO_LAYOUT"] = want
-
+    from _bootstrap import early_layout
+    return early_layout(argv)
 
 _early_layout()
 
@@ -643,7 +629,7 @@ def _web_entry(script):
 
 
 def _skill_web_template():
-    """技能自带的 web 模板页（<SKILL_DIR>/assets/web/index.html）；找不到返回 ""。
+    """技能自带的 web 模板页（assets/web/index.html）；找不到返回 ""。
 
     preflight.py 在 scripts/ 下，模板资产在兄弟目录 assets/web/。它的用途只有一句：
     engine=web 缺页面时告诉用户"模板在哪"，而不是自己拿模板当项目页面（render 不会用它）。

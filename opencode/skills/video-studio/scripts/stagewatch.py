@@ -71,8 +71,11 @@ STAGE_IO = {
     "audio":   dict(sources=["script"],
                     inputs=["tts.json", "timeline.json", "music.wav", "sfx.wav"],
                     outputs=["audio.wav"]),
+    # frames 只读 timeline（+ scenes.py / design 走 sources）：画面本身既不读 audio.wav
+    # 也不读 cues.json。以前把两个声音产物列成 input，于是重跑 tts/audio 后单跑
+    # `--stage frames --strict-stale` 会被判过时直接失败——白等一次全量重渲。
     "frames":  dict(sources=["script", "scenes", "design"],
-                    inputs=["timeline.json", "audio.wav", "cues.json"],
+                    inputs=["timeline.json"],
                     outputs=["silent.mp4"]),
     "mux":     dict(sources=["script"], inputs=["silent.mp4", "audio.wav"], outputs=[]),
     # gates.json 不列进 qa 的产物：它由 _finish_gates 在 style/frames/mux/qa 任何一次收尾时
@@ -107,7 +110,7 @@ RERUN_HINT = {
     "score":   "python render.py --stage score audio mux qa",
     "sfx":     "python render.py --stage sfx audio mux qa",
     "audio":   "python render.py --stage audio mux qa",
-    "frames":  "python render.py --stage frames mux qa  （分块缓存会被指纹拒绝，需 rm -rf work/segments）",
+    "frames":  "python render.py --stage frames mux qa  （加 --resume 只补失效段；改了设计/时间轴想强制全量再 --reset-segments）",
     "mux":     "python render.py --stage mux qa",
     "qa":      "python render.py --stage qa editlist",
     "beats":   "python render.py --stage beats cues sfx audio frames mux qa",
@@ -394,7 +397,7 @@ def report(work, stages=None, strict=False, allow_stale=False, ledger=None, writ
     pending: 本次命令行要跑的 stage 集合（见 check）。其中"本阶段会重算"的输入变化
              标 soft，照实打印但不参与 strict 判定。
     """
-    out = write or (lambda level, msg: print(msg))
+    out = write or (lambda _level, msg: print(msg))
     rows = explain(work, stages, sources, self_built=self_built, pending=pending)
     problems = [(r["stage"], i) for r in rows for i in r["issues"]]
     warns, errs = [], []
@@ -449,16 +452,12 @@ def report(work, stages=None, strict=False, allow_stale=False, ledger=None, writ
 
 
 def _setup_stdio():
-    """重定向到管道/文件时切 UTF-8：Windows 默认代码页是 GBK，中文与 →/—/✓ 会乱码
-    甚至 UnicodeEncodeError。与 render.py / studio.py 同一口径。
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。
 
     只在 __main__ 里调用：本模块被 render.py import，模块级改 stdout 会污染调用方。
     """
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                                   # noqa: BLE001
-            pass
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 if __name__ == "__main__":

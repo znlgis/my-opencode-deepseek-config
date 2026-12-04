@@ -361,4 +361,4 @@ python <SKILL_DIR>/scripts/propose.py --adopt --work work --script film.json
 并给出两步指引，而不是静默回落一套默认外观——静默回落等于用一套不存在的模板出片。
 
 外观细节（配色怎么解、主题 35 个字段、如何手写一份设计）见
-[references/appearance.md](references/appearance.md)。提案流程与契约见 [references/proposal.md](references/proposal.md)。
+[references/appearance.md](appearance.md)。提案流程与契约见 [references/proposal.md](proposal.md)。

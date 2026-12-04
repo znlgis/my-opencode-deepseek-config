@@ -18,7 +18,11 @@ PIL 路线的十种构图各自摆绝对坐标（kicker/title/sub/panel），一
   * 两个不同文本的框**相交面积** >= 较小框面积的 18% -> error；
   * 框越出 SAFE 安全区（上下左右各 2px 容差）-> error；
   * 框落进字幕带 SUB_BAND -> warning（字幕带由 frame 层叠在画面上，正文不该压进去）；
-  * 角色为 hud / number / decor 的框不参与两两相交判定（设计允许它们与正文重叠）。
+  * 角色为 hud / number / decor 的框不参与两两相交判定（设计允许它们与正文重叠）；
+  * 框内文字被渲染器硬截断（剧本字数 > 该构图的显示上限）-> error。
+    这是**静态**判定：scenes.py 的画面上限由它自己的 display_cap(scene) 声明
+    （statement 是 24 字），这里只负责拿剧本去比——门禁不抄第二个上限数字。
+    旧版 scenes.py 没有 display_cap 时只记一行 skipped 说明，不冒充查过。
 
 三档语义（与其它门禁一致）：
   * pass：真的查了，且 0 error；
@@ -98,6 +102,16 @@ def scan(tl, scenes_mod, script, safe=None, sub_band=None, max_scenes=None):
     if scenes_mod is None or not hasattr(scenes_mod, "text_qa_start"):
         rep["skipped"].append("scenes.py 不支持文字框采集（旧版/自写渲染器）：本片没查")
         return rep
+    # 显示上限由渲染器声明（scenes.display_cap），门禁端不复制这个数字：
+    # 两边各写一份 24 会悄悄漂移——这正是本次「画面少了一半字、G13 全绿」的成因。
+    cap_fn = getattr(scenes_mod, "display_cap", None)
+    if not callable(cap_fn):
+        # 旧版 scenes.py 没有声明上限：这一类错误**没查**，必须写进 skipped，
+        # 否则报告里和「查了 0 处」长得一样。
+        rep["skipped"].append(
+            "scenes.py 没有 display_cap()（旧版/自写渲染器）：本片没查「框内文字被裁」"
+            "（框相交/越界照查）")
+        cap_fn = None
     scenes = list((tl or {}).get("scenes") or [])
     if max_scenes:
         scenes = scenes[:int(max_scenes)]
@@ -109,6 +123,24 @@ def scan(tl, scenes_mod, script, safe=None, sub_band=None, max_scenes=None):
         if not any_txt:
             rep["skipped"].append("%s: 本段无文字" % s.get("id"))
             continue
+        # 「框内文字被裁」：渲染器把超长大字硬截断（statement 只画前 24 字），
+        # 框本身再合规也救不回来——观众看到的是断句。这条静态查，不依赖关键帧。
+        if cap_fn is not None:
+            try:
+                cap = cap_fn(s)
+            except Exception as e:                          # noqa: BLE001
+                rep["failed"].append("%s: display_cap() 调用失败 %s" % (s.get("id"), e))
+                cap = None
+            if cap is not None:
+                want = str(s.get("big") or s.get("text") or "")
+                try:
+                    cap = int(cap)
+                except (TypeError, ValueError):
+                    cap = None
+                if cap is not None and len(want) > cap:
+                    rep["errors"].append(
+                        "%s: 文字被渲染器截断（%d 字 > 上限 %d，只画前 %d 字，开头 %r）"
+                        % (s.get("id"), len(want), cap, cap, want[:20]))
         got = 0
         failed = False
         for lt in _scene_frames(s):

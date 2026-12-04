@@ -189,7 +189,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage expl
 > 它分析的是 `work/music.wav`（还没生成时 cues 会自己补算一次，卡点片一条命令即可跑完）。
 **任何一步出问题都会在该步停下**，不会带着坏输入继续往下跑。
 
-**开渲前先算成本**（可选；`estimate.py` 是技能自带工具，按 `<SKILL_DIR>` 调用）：
+**开渲前先算成本**（可选；`estimate.py` 随技能分发，按 `<SKILL_DIR>` 调用）：
 
 ```bash
 python <SKILL_DIR>/tools/estimate.py --script film.json --jobs 4

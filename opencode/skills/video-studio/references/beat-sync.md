@@ -71,12 +71,12 @@ cue at='beat:3'：需要节拍网格，但 work/beat_data.json 不存在（先�
 
 | 情况 | 结论 |
 | --- | --- |
-| 没有音乐，也没有网格 | `skipped`（非卡点片，不假装通过） |
-| 有音乐但网格不存在 | `fail`（先跑 beats） |
-| 网格 `ok=false` | `fail`（有音乐却定不了拍） |
+| 本片没有 `beat:`/`bar:` 锚点 | `skipped`（非卡点片，不假装通过；判锚点而不是判"有没有 music.wav"） |
+| 有锚点但网格不存在 | `fail`（先跑 beats） |
+| 网格 `ok=false` | `fail`（有锚点却定不了拍） |
 | `residualMs > 30` | `fail`（等距不成立，卡点必漂） |
-| `beat:`/`bar:` cue 离最近拍 > 1 帧 | `fail`（列出前几条与偏差毫秒） |
-| 以上都没有 | `pass`（报 BPM / 拍数 / 残差 / 核对了几条 cue） |
+| `beat:`/`bar:` 落点与声明差 > 1 帧 | `fail`（用 `filmkit.cue_time` 复算，列出前几条与偏差毫秒） |
+| 以上都没有 | `pass`（报 BPM / 拍数 / 残差 / 核对了几条锚点） |
 
 1 帧 = 33ms（30fps）。放宽到 1 帧是因为"抢拍/拖拍"是合法表演手段，但超过一帧就
 不是表演而是没卡上。
@@ -100,7 +100,7 @@ cue at='beat:3'：需要节拍网格，但 work/beat_data.json 不存在（先�
   又不会拼出"弹跳 + 极慢呼吸 + 无推镜"这种自相矛盾的组合。
 - 想覆盖：手改 `design.json` 的 `visual.motion`（schema 校验 `ease/enter/push/breathe_hz`）。
 
-## 6. 参考片逆向（`<SKILL_DIR>/tools/refscan.py`）
+## 6. 参考片逆向（`tools/refscan.py`）
 
 ```bash
 python <SKILL_DIR>/tools/refscan.py --video 参考片.mp4 --out work/refscan

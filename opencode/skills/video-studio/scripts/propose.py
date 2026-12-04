@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -42,26 +43,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def _early_layout(argv=None):
     """在 import filmkit/previewkit **之前**把 --layout 落到环境变量。
 
-    为什么要在模块顶部做：scenes.py 写的是 `from filmkit import W, H`，而 filmkit 的 W/H
-    来自 layoutkit —— 值在导入那一刻就绑死了。等 argparse 解析完再设环境变量，此时画布
-    早就定了，`--layout portrait` 会静默失效（最坏的那种 bug：以为在出竖屏，实际是横屏）。
-    与 render.py 同一条纪律（那边是为了 `--stage frames`，这边是为了提案/校验）。
-
-    只认 `--layout X` 与 `--layout=X` 两种写法；别的参数一概不碰。
+    Thin wrapper：真正实现在 _bootstrap.early_layout（唯一一份，带白名单校验）。
+    这段以前抄了 4 份，其中三份没校验，非法值会灌进环境变量让 filmkit 在 import 期
+    抛 traceback，argparse 的 choices 报错永远到不了用户眼前。
     """
-    import os as _os, sys as _sys
-    args = list(_sys.argv[1:] if argv is None else argv)
-    want = ""
-    for i, tok in enumerate(args):
-        if tok == "--layout" and i + 1 < len(args):
-            want = args[i + 1]
-            break
-        if tok.startswith("--layout="):
-            want = tok.split("=", 1)[1]
-            break
-    if want:
-        _os.environ["VIDEO_STUDIO_LAYOUT"] = want
-
+    from _bootstrap import early_layout
+    return early_layout(argv)
 
 _early_layout()
 
@@ -111,6 +98,28 @@ def _atomic_write(path, text):
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     os.replace(tmp, path)
+
+
+def _backup_design(work, tag="overridden"):
+    """把当前 work/design.json 备份成 design.<tag>-<时间戳>.json，返回备份路径（没有则 ""）。
+
+    为什么覆盖前必须留底：--force-design 的语义是"丢弃手改、整份换回候选"，而写盘不可逆。
+    实测一次 --force-design 把人手调好的调色板打回默认，成片整体发灰，旧文件已经不在了，
+    只能从头再调一遍。备份是这一步唯一的可逆保证，所以文件名带**覆盖时刻**
+    （design.overridden-<YYYYmmdd-HHMMSS>.json）；同一秒内连续覆盖两次就加序号，
+    绝不覆盖上一份备份。
+    """
+    src = os.path.join(str(work), "design.json")
+    if not os.path.isfile(src):
+        return ""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = os.path.join(str(work), "design.%s-%s.json" % (tag, stamp))
+    n = 2
+    while os.path.exists(dst):
+        dst = os.path.join(str(work), "design.%s-%s-%d.json" % (tag, stamp, n))
+        n += 1
+    shutil.copyfile(src, dst)
+    return dst
 
 
 def _canonical(obj):
@@ -941,6 +950,7 @@ def adopt(work, script=None, script_path="", by="user", note="", json_out=False)
     _atomic_write(proposal_path(work), json.dumps(prev, ensure_ascii=False, indent=1))
     if json_out:
         print(json.dumps({"ok": True, "designHash": fp_new,
+                          "scriptHash": prev.get("scriptHash"),
                           "path": proposal_path(work)}, ensure_ascii=False))
         return prev
     print("== adopt：把 work/design.json 重新绑成 confirmed")
@@ -950,12 +960,16 @@ def adopt(work, script=None, script_path="", by="user", note="", json_out=False)
                else "与提案里的候选指纹也不一致，确认一下改的是这份")
         print("   旧指纹: %s（%s）" % (fp_old, why))
     print("   已更新: %s" % proposal_path(work))
+    # 两个指纹都打出来，同一行可核对：以前只说"闸不会再 stale"，出问题时无法确认
+    # adopt 到底绑的是哪份剧本（scriptHash 没绑上会导致下一次 proposal_state 静默不判剧本）。
+    print("   scriptHash=%s  designHash=%s"
+          % (prev.get("scriptHash") or "(本次未重绑，保留旧值)", fp_new))
     print("   现在可以: python render.py --stage frames（提案闸不会再报 stale）")
     return prev
 
 # ---------------------------------------------------------------- 确认 / 修订
 def confirm(work, candidate, by="user", note="", json_out=False,
-            script=None, script_path=""):
+            script=None, script_path="", force_design=False):
     prev = _load_json(proposal_path(work), default=None)
     if not prev:
         raise SystemExit("[proposal] 没有 %s——先跑一次提案" % proposal_path(work))
@@ -970,12 +984,44 @@ def confirm(work, candidate, by="user", note="", json_out=False,
     if bad:
         raise SystemExit("[proposal] 候选 %s 的设计没过校验，不能确认：\n  - %s"
                          % (cid, "\n  - ".join(bad)))
+    # ---- 手改设计的保护闸（P0）----
+    # design.json 本来就是给人改的（配色/节奏/字幕都是开放字段），--adopt 也明确
+    # 支持"重新绑到这份手改过的 design.json"。但 --confirm 会无条件把候选设计整份
+    # 写回去：实测发生过"先 adopt 提亮了调色板，随后为绑剧本指纹又跑 confirm ->
+    # 候选的原始暗色板覆盖回来 -> 成片整体回归、空窗门禁整片 FAIL、白跑一轮全量渲"。
+    # 判据用指纹而不是 mtime：指纹只认内容，--adopt 之后被重绑的正是这个指纹。
+    design_path_chk = os.path.join(str(work), "design.json")
+    cur_fp, want_fp = "", ""
+    cur_exists = os.path.isfile(design_path_chk)
+    cand_fp = designkit.design_fingerprint(design)
+    if cur_exists:
+        try:
+            cur_design = _load_json(design_path_chk)
+            cur_fp = designkit.design_fingerprint(cur_design) if isinstance(cur_design, dict) else ""
+        except Exception:                                   # noqa: BLE001
+            cur_fp = ""
+        want_fp = str(prev.get("designHash") or "")
+        if cur_fp and want_fp and cur_fp != want_fp and not force_design:
+            raise SystemExit(
+                "[proposal] work/design.json 已被手改过（指纹 %s != 确认时 %s），"
+                "拒绝用候选 %s 覆盖。\n"
+                "  只想把剧本指纹重新绑上（不改外观）：python propose.py --work %s --adopt --script %s\n"
+                "  确认要丢弃手改、整份换回候选设计：加 --force-design"
+                % (cur_fp, want_fp, cid, work, "<剧本路径>"))
+    # --force-design 是"明知会丢"的覆盖：允许覆盖，但**先备份**。
+    # 只在指纹真的不同时备份——指纹相同说明要覆盖掉的是一模一样的内容，备份只是噪声；
+    # 反过来 cur_fp 读不出来（文件坏了/根本不是 design）也必须备份，那正是"丢了找不回"的情形。
+    backup_path = ""
+    if force_design and cur_exists and cur_fp != cand_fp:
+        backup_path = _backup_design(work)
     prev["status"] = "confirmed"
     prev["chosen"] = cid
     prev["confirmedAt"] = _now()
     prev["confirmedBy"] = str(by or "user")
     prev["confirmNote"] = str(note or "")
-    prev["designHash"] = designkit.design_fingerprint(design)
+    # 复用上面算好的候选指纹：比较与写盘必须是同一个值，否则"比过了"和"写进去的"
+    # 可能来自两次不同计算（designkit 未来改动时就是一条静默的假绿灯）。
+    prev["designHash"] = cand_fp
     # 只绑设计不够：设计没变而剧本大改，断句/时长/字幕全变，那次确认等于作废。
     # 只有调用方**显式**把剧本递进来才绑；没剧本可绑时必须清掉旧值，
     # 否则旧版本留下的指纹会在下次提案后误判成 stale。
@@ -1000,12 +1046,17 @@ def confirm(work, candidate, by="user", note="", json_out=False,
         print(json.dumps({"ok": True, "candidate": cid, "status": prev.get("status"),
                           "designHash": prev.get("designHash"),
                           "scriptHash": prev.get("scriptHash"),
+                          "designBackup": backup_path or None,
                           "path": proposal_path(work),
                           "design": os.path.join(str(work), "design.json")},
                          ensure_ascii=False))
         return prev
     if not json_out:
         print("== 已确认候选 %s（%s）" % (cid, cands[cid].get("label")))
+        if backup_path:
+            # 必须让用户看见"刚才那份手改设计去哪了"：--force-design 的代价是覆盖，
+            # 备份路径不打印出来，就等于没有备份。
+            print("   已备份原设计: %s（--force-design 覆盖前留底）" % backup_path)
         if prev.get("scriptHash"):
             print("   剧本指纹: %s（剧本改了要重新提案）" % prev["scriptHash"])
         print("   冻结设计: %s" % os.path.join(str(work), "design.json"))
@@ -1181,6 +1232,9 @@ def main(argv=None):
     ap.add_argument("--list", action="store_true", help="列出当前提案")
     ap.add_argument("--show", nargs="?", const="", default=None, help="看单个候选（给候选 id）")
     ap.add_argument("--confirm", action="store_true", help="确认某个候选（配 --candidate）")
+    ap.add_argument("--force-design", action="store_true",
+                    help="确认候选时允许覆盖被手改过的 work/design.json"
+                         "（默认拒绝：手改过就报错并提示 --adopt）")
     ap.add_argument("--adopt", action="store_true",
                     help="把手改过的 work/design.json 重新绑成 confirmed（只改指纹，不动候选）")
     ap.add_argument("--candidate", default="", help="要确认的候选 id（A/B/C…）")
@@ -1235,7 +1289,8 @@ def main(argv=None):
             except SystemExit:
                 script, spath = None, ""
             confirm(a.work, a.candidate, by=a.by, note=a.note, json_out=a.json,
-                    script=script, script_path=spath)
+                    script=script, script_path=spath,
+                    force_design=bool(a.force_design))
             return 0
         if a.show is not None:
             show(a.work, a.show, json_out=a.json)

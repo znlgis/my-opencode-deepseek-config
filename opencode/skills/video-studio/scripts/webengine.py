@@ -171,7 +171,7 @@ def _validate_canvas(width, height):
 
     为什么 fail-closed：4:3 / 3:2 这些比例在网页模板里没有对应的安全区与版式，静默接受会渲出
     "文字贴边、构图塌掉"的片子；而 render.py 的 --engine pil 路线也只认这两套画幅（竖屏要配
-    --layout portrait，见 references/portrait-and-motion.md），两边不一致时最容易出现"预览好好的、出片是竖的"。
+    --layout portrait，见 SKILL.md §7.5.1），两边不一致时最容易出现"预览好好的、出片是竖的"。
     所以上游拒绝之外，这里再拦一道。
     """
     try:
@@ -1977,7 +1977,7 @@ def selftest() -> int:
 
         # ---- 画布尺寸 / 风格注入 ----
         # 合法：横屏 16:9 三档 + 竖屏 9:16 两档。这条用例以前断言"1080x1920 必须被拒"，
-        # 而 _validate_canvas 从 v1.8.5 起就接受 9:16（竖屏是正式能力，见 references/portrait-and-motion.md）——
+        # 而 _validate_canvas 从 v1.8.5 起就接受 9:16（竖屏是正式能力，见 SKILL.md §7.5.1）——
         # 断言没跟着改，CI 就一直红在这条上，红的不是能力而是过期的期望。
         # 现在的守则：**两套比例都收、其它比例仍然 fail-closed**，且竖屏报错文案要点名竖屏。
         good_sizes, bad_sizes = [], []

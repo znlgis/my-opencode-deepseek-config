@@ -65,7 +65,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage jian
 
 `--stage jianying` 也不在 `--stage all` 的关键路径上：它是出口，不是出片必经环节。
 
-## 3. 外部素材授权（`<SKILL_DIR>/tools/asset_license.py`）
+## 3. 外部素材授权（`tools/asset_license.py`）
 
 `sfxkit` 是现场合成的，天然没有授权问题；但真实项目常还要用外部音效/BGM。风险不在
 "好不好听"，而在**交付之后才被发现**：不知道出处、不知道能不能商用、不知道该不该署名。
@@ -103,8 +103,8 @@ python <SKILL_DIR>/tools/asset_license.py --film film.json --ledger work/LICENSE
 | --- | --- | --- |
 | 人接手继续改 | `--stage editlist` | 逐镜表 + 帧号，照表剪 |
 | 在剪映里继续做 | `--stage jianying` | 干净画面 + 文本轨；缺依赖降级为计划 |
-| 用了外部素材要交代 | `<SKILL_DIR>/tools/asset_license.py` | 检查 + 署名 + 台账 |
-| 想让片子像某个参考片 | `<SKILL_DIR>/tools/refscan.py` | 见 [beat-sync.md](beat-sync.md) §6 |
+| 用了外部素材要交代 | `tools/asset_license.py` | 检查 + 署名 + 台账 |
+| 想让片子像某个参考片 | `tools/refscan.py` | 见 [beat-sync.md](beat-sync.md) §6 |
 
 **不做**：不替换 `sfxkit`（现场合成仍是默认）、不做剪辑软件 UI 集成、不保证第三方依赖
 的内部 API 稳定（版本不匹配时降级并说明，而不是硬写半个坏草稿）。

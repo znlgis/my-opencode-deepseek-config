@@ -74,7 +74,7 @@ Pillow 路线：  墙钟秒数 ≈ 帧数 / 40 / 并行度 + 30%  余量
 
 ```bash
 cd <SKILL_DIR>/scripts
-python selfcheck.py                  # 116 条断言；FAIL 就照提示修环境
+python selfcheck.py                  # 129 条断言；FAIL 就照提示修环境
 python sfxkit.py --selftest          # 音效库（可选模块，装了才跑）
 python musicgen.py --selftest        # 配乐编排器（参数化）
 python scorekit.py --selftest        # 配乐合成原语（不是配乐引擎）
@@ -88,10 +88,7 @@ selfcheck 自己造测试信号、现场调 ffmpeg 编码，**不联网、不依
 报错信息直接写该改哪里。可选模块缺失时 selfcheck 标 `SKIP` 而不是 FAIL——
 **别把"没装可选件"和"坏了"混为一谈**。
 
-> **本收编版没有仓库级体检脚本。** 上游的 `tools/ci_check.py` 只查"这个仓库作为可分发包是否完整"
-> （语法 / JSON / 依赖白名单 / 打包卫生 / 文档路径引用），与 OpenCode 的收编形态无关，未搬入。
-> 这里的可用性判据只有一条：`selfcheck.py` 输出中 FAIL 0、SKIP 0（条数以它自己的输出为准）。
->
-> 契约校验的真源仍各有一份：`scripts/filmcheck.py` 校验 `film.json`，`schemas/*.schema.json`
-> 描述字段（含 `footage.schema.json`）。需要时直接调：
-> `python <SKILL_DIR>/scripts/filmcheck.py film.json`。
+> **可用性判据只有 selfcheck**：本收编版没有上游的 `tools/ci_check.py`（仓库发包体检）；
+> `film.json` / `footage.json` 的契约校验
+> 直接用 `scripts/filmcheck.py` 与 `footagekit.load_footage`，规则只有一份真源
+> ——素材剪辑线的契约同样只有一份真源（见 [references/footage.md](footage.md)）。

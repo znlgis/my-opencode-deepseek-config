@@ -149,8 +149,6 @@ SAMPLE_STEP = 5
 # 正常同源时只有编码噪声（实测 << 0.01）；接近 0.05 说明渲染管线已漂移
 # （例如 render.py 改了字幕/淡入淡出，而本模块还在复刻旧逻辑）。
 SPOT_WARN_MAE = 0.02
-# 抽帧对齐误差上限：成片帧数与时间轴帧数差超过这个比例，说明时间轴与成片不是同一次渲染
-FRAME_COUNT_TOL = 0.02
 # 单帧采样分辨率（spot check 用）
 SPOT_W = 160
 SPOT_H = 90
@@ -186,12 +184,9 @@ def _tail(text, n=400) -> str:
 
 
 def _setup_stdio():
-    """输出被重定向时切 UTF-8（Windows 控制台 GBK 会把中文日志打成乱码）。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:               # noqa: BLE001
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _write_json(data, path):

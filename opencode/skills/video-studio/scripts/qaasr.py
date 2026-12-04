@@ -1017,7 +1017,13 @@ def _judge(scenes, segments, *, words_abs=None, recall_pass=QA_RECALL_PASS,
                             % (lid, offset_ref.get(lid, "voice_start"), float(dt),
                                float(offset_warn)))
 
-    if recall < recall_warn - 1e-12:
+    if tot_ref <= 0:
+        # "没有可对照文本"不是"判了没过"：纯数字/纯标点段、或原稿为空时召回率是 0/0，
+        # 没有定义。_judge 是公开纯函数（自检与 --asr-json 离线回放都直接调它），不能
+        # 指望上游 report() 的前置拦截——旧逻辑在这里算出 recall=0.0 并判 fail，把数据
+        # 问题（没有原稿）说成成片缺陷（旁白与剧本不一致）。
+        status = "skipped"
+    elif recall < recall_warn - 1e-12:
         errors.append("ASR 回读字符召回 %.3f 低于 fail 线 %.2f（原稿 %d 字，对上 %d 字）："
                       "成片旁白与剧本不一致——先查 TTS 缓存 / 混音是否丢了句子"
                       % (recall, recall_warn, tot_ref, tot_hit))
@@ -1042,11 +1048,14 @@ def _judge(scenes, segments, *, words_abs=None, recall_pass=QA_RECALL_PASS,
     else:
         status = "pass"
 
-    detail = "字符召回 %.3f（%d/%d 字，%d 段，缺句 %d 段）" % (
-        recall, tot_hit, tot_ref, len(per_line), len(missing))
-    if offsets:
-        worst = max(offsets.items(), key=lambda kv: abs(float(kv[1])))
-        detail += "；最大偏移 %s %+.2fs" % (worst[0], float(worst[1]))
+    if tot_ref <= 0:
+        detail = "没有可对照的文本（原稿 0 字）：本次没有判定对象，**不是通过**"
+    else:
+        detail = "字符召回 %.3f（%d/%d 字，%d 段，缺句 %d 段）" % (
+            recall, tot_hit, tot_ref, len(per_line), len(missing))
+        if offsets:
+            worst = max(offsets.items(), key=lambda kv: abs(float(kv[1])))
+            detail += "；最大偏移 %s %+.2fs" % (worst[0], float(worst[1]))
     return {
         "recall": round(recall, 4), "ref_chars": tot_ref, "hit_chars": tot_hit,
         "lost_top": [{"ch": ch, "n": n} for ch, n in lost_counter.most_common(20)],
@@ -1484,6 +1493,22 @@ def selftest() -> int:
                 j["gate"]["status"], j["warnings"])
         return True, "召回 %.3f -> pass + %d 条 warning" % (j["recall"], len(j["warnings"]))
 
+    def c_skip_no_ref():
+        """没有可对照文本时必须 skipped，不能算出 recall=0 判 fail。
+
+        _judge 是公开纯函数（自检与 --asr-json 回放都直接调），不能依赖 report()
+        的前置拦截：原稿只有标点/数字被归一化掉、或 scenes 本就没有 text 时，
+        recall 是 0/0 没有定义，判 fail 等于把"没有判定对象"说成"成片对不上剧本"。
+        """
+        blank = [{"id": "l01", "start": 0.0, "end": 3.0, "text": "——，，"}]
+        j = _judge(blank, [{"start": 0.2, "end": 2.5, "text": "——"}])
+        if j["gate"]["status"] != "skipped":
+            return False, "没有可对照文本却判 %s（recall=%r）" % (
+                j["gate"]["status"], j.get("recall"))
+        if "没有可对照" not in j["gate"]["detail"]:
+            return False, "skipped 的 detail 没说明原因：%r" % (j["gate"]["detail"],)
+        return True, "原稿 0 字 -> skipped（不冒充 fail/pass）"
+
     def c_fail():
         segs = [good_segs[0],
                 {"start": 7.58, "end": 11.82, "text": "但自动化不等于放弃检查"}]
@@ -1666,6 +1691,7 @@ def selftest() -> int:
         check("跨句片段按语音窗口裁切", c_assign)
         check("完美召回 -> pass", c_pass)
         check("介于两线之间 -> pass + warning", c_warn)
+        check("没有可对照文本 -> skipped", c_skip_no_ref)
         check("丢一句 -> fail", c_fail)
         check("偏移超阈 -> warning 不改判定", c_offset)
         check("ASR 边界不可判 -> warning 需人工试听", c_offset_uncertain)

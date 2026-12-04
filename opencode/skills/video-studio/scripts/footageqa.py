@@ -38,16 +38,10 @@ import filmkit      # noqa: E402
 import footageedit  # noqa: E402
 import footagekit   # noqa: E402
 
-# F2 阈值：画面内容区"底部 / 中部"的行边缘能量比值上限。
-# 实测：裁干净 0.3–0.9；源字幕没裁干净 1.7–3.8。
-SUB_RATIO_MAX = 1.25
-# F3 阈值：右上角区域边缘能量（有结构）+ 静止度（比画面中部更不动多少倍）。
-WM_ENERGY_MIN = 0.16
 # F6 阈值：旁白窗口 RMS 要比间隙 RMS 高多少 dB。判据不放松（真出现"听不清"就该红），
 # 只在余量不足时提示——旧默认 env_gain=0.12 实测 12.1 dB，属于"刚好压线"的脆平衡。
 VOICE_OVER_MIN_DB = 12.0
 VOICE_OVER_MARGIN_DB = 2.0
-WM_STILLNESS_MIN = 2.5
 
 
 def log(msg):
@@ -67,12 +61,6 @@ def _grab_gray(path, t, w=320):
     if a.size % w:
         return None
     return a.reshape(-1, w).astype(np.float32)
-
-
-def _row_edge_energy(img):
-    """按行算横向边缘能量（相邻像素绝对差的行均值）。规则文字带的行有明显峰。"""
-    import numpy as np
-    return np.abs(np.diff(img, axis=1)).mean(axis=1)
 
 
 def _longest_active_run(luma, spread, min_rows=40):

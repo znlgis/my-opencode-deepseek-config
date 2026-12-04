@@ -347,7 +347,7 @@
       g.rect(W - m - th, H - m - th, th, ln, cl);
     }
     if (HUD !== 'none') {
-      g.text('DSH VIDEO STUDIO', X(64), Y(60), {
+      g.text('VIDEO STUDIO', X(64), Y(60), {
         size: S(24), weight: '500', color: HA(0.55), key: 'hud.brand'
       });
       var chap = t < 4 ? '01 · 逐字入场' : (t < 8 ? '02 · 数字滚动' : '03 · 粒子 / 发光');

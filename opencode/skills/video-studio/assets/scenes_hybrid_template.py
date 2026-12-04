@@ -27,7 +27,7 @@
 --------------
 同一帧画两次 + 跨顺序画，必须**逐字节一致**：
 
-    python tools/scenes_template_selftest.py   # 模板自带这份校验
+    python <SKILL_DIR>/tools/scenes_hybrid_selftest.py   # 模板自带这份校验
 
 这个模板做什么
 ----------------
@@ -43,7 +43,7 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)                     # skills/video-studio
+ROOT = os.path.dirname(HERE)                     # 技能根
 BUILTIN = os.path.join(ROOT, "assets", "scenes.py")
 MEDIA = os.environ.get("VIDEO_STUDIO_HYBRID_MEDIA", "")   # 素材目录（可选）
 

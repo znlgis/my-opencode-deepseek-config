@@ -16,9 +16,9 @@
 这里查音频（sfx/bgm）——两处都查才完整。
 
 用法：
-    python tools/asset_license.py --film film.json --check
-    python tools/asset_license.py --film film.json --credits out/CREDITS.txt
-    python tools/asset_license.py --film film.json --json
+    python <SKILL_DIR>/tools/asset_license.py --film film.json --check
+    python <SKILL_DIR>/tools/asset_license.py --film film.json --credits out/CREDITS.txt
+    python <SKILL_DIR>/tools/asset_license.py --film film.json --json
 
 证照写在 film.json 的 assets 块：
 
@@ -116,7 +116,7 @@ def check_film(film, base_dir=""):
     """整个 film 的音频素材台账。没写 assets.audio 视为没有外部素材（pass）。
 
     base_dir：film.json 所在目录。素材路径按它解析——**不能**按 cwd 解析：
-    剧本里写 `assets/sfx/rain.wav` 是相对工程目录的，而从仓库根跑工具是常态，
+    剧本里写 `assets/sfx/rain.wav` 是相对工程目录的，而从仓库根/技能根跑工具是常态，
     按 cwd 解析会把每条都误报成「文件不存在」。
     """
     assets = (film or {}).get("assets") or {}

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import sys
 
 # ============================================================================
 # 一、10 类场景（顺序 = 平手时的固定取位顺序，改顺序会让同一稿子的分镜漂移）
@@ -573,13 +572,9 @@ def describe(storyboard):
 
 
 def _setup_stdio():
-    """Windows 控制台/管道默认 GBK：本脚本打印中文（×、→ 这类符号）会乱码或抛
-    UnicodeEncodeError。与仓库里其它脚本同一口径：只在命令行入口把它切成 UTF-8。"""
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:                    # noqa: BLE001 —— 老 Python / 非 tty 直接跳过
-            pass
+    """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
+    from stdio_setup import setup_stdio
+    setup_stdio()
 
 
 def _cli(argv=None):
