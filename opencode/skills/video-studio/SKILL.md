@@ -48,7 +48,7 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 - **退出码**：`0` 完成 / `2` **需要人**（缺答案、要挑候选、缺剧本——按它打的那条命令继续，别重试）/ `1` 失败（贴了失败项与日志路径）。
   `auto` 的 `--json` 给机读结果（`{"ok":false,"need":"..."}`），省掉解析日志。
 - 问诊答案不知道就先只给 `--brief`：其余选项题用推荐项补齐（输出会明写补了几项）；`--json-questions` 拿题目 JSON。
-- 分步/细调时直接调原脚本（下表与目录）；`--stage` 支持逗号多值并按依赖序执行。
+- 分步/细调时直接调原脚本（下表与目录）；`--stage` 支持逗号多值（归一序见「分阶段」）。
 
 ## 自检纪律（Tier 0-3，按这个顺序跑，别一路重跑全量）
 
@@ -103,13 +103,13 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 
 **自己改画面**：剧本同目录放 `scenes.py`（`draw_frame(scene, t_local, dur, t_global, script, frame)`，6 参数少一个就崩）→ 自动被发现；不写就用 `assets/scenes.py`。先抄内置绘制器（`_draw_hero` 之类），它已处理纯函数、排版缓存、预烘焙底版。
 
-**分阶段**：`--stage style|tts|layout|beats|score|cues|sfx|audio|frames|mux|qa|stills|review|editlist|jianying|accept|explain|all`；
+**分阶段**：`--stage style|tts|layout|beats|score|cues|sfx|audio|frames|mux|qa|stills|review|editlist|jianying|accept|explain|all`（以上为**合法值**，不是执行顺序；多值按出片依赖序归一，`cues,score` 会先跑 score）；
 `all` 顺序 `style→tts→layout→score→beats→cues→sfx→audio→frames→mux→qa`（**score 在 cues 前**，cues 解拍用这一版 music.wav）。
 长片：`--stage frames --jobs 4`（缺省自动 `min(4, cpu//2)`）+ `--resume` 断点续跑；改设计后 `--resume` 只重渲受影响段，强制全量用 `--reset-segments`。
 成本预演：`python <SKILL_DIR>/tools/estimate.py --script film.json --jobs 4`。
 交付签核：`cat out/QC-REPORT.md` → `--stage accept --gate review`/`--gate release`；签核绑内容指纹，改任一即失效。
 
-**门禁三档语义**：`pass` 真查了且过；`fail` 查了没过（非 0 退出）；`skipped` 本次没执行（默认 0，`--strict-gates` 下非 0）。**skipped ≠ 通过**，报告必须逐条说明。
+**门禁三档语义**：`pass` 真查了且过；`fail` 查了没过（非 0 退出）；`skipped` 本次没执行（默认不计失败、退出码 0；`--strict-gates` 下算失败）。**skipped ≠ 通过**，报告必须逐条说明。
 PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_REQUIRE_SYNC=1` 把"没查"升级成 error。
 阈值清单、G0/G10–G16 判据与交付话术见 [delivery-gates.md](references/delivery-gates.md) / [quality-gates.md](references/quality-gates.md) / [frame-qa.md](references/frame-qa.md)。
 
@@ -124,4 +124,4 @@ PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_
 
 **换机/环境**：必需 ffmpeg（libx264/aac/loudnorm）+ numpy/Pillow/edge-tts；可选 cv2、scipy、playwright+Chromium、faster-whisper（G12）、libvmaf（G11）。
 依赖清单只有一份：`pip install -r <SKILL_DIR>/requirements.txt`；ffmpeg 路径可用 `FILMKIT_FFMPEG` 覆盖。
-换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 129 条**，不联网；本收编版以它为唯一可用性判据）。
+换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 138 条**，不联网；本收编版以它为唯一可用性判据）。

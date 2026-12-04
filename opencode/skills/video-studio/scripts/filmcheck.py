@@ -566,6 +566,29 @@ def _check(val, rule, path, rep, ctx):
                     % (val, pat.pattern, rule.get("example", "")), "bad_pattern")
 
     if isinstance(val, list):
+        # len 规则：列表长度约束。int = 精确长度；dict = {"min":…, "max":…} 上下界。
+        # 为什么现在必须真的执行：SPEC 里 voice.rate_range / cps_band 都声明了 "len": 2，
+        # 但这段递归校验过去只认 min_items —— 声明从没被执行过。于是 rate_range=[10]
+        # 在 --strict 下照样 rc=0（0 error 0 warning），而下游 voicekit 解包
+        # rate_lim[1] 时直接 IndexError：校验器放行、渲染器崩掉，正是本项目最贵的一类缺陷。
+        # 长度是**硬契约**不是建议：这些字段按固定长度解包，长度不对没有"退化成默认"一说。
+        want_len = rule.get("len")
+        if isinstance(want_len, dict):
+            _lo, _hi = want_len.get("min"), want_len.get("max")
+        elif isinstance(want_len, int) and not isinstance(want_len, bool):
+            _lo = _hi = want_len
+        else:
+            _lo = _hi = None
+        if _lo is not None and _hi is not None and int(_lo) == int(_hi):
+            if len(val) != int(_lo):
+                rep.err(path, "长度必须是 %d 项（当前 %d 项）：下游按固定长度解包，"
+                              "长度不对会在渲染阶段抛错" % (int(_lo), len(val)), "bad_len")
+        else:
+            if _lo is not None and len(val) < int(_lo):
+                rep.err(path, "至少要 %d 项（当前 %d 项）：下游按固定长度解包，"
+                              "短了会抛 IndexError" % (int(_lo), len(val)), "too_few")
+            if _hi is not None and len(val) > int(_hi):
+                rep.err(path, "最多 %d 项（当前 %d 项）" % (int(_hi), len(val)), "too_many")
         if rule.get("min_items") and len(val) < rule["min_items"]:
             rep.err(path, "至少要 %d 项（当前 %d 项）" % (rule["min_items"], len(val)), "too_few")
         item = rule.get("item")

@@ -323,7 +323,7 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 | `codebase-design` | 架构词汇表：module/interface/depth/seam/adapter/leverage/locality，删除测试、深度测试，评估模块边界是否合理 |
 | `domain-modeling` | 主动领域建模：维护 CONTEXT.md 术语表（仅词汇，不含实现细节），会话中挑战/锐化模糊术语，仅在必要时提议 ADR；含重复解释触发——同一概念被反复解释时落一条术语 |
 
-> **`video-studio` 的前置条件**：ffmpeg（PATH 或 `FILMKIT_FFMPEG`）、缺依赖时 `pip install -r opencode/skills/video-studio/requirements.txt`（必需：numpy / Pillow / edge-tts；强烈建议：opencv-python-headless；可选：scipy、playwright；本机已装齐，Pillow 13 实测通过），旁白合成需要联网（素材本身可全本地）。脚本留在技能目录直接执行：零素材线只需要一个 `film.json`，素材线只需要一个 `footage.json`。上游为 [dsh-video-studio-skill](https://github.com/znlgis/dsh-video-studio-skill) **3.6.0**（MIT），差异与重新 vendor 步骤见 `opencode/skills/video-studio/VENDOR.md`。
+> **`video-studio` 的前置条件**：ffmpeg（PATH 或 `FILMKIT_FFMPEG`）、缺依赖时 `pip install -r opencode/skills/video-studio/requirements.txt`（必需：numpy / Pillow / edge-tts；强烈建议：opencv-python-headless；可选：scipy、playwright；本机已装齐，Pillow 13 实测通过），旁白合成需要联网（素材本身可全本地）。脚本留在技能目录直接执行：零素材线只需要一个 `film.json`，素材线只需要一个 `footage.json`。上游为 [dsh-video-studio-skill](https://github.com/znlgis/dsh-video-studio-skill) **3.8.0**（MIT），差异与重新 vendor 步骤见 `opencode/skills/video-studio/VENDOR.md`。
 
 > **`office-docs` / `vision-prep` 前置条件**：`office-docs` 需要 `python-docx` / `openpyxl`；`vision-prep` 需要 PyMuPDF / Pillow（本机已装）。两者都不引入 npm 依赖。
 

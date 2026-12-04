@@ -131,15 +131,202 @@ def source_map(footage):
     return {str(s["id"]): s for s in footage["sources"]}
 
 
+# 落地台账缓存：{台账绝对路径: (mtime, data)}。source_path 会被每一镜调用一次，
+# 不缓存就是每个镜头读一遍盘；mtime 变了自动重读，不会拿旧台账。
+_FETCH_LEDGER_CACHE = {}
+
+
+def _fetch_ledger_path(footage):
+    """落地台账的固定位置：<footage.json 所在目录>/dl/fetch.json。
+
+    为什么不放 --work：fetch / probe / transcribe / cut 是**不同进程**，各自只拿得到
+    footage 路径；放 work 里就必须给每个调用点再加一个参数，而漏传就会退回"素材不存在"
+    （这正是 fetch.json 只写不读那一次的事故：下载成功，全链仍报缺素材）。
+    """
+    base = Path(footage.get("_base") or Path.cwd())
+    return base / "dl" / "fetch.json"
+
+
+def _read_fetch_ledger(footage):
+    """读落地台账；没有/读坏都返回空 dict（调用方退回"按约定推导落点"）。"""
+    p = _fetch_ledger_path(footage)
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _FETCH_LEDGER_CACHE.get(str(p))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    data = data if isinstance(data, dict) else {}
+    _FETCH_LEDGER_CACHE[str(p)] = (mtime, data)
+    return data
+
+
+def _write_fetch_ledger(footage, data):
+    p = _fetch_ledger_path(footage)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    try:
+        _FETCH_LEDGER_CACHE[str(p)] = (p.stat().st_mtime, data)
+    except OSError:
+        pass
+
+
+def _rel_to_base(base, path):
+    """台账里优先存相对 footage.json 的路径：换机器/挪目录后台账仍然有效。"""
+    p = Path(path).resolve()
+    try:
+        return p.relative_to(Path(base).resolve()).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def remember_fetch(footage, src, path):
+    """把下载产物的**真实**路径写回落地台账（dl/fetch.json）。
+
+    为什么必须写：yt-dlp 的落地名带扩展名（.webm/.mkv），而按 URL 文件名只能推出一个
+    无扩展名路径；下载成功、后面全链却报"素材不存在"就是这么来的。台账是契约的一部分：
+    fetch 写、probe/transcribe/cut/门禁读。
+    """
+    sid = str((src or {}).get("id") or "").strip()
+    if not sid:
+        return ""
+    base = Path(footage.get("_base") or Path.cwd())
+    p = Path(path)
+    data = dict(_read_fetch_ledger(footage))
+    data[sid] = {"path": _rel_to_base(base, p),
+                 "bytes": int(p.stat().st_size) if p.exists() else 0,
+                 "fetched": _now()}
+    _write_fetch_ledger(footage, data)
+    return str(p)
+
+
 def source_path(footage, src):
-    """素材源的本地路径：给了 path 用它，否则按 url 的文件名落到 dl/ 下。"""
+    """素材源的本地路径（那是**真实**落地点，不是按 URL 猜出来的名字）。
+
+    取法（按可信度）：
+      1. sources[].path —— 用户指定的本地文件（离线可复现）；
+      2. dl/fetch.json 台账 —— fetch 落地的真实路径（yt-dlp 会加扩展名）；
+      3. 推导落点 dl/<源id>_<URL文件名> —— 带 source id，同一页面的不同 section
+         各有各的文件。
+    旧实现按 URL 文件名落成 dl/<文件名>：同一页面两个 section 的 URL 完全一样
+    （只有 --download-sections 的时间窗不同），第二个源看到 dst 已存在就"跳过"，
+    成片里两段是同一个画面——而日志写的是"已存在（跳过）"，看不出是错的。
+    """
     base = Path(footage.get("_base") or Path.cwd())
     if src.get("path"):
         p = Path(str(src["path"]))
         return p if p.is_absolute() else (base / p)
+    sid = str(src.get("id") or "").strip() or "src"
+    rec = _read_fetch_ledger(footage).get(sid) or {}
+    if rec.get("path"):
+        q = Path(str(rec["path"]))
+        return q if q.is_absolute() else (base / q)
     url = str(src.get("url") or "")
-    name = Path(urllib.parse.urlparse(url).path).name or (str(src.get("id")) + ".bin")
-    return base / "dl" / name
+    name = Path(urllib.parse.urlparse(url).path).name or "media"
+    dst = base / "dl" / ("%s_%s" % (sid, name))
+    legacy = base / "dl" / name
+    # 兼容老工程：旧版落地在 dl/<URL文件名>。只有当这个 URL **只被一个源使用**时才认旧名；
+    # 多个源共用同一 URL 时认旧名，正是"第二个源静默复用第一个画面"那个坑。
+    if not dst.exists() and legacy.exists():
+        same_url = [s for s in (footage.get("sources") or [])
+                    if str(s.get("url") or "") == url]
+        if len(same_url) <= 1:
+            return legacy
+    return dst
+
+
+def parse_crop(treatment):
+    """treatment.crop -> (w, h, x, y)；没写或写坏返回 None。
+
+    统一解析入口：cut 的几何预检、F2/F3 的可见区判定、matchstyle 的抽样必须用
+    **同一把尺子**。三处各写一份解析，迟早有一处把 "w:h:x:y" 记成别的顺序。
+    """
+    c = str((treatment or {}).get("crop") or "").strip()
+    parts = c.split(":")
+    if len(parts) != 4:
+        return None
+    try:
+        w, h, x, y = (int(float(p)) for p in parts)
+    except ValueError:
+        return None
+    return w, h, x, y
+
+
+# 旋转 -> 归一化到显示空间的 transpose 滤镜（实测标定，不是按"看起来像"猜的）：
+# 造 320x240 + -display_rotation 90 的素材，分别用 -noautorotate + transpose=1/2 抽帧，
+# 与 ffmpeg 自动旋转出的帧逐像素比：90° 只有 transpose=2 完全一致（差 0.00），
+# -90°/270° 则是 transpose=1，±180° 用两次 transpose=1。
+# ffprobe 返回的是"逆时针为正"的元数据（-display_rotation 270 会被归一成 -90），
+# 所以这里按它的实际取值分档，而不是按数学角度想象。
+_ROT_TO_TRANSPOSE = {90: "transpose=2", 180: "transpose=1,transpose=1",
+                     -90: "transpose=1", 270: "transpose=1", -180: "transpose=1,transpose=1",
+                     -270: "transpose=2"}
+
+
+def _probe_rotation(path):
+    """读视频流的旋转元数据（度）；读不出返回 0。
+
+    为什么必须单独问：ffprobe 默认的 -show_entries stream=width,height 不含 side_data。
+    手机竖拍素材容器里常是 1920x1080 + rotation 90，**显示**却是 1080x1920。
+    素材线的 crop / 字幕带 / 水印框都写在显示空间，宽高颠倒会直接让 crop 越界
+    （ffmpeg 报 rc=-22），或者在"没写 crop"时给一个横过来的整帧，结论全反。
+    兼容老封装：side_data 没有 rotation 时退回 tags.rotate（老 mp4 只写这个）。
+    """
+    try:
+        p = filmkit._run([filmkit.ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream_side_data=rotation:stream_tags=rotate",
+                          "-of", "json", str(path)])
+    except Exception:                      # noqa: BLE001 —— 探不到旋转不该让体检失败
+        return 0
+    if getattr(p, "returncode", 1) != 0:
+        return 0
+    try:
+        raw = json.loads((p.stdout or b"").decode("utf-8", "replace") or "{}")
+        st = ((raw.get("streams") or [{}])[0]) or {}
+    except (ValueError, TypeError, AttributeError):
+        return 0
+    for sd in st.get("side_data_list") or []:
+        if isinstance(sd, dict) and sd.get("rotation") not in (None, ""):
+            try:
+                return int(round(float(sd["rotation"])))
+            except (TypeError, ValueError):
+                continue
+    tags = st.get("tags") or {}
+    try:
+        if tags.get("rotate") not in (None, ""):
+            return int(round(float(tags.get("rotate"))))
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
+def rotation_filter(rotation):
+    """旋转元数据 -> transpose 滤镜串（"" = 不需要转）。给 cut 和预览共用。
+
+    取模后再查表：ffprobe 的 -270/270、-180/180 是同一件事，表里两个方向都登记了，
+    取模只留 {90,180,270}，避免调用方传负数时静默不转。
+    """
+    try:
+        rot = int(rotation or 0) % 360
+    except (TypeError, ValueError):
+        return ""
+    return _ROT_TO_TRANSPOSE.get(rot, "")
+
+
+def display_size(width, height, rotation):
+    """原始宽高 + 旋转 -> 显示宽高（90/270 宽高互换）。"""
+    try:
+        w, h, r = int(width or 0), int(height or 0), int(rotation or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    if abs(r) % 180 == 90:
+        return h, w
+    return w, h
 
 
 # ============================================================================
@@ -183,8 +370,16 @@ def probe_file(path):
     # 宽高单独提到顶层：F2/F3 判"没写 crop 时的可见区"要用它（源整帧），
     # 埋在 video[0] 里调用方还得自己兼容各种结构。
     v0 = vs[0] if vs else {}
+    width, height = int(v0.get("w") or 0), int(v0.get("h") or 0)
+    # 旋转元数据必须记下来：竖拍素材的宽高在容器里是横的，显示是竖的。
+    # width/height 保留**原始**（容器里写的），display_width/height 是观众看到的画幅；
+    # 素材线所有 crop / 字幕带 / 水印框坐标都写在显示空间 —— 这次修的 F2 就是这个。
+    rotation = _probe_rotation(p) if vs else 0
+    disp_w, disp_h = display_size(width, height, rotation)
     return {"path": str(p), "dur": round(dur, 3), "video": vs, "audio": aus,
-            "width": int(v0.get("w") or 0), "height": int(v0.get("h") or 0),
+            "width": width, "height": height,
+            "rotation": rotation,
+            "display_width": disp_w, "display_height": disp_h,
             "has_audio": bool(aus), "is_image": is_image,
             "is_audio_only": bool(aus) and not vs,
             "size": int(fmt.get("size") or 0)}
@@ -201,10 +396,15 @@ def probe_all(footage):
             continue
         info = probe_file(p)
         out[sid] = info
+        # 旋转过的源把显示尺寸和角度一起打出来：竖拍素材的容器宽高与实际画幅相反，
+        # 只打印 1920x1080 会让人以为材料是横的，接着写错 crop。
+        dims = ("%dx%d@%g" % (info["video"][0]["w"], info["video"][0]["h"],
+                              info["video"][0]["fps"])) if info["video"] else "audio-only"
+        if info.get("rotation"):
+            dims += "（旋转 %d° -> 显示 %dx%d）" % (info["rotation"],
+                                                  info["display_width"], info["display_height"])
         log("  %-12s %7.1fs  %s  audio=%s  %s" % (
-            sid, info["dur"],
-            ("%dx%d@%g" % (info["video"][0]["w"], info["video"][0]["h"], info["video"][0]["fps"]))
-            if info["video"] else "audio-only",
+            sid, info["dur"], dims,
             "yes" if info["has_audio"] else "NO",
             p.name))
     return out
@@ -228,8 +428,10 @@ def suggest_treatment(info, video=None):
     """
     if not info.get("video"):
         return {"crop": None, "reason": "没有视频流，无需治理", "needs_crop": False}
-    w = int(info["video"][0]["w"])
-    h = int(info["video"][0]["h"])
+    # 用**显示**宽高建议 crop：crop 在显示空间执行，竖拍素材按容器宽高算出来的
+    # 字幕带/水印框会整个错位（1920x1080 的带子贴在 1080x1920 画面上）。
+    w = int(info.get("display_width") or info["video"][0]["w"])
+    h = int(info.get("display_height") or info["video"][0]["h"])
     if not w or not h:
         return {"crop": None, "reason": "读不到源宽高，无法给治理建议", "needs_crop": False}
     ow = int((video or {}).get("width") or 1920)
@@ -332,8 +534,12 @@ def _motion_params(motion):
     return kind, z_from, z_to
 
 
-def build_treatment_filter(treatment, video, motion=None, frames=None):
+def build_treatment_filter(treatment, video, motion=None, frames=None, src_rotation=0):
     """把 treatment 编译成 ffmpeg 滤镜串（切镜与抽帧共用同一份，避免"预览和成片不一样"）。
+
+    src_rotation：源的旋转元数据（probe 记录值）。非 0 时先 transpose 把画面转正，
+    之后的 crop/zoompan/pad 坐标才是观众看到的显示空间；调用方（cut）同时要传
+    -noautorotate，否则 ffmpeg 会自动转一次、这里再转一次（转两遍=转错）。
 
     treatment 字段（都可选，按顺序应用）：
       crop      "w:h:x:y"          先裁（去字幕/水印/去黑边）
@@ -350,6 +556,10 @@ def build_treatment_filter(treatment, video, motion=None, frames=None):
     vh = int(video.get("height") or 1080)
     fps = video.get("fps") or 30
     chain = []
+    # 旋转归一放最前面：之后所有坐标（crop / zoompan 的 iw/ih / pad）都在显示空间。
+    rot_filter = rotation_filter(src_rotation)
+    if rot_filter:
+        chain.append(rot_filter)
     crop = str(treatment.get("crop") or "").strip()
     if crop:
         parts = crop.split(":")
@@ -363,7 +573,15 @@ def build_treatment_filter(treatment, video, motion=None, frames=None):
 
     # 静帧运动（只对图片源生效，由调用方传 motion + frames）：先把画面放大到 2x 画布再裁回，
     # 留出推镜余量；zoompan 的 z/x/y 按**本镜帧数**线性推进，所以同一镜重渲一定同结果。
+    motion_done = False
     if motion and frames:
+        # motion + scale 同现 = 两套"输出尺寸"互相打架：zoompan 的 s=vw:vh 已经定死画幅，
+        # 再 scale 一次等于把推镜后的画面二次缩放、推镜倍数全部失真。fail-closed：
+        # 要人删掉一个，而不是像旧实现那样静默丢掉 treatment.scale。
+        if str(treatment.get("scale") or "").strip():
+            raise SystemExit("treatment.motion 与 treatment.scale 不能同时写："
+                             "motion 已决定输出画幅（zoompan s=%dx%d），再 scale 会让"
+                             "推镜倍数失真。删掉 scale，或把该源改成静态用法" % (vw, vh))
         kind, z_from, z_to = _motion_params(motion)
         n = max(2, int(frames))
         span = max(1, n - 1)
@@ -395,12 +613,10 @@ def build_treatment_filter(treatment, video, motion=None, frames=None):
         # d=1：每个输入帧出一帧，on 就是输出帧号；精确出 n 帧由调用方的 -frames:v 保证
         chain.append("zoompan=z='%s':x='%s':y='%s':d=1:s=%dx%d:fps=%s"
                      % (zexpr, xexpr, yexpr, vw, vh, fps))
-        color_eq = str(treatment.get("color") or "").strip()
-        if color_eq:
-            chain.append(color_eq)
-        chain.append("setsar=1")
-        chain.append("format=yuv420p")
-        return ",".join(chain)
+        # 关键：这里**不再提前 return**。旧实现在此直接返回滤镜串，把下面的 scale+pad
+        # 收尾整段跳过——motion 段的 letterbox pad 丢了，拼接处与静态段对不齐，
+        # 而且没有任何日志说明"这一段的 treatment 少应用了一项"。
+        motion_done = True
 
     scale = str(treatment.get("scale") or "").strip()
     # contain 标记：不写 crop 时改用 ffmpeg 的 force_original_aspect_ratio=decrease，
@@ -409,7 +625,11 @@ def build_treatment_filter(treatment, video, motion=None, frames=None):
     # 4:3 档案片、竖屏手机素材、2.39:1 宽银幕全被拉扁变形，而 docstring 承诺"不拉伸"。
     # 用 ffmpeg 原语而不是自己算：源宽高不必传进来（调用方没有它），也不会有取整误差。
     contain = False
-    if not scale:
+    if motion_done:
+        # motion 已输出 vw×vh：仍走一遍 contain+pad 收尾，保证"运动"不会绕过画面治理
+        # 的统一收尾（pad 在这里是幂等的，但滤镜链与静态段保持同一形状，改收尾不必改两处）。
+        contain = True
+    elif not scale:
         if crop:
             # 有 crop：取景窗宽高比已知，按宽度缩、高度由比例反推，不拉伸。
             cw = int(float(crop.split(":")[0]))
@@ -442,7 +662,10 @@ def build_treatment_filter(treatment, video, motion=None, frames=None):
     color_eq = str(treatment.get("color") or "").strip()
     if color_eq:
         chain.append(color_eq)
-    chain.append("fps=%s" % fps)
+    # motion 分支的 zoompan 自带 fps 参数，再挂一个 fps= 是重复滤镜（不是错误，但会让
+    # 同一段画面多经一次时基换算；静态分支才需要显式统一帧率）。
+    if not motion_done:
+        chain.append("fps=%s" % fps)
     chain.append("setsar=1")
     chain.append("format=yuv420p")
     return ",".join(chain)
@@ -501,16 +724,20 @@ def _http_download(url, dst, *, referer=None, user_agent=None, timeout=180):
 
 
 def download(footage, src, *, force=False, format_sel=None):
-    """把一个素材源落地成本地文件，返回 {path, skipped, bytes}。
+    """把一个素材源落地成本地文件，返回 {path, skipped, bytes}（path 是**真实**路径）。
 
     三条路径（按可复现性排序）：
       1. 本地 path —— 直接可用，离线可复现（推荐用于回归样例）
       2. 直链 —— urllib 流式下载
       3. 站点页面 —— yt-dlp（支持 sections 只下时间窗、format_sel 选清晰度）
+
+    落地成功后一律写回 dl/fetch.json（remember_fetch）：yt-dlp 的产物带扩展名，
+    光靠 URL 文件名推不出真实路径；不写回台账，fetch 之后的每个阶段都会报"素材不存在"。
     """
     dst = source_path(footage, src)
     if dst.exists() and dst.stat().st_size > 1024 and not force:
         log("  [skip] %s 已存在（%.1f MB）" % (dst.name, dst.stat().st_size / 1048576.0))
+        remember_fetch(footage, src, dst)
         return {"path": str(dst), "skipped": True, "bytes": dst.stat().st_size}
     if src.get("path"):
         raise SystemExit("sources[%s].path 指向的文件不存在：%s" % (src.get("id"), dst))
@@ -524,6 +751,7 @@ def download(footage, src, *, force=False, format_sel=None):
         log("  [http] %s -> %s" % (url[:120], dst.name))
         _http_download(url, dst, referer=headers.get("Referer"),
                        user_agent=headers.get("User-Agent"))
+        remember_fetch(footage, src, dst)
         return {"path": str(dst), "skipped": False, "bytes": dst.stat().st_size}
     ytdlp = have_ytdlp()
     if not ytdlp:
@@ -533,6 +761,8 @@ def download(footage, src, *, force=False, format_sel=None):
             "  或自己下好文件，把 sources[%s].path 指向本地文件（推荐：可复现、可离线）\n"
             % src.get("id"))
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # 落地名 = dl/<源id>_<URL文件名>.<真实扩展名>：源 id 必须在文件名里，
+    # 否则同一页面的两个 section（URL 相同）会落到同一个文件、第二个静默复用第一个画面。
     stem = dst.with_suffix("")
     args = ytdlp.split() + ["--no-playlist", "--no-warnings",
                             "-o", str(stem) + ".%(ext)s"]
@@ -552,11 +782,20 @@ def download(footage, src, *, force=False, format_sel=None):
     if p.returncode != 0:
         raise SystemExit("yt-dlp 失败（exit=%d）：\n%s"
                          % (p.returncode, (p.stderr or "")[-1500:]))
-    cand = [c for c in dst.parent.glob(stem.name + ".*")
-            if c.suffix.lower() not in (".part", ".ytdl")]
+    # 不用 glob(stem.name + ".*")：URL 文件名里常带 [ ] * 这类字符，会被当成通配符匹配到
+    # 别的源的文件（那样"下载成功"其实是拿错了画面）。按前缀精确比。
+    cand, prefix = [], stem.name + "."
+    try:
+        for c in dst.parent.iterdir():
+            if c.is_file() and c.name.startswith(prefix) \
+                    and c.suffix.lower() not in (".part", ".ytdl"):
+                cand.append(c)
+    except OSError:
+        cand = []
     if not cand:
         raise SystemExit("yt-dlp 报成功但找不到产物：%s.*" % stem)
     best = max(cand, key=lambda q: q.stat().st_size)
+    remember_fetch(footage, src, best)
     return {"path": str(best), "skipped": False, "bytes": best.stat().st_size}
 
 

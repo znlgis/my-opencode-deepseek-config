@@ -1711,18 +1711,29 @@ def finalize(x, peak_db: float = -1.0, lufs: float | None = None,
             return y
     ceil_amp = float(db_to_amp(peak_db))
     if lufs is not None:
-        # 环境声：响度对齐 + 真峰值兜底。两者冲突时（尖峰多、峰均比高的纹理），
-        # 优先保住"不超 ceiling"：线性缩放一次，响度相应略低于目标 —— 这是可听的折中。
+        # 环境声：先把积分响度线性归一到目标（保住整体 RMS），再用**前瞻限幅**兜峰值，
+        # 最后做一次真峰值校正。此前这里只做了线性缩放，limit() 从未被调用——docstring
+        # 承诺的"前瞻限幅 -> 真峰值校正"是假的：峰均比高的纹理（底噪 + 偶发尖峰）会被
+        # 整体缩到响度远低于目标（实测目标 -23 LUFS 实得 -36.93 LUFS），且没有任何提示。
+        # limit() 只压峰值附近的增益，安静段电平不变，所以响度比"整体缩放"更贴近目标。
         cur = integrated_loudness(y)
         gain = float(db_to_amp(float(lufs) - cur)) if np.isfinite(cur) else 1.0
-        # 严格上界：真峰值 ≤ K × 采样峰值。若上界都低于 ceiling，就完全不必精确测真峰值
-        # （389 s 环境声的整段多相卷积要 1.4 s，这样能省掉）。
-        bound = peak(y) * gain * _peak_bound_ratio()
-        if bound > ceil_amp:
-            tp = true_peak(y) * gain
-            if tp > ceil_amp and tp > 0:
-                gain *= ceil_amp / tp
         y = y * gain
+        # 严格上界：真峰值 ≤ K × 采样峰值。若上界都低于 ceiling，就完全不必做限幅/真峰值
+        # （389 s 环境声的整段多相卷积要 1.4 s，这样能省掉）。
+        bound = peak(y) * _peak_bound_ratio()
+        if bound > ceil_amp:
+            y = limit(y, ceiling_db=float(peak_db))
+            tp = true_peak(y)
+            if tp > ceil_amp and tp > 0:
+                y = y * (ceil_amp / tp)      # 限幅后仍超（真峰值 > 采样峰值）：再线性兜一次
+        # 线性折中到底被尖峰吃掉多少，必须说出来：静默偏离目标正是这个 bug 的原始形态。
+        got = integrated_loudness(y)
+        if np.isfinite(got) and abs(float(lufs) - got) > 1.5:
+            sys.stderr.write(
+                "[sfxkit][WARN] finalize: 目标 %.1f LUFS，限幅+真峰校正后实得 %.1f LUFS"
+                "（差 %+.1f dB；输入峰均比过高时峰值是硬约束，响度只能让位）\n"
+                % (float(lufs), got, float(lufs) - got))
     else:
         tp = true_peak(y)
         if tp > 0:

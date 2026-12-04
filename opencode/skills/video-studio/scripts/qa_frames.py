@@ -2145,6 +2145,44 @@ def selftest() -> int:
     return 0
 
 
+# ---------------------------------------------------------------- 扩展阈值（qa_metrics 转接）
+def extended_metrics(yavg, fps, cuts, sobel=None):
+    """把 qa_metrics 的确定性阈值判决接进本骨架（只转接，不复制判据）。
+
+    为什么在这里转接而不是在 qa_frames 里重写一套：qa_frames 负责"从 mp4 量出
+    yavg / cuts / sobel 这些序列"，qa_metrics 负责"量出来的数算不算过"。判据只有
+    一处真源，阈值要调时不用动解码路径。
+
+    返回 qa_metrics.evaluate() 的 {"ok", "items", "counts"}。ok 三档：
+    True 全过 / False 有 fail / None 有 skip（没数据 = 没查，**不是通过**）。
+    import 或判定异常时返回 {"ok": None, "reason": "..."}——异常同样等于没查，
+    绝不能退化成 {"ok": True} 让上层误以为合格。
+    """
+    def _as_list(x):
+        """None -> []；标量 -> [标量]；其余 list(x)。
+
+        不能写 "x or ()"：yavg 常是 numpy 数组，"数组 or 元组" 会抛
+        ValueError（数组真值歧义），而这里恰是最不该炸的位置。
+        """
+        if x is None:
+            return []
+        try:
+            return list(x)
+        except TypeError:
+            return [x]
+
+    try:
+        from qa_metrics import evaluate
+    except Exception as e:                                  # noqa: BLE001
+        return {"ok": None, "reason": "qa_metrics 不可用（没查）：%s" % e}
+    try:
+        rep = {"yavg": _as_list(yavg), "fps": fps,
+               "cuts": _as_list(cuts), "sobel": sobel}
+        return evaluate(rep)
+    except Exception as e:                                  # noqa: BLE001
+        return {"ok": None, "reason": "extended_metrics 判定失败（没查）：%s" % e}
+
+
 # ---------------------------------------------------------------- CLI
 def main(argv=None) -> int:
     # 管道/重定向下的 UTF-8 必须在 argparse **之前**切：--help / 参数错误走的是

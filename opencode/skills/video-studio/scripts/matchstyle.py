@@ -309,15 +309,23 @@ def measure(footage, edl, work, per_source=9):
     """抽帧 + 统计。返回 (profile, rows)：profile 只放事实，不放"要不要改"的判断。"""
     designkit, filmkit, footagekit, stylekit = _modules()
     srcs = footagekit.source_map(footage)
-    tr = footage.get("treatment") or {}
-    crop = _crop_of(tr)
-    color_eq = str(tr.get("color") or "").strip()
     times = _times_of(footage, edl, per_source)
     rows, used = [], {}
     from_edl = bool((edl or {}).get("shots"))
+    color_seen, crop_seen = [], []
     for sid, ts in times.items():
         if sid not in srcs:
             continue
+        # treatment 必须**逐源**取（footagekit.treatment_for）：抽样要复现"这一段在
+        # 成片里长什么样"。原来只读全片 treatment，sources[].treatment 里单独写的
+        # crop/color 在抽样时被忽略 —— 抽的是未治理的原片（烧录字幕、未调色），
+        # 算出的色相/明暗与成片不是同一画面，配色调出来会和素材"不像"。
+        tr = footagekit.treatment_for(footage, srcs[sid])
+        crop = _crop_of(tr)
+        color_eq = str(tr.get("color") or "").strip()
+        if color_eq:
+            color_seen.append(color_eq)
+        crop_seen.append(("%d:%d:%d:%d" % crop) if crop else "")
         path = footagekit.source_path(footage, srcs[sid])
         if not Path(path).exists():
             used[sid] = {"frames": 0, "missing": True, "path": str(path)}
@@ -330,16 +338,21 @@ def measure(footage, edl, work, per_source=9):
             rows.append(_frame_stats(data))
             got += 1
         used[sid] = {"frames": got, "path": str(path),
-                     "crop": ("%d:%d:%d:%d" % crop) if crop else ""}
+                     "crop": ("%d:%d:%d:%d" % crop) if crop else "",
+                     "color": color_eq}
     if not rows:
         missing = [k for k, v in used.items() if v.get("missing")]
         raise RuntimeError("抽帧全失败（%d 个源缺文件：%s）"
                            % (len(missing), ", ".join(missing) or "无"))
     prof = _aggregate(rows)
     prof["sources"] = used
+    # sampling 保留"这组帧吃过哪些治理参数"的事实：逐源可以不同，用一个值概括会误导
+    # （报告写"已含 treatment.color"，实际只有一半源有）。
     prof["sampling"] = {"from": "edl" if from_edl else "uniform",
-                        "color_filter": color_eq,
-                        "crop": ("%d:%d:%d:%d" % crop) if crop else "",
+                        "color_filter": "；".join(sorted(set(color_seen))),
+                        "crop": "；".join(sorted(set(c for c in crop_seen if c))),
+                        "per_source_treatment": (len(set(color_seen)) > 1
+                                                 or len(set(c for c in crop_seen if c)) > 1),
                         "edl_status": "ok" if from_edl else "absent"}
     return prof, rows
 
@@ -436,21 +449,52 @@ def _parse_filter(vf):
     return out
 
 
-def letterbox_of(footage, design):
-    """两段的遮幅几何/颜色对照 + 是否一致（None = 自绘段没有遮幅，无从对齐）。"""
-    footagekit = _modules()[2]
-    tr = footage.get("treatment") or {}
-    video = footage.get("video") or {}
-    vh = int(video.get("height") or 1080)
+def _footage_bar_variant(footagekit, video, tr, vh):
+    """单个源（一套合并后的 treatment）实际编译出来的遮幅几何。"""
     parsed = _parse_filter(footagekit.build_treatment_filter(tr, video))
-    foot = {"scale": parsed["scale"],
-            "color": parsed["pad"]["color"] if parsed["pad"] else ""}
+    variant = {"scale": parsed["scale"],
+               "color": parsed["pad"]["color"] if parsed["pad"] else ""}
     if parsed["scale"] and parsed["pad"]:
         sh = int(parsed["scale"][1])
         y = int(parsed["pad"]["y"])
-        foot.update({"top": y, "bottom": max(0, vh - y - sh), "visible_h": sh})
+        variant.update({"top": y, "bottom": max(0, vh - y - sh), "visible_h": sh})
     else:
-        foot.update({"top": 0, "bottom": 0, "visible_h": vh})
+        variant.update({"top": 0, "bottom": 0, "visible_h": vh})
+    return variant
+
+
+def letterbox_of(footage, design):
+    """两段的遮幅几何/颜色对照 + 是否一致（None = 自绘段没有遮幅，无从对齐）。
+
+    遮幅要**逐源**对照：sources[].treatment 可以单独改 scale/letterbox_color，
+    只拿全片 treatment 编译一次，会用一个"哪个源都不一定这么播"的矩形去对自绘段
+    （而 _align_scale 与 cut 都是按源生效的，两边口径不一致时对齐结论就是假的）。
+    多源时取**出现最多**的那一版作为代表，并把分歧写进 foot["variants"]，
+    报告里能看到"几套遮幅在混"，而不是被一个中位数藏起来。
+    """
+    footagekit = _modules()[2]
+    video = footage.get("video") or {}
+    vh = int(video.get("height") or 1080)
+    variants = {}
+    for src in footage.get("sources") or []:
+        tr = footagekit.treatment_for(footage, src)
+        v = _footage_bar_variant(footagekit, video, tr, vh)
+        key = (v["scale"], v["color"], v["top"], v["bottom"], v["visible_h"])
+        variants.setdefault(key, []).append(str(src.get("id")))
+    if not variants:                       # 一个源都没有：退回全片 treatment 的行为
+        tr = footage.get("treatment") or {}
+        v = _footage_bar_variant(footagekit, video, tr, vh)
+        variants[(v["scale"], v["color"], v["top"], v["bottom"], v["visible_h"])] = []
+    # 取使用源最多的那一版（并列时取先出现的：dict 保序，结果可复现）
+    key, sids = max(variants.items(), key=lambda kv: len(kv[1]))
+    scale, color, top, bottom, visible_h = key
+    foot = {"scale": scale, "color": color,
+            "top": top, "bottom": bottom, "visible_h": visible_h,
+            "sources": len(sids), "variants": len(variants)}
+    if len(variants) > 1:
+        foot["variant_groups"] = [
+            {"scale": k[0], "top": k[2], "bottom": k[3], "sources": ids}
+            for k, ids in variants.items()]
 
     motif = ((design or {}).get("visual") or {}).get("motif") or {}
     draw = None

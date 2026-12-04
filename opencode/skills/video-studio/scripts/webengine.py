@@ -1107,8 +1107,36 @@ class _Browser:
         raise RuntimeError("第 %d 帧连续失败 %d 次，放弃：%s" % (f, RETRY, last))
 
 
+async def _feed_stdin(proc, br: _Browser, f0: int, f1: int, heartbeat=None) -> None:
+    """逐帧把 PNG 写进 ffmpeg stdin；写不动就立刻报错，不让整条渲染无声挂死。
+
+    为什么不能直接 for + proc.stdin.write：stdin 写是**同步阻塞**调用。ffmpeg 一旦
+    不再消费输入（preset/crf 被拒、libx264 不可用、盘满），事件循环就卡死在 write 里，
+    连外层的 wait_for 计时回调都跑不到——旧实现就是这样永久挂住、只能 Ctrl-C。
+    所以每次写都丢进线程池（asyncio.to_thread），再各自套 FRAME_TIMEOUT；
+    超时说明"编码进程不消费输入"，抛可读的 RuntimeError（由 _write_chunk 的清理
+    路径 kill 进程并清掉 .part），而不是让调用方看到裸 TimeoutError。
+    """
+    for f in range(f0, f1):
+        png = await br.frame(f)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(proc.stdin.write, png),
+                                   FRAME_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                "写 ffmpeg stdin 超时（帧 %d，%.0fs 内未消费）：编码进程卡住了，已终止本次编码。"
+                "常见原因：preset/crf 参数被本机 ffmpeg 拒绝、libx264 不可用、磁盘写满。"
+                % (f, FRAME_TIMEOUT)) from None
+        # 锁心跳：主进程的渲染锁要定期续期，否则长片渲染会被第二个进程判成陈旧锁抢走。
+        # 回调由 render.py 注入且自带节流；这里在唯一位置(feed)调用即可覆盖所有 worker。
+        if heartbeat is not None:
+            heartbeat()
+    proc.stdin.close()
+
+
 async def _write_chunk(br: _Browser, f0: int, f1: int, dst: Path, fps: float,
-                       crf: int, preset: str, k: int, state: dict) -> None:
+                       crf: int, preset: str, k: int, state: dict,
+                       heartbeat=None) -> None:
     """渲染一块：逐帧截图 → ffmpeg image2pipe → xxx.part.mp4 → rename xxx.mp4。"""
     dst = Path(dst)
     part = dst.with_name(dst.name[: -len(".mp4")] + PART_SUFFIX)
@@ -1128,9 +1156,16 @@ async def _write_chunk(br: _Browser, f0: int, f1: int, dst: Path, fps: float,
         errf.close()
         raise
     try:
-        for f in range(f0, f1):
-            proc.stdin.write(await br.frame(f))
-        proc.stdin.close()
+        # 整段写循环再包一道总上限：逐次写已经各自限时，但"每帧都刚好卡在阈值边缘"
+        # 仍可能把一块拖到远超预期。总上限取 FRAME_TIMEOUT × 帧数，与单帧同一量级。
+        try:
+            await asyncio.wait_for(_feed_stdin(proc, br, f0, f1, heartbeat),
+                                   FRAME_TIMEOUT * max(1, f1 - f0))
+        except asyncio.TimeoutError:
+            raise RuntimeError(
+                "写 ffmpeg stdin 超时（整块 %d 帧，上限 %.0fs）：编码进程没有消费输入，已终止。"
+                "常见原因：preset/crf 参数被本机 ffmpeg 拒绝、libx264 不可用、磁盘写满。"
+                % (f1 - f0, FRAME_TIMEOUT * max(1, f1 - f0))) from None
         rc = proc.wait(timeout=300)
         errf.seek(0)
         err = errf.read().decode("utf-8", "replace")
@@ -1170,7 +1205,7 @@ async def _write_chunk(br: _Browser, f0: int, f1: int, dst: Path, fps: float,
 
 
 async def _worker(k: int, queue, state: dict, url: str, fps: float, crf: int, preset: str,
-            deterministic=None, style=None, width=W, height=H) -> None:
+            deterministic=None, style=None, width=W, height=H, heartbeat=None) -> None:
     async with _playwright()() as pw:
         br = _Browser(pw, url, width, height, k=k, deterministic=deterministic,
                       style=style, fps=fps)
@@ -1180,7 +1215,8 @@ async def _worker(k: int, queue, state: dict, url: str, fps: float, crf: int, pr
                     f0, f1, dst = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                await _write_chunk(br, f0, f1, dst, fps, crf, preset, k, state)
+                await _write_chunk(br, f0, f1, dst, fps, crf, preset, k, state,
+                                   heartbeat=heartbeat)
         finally:
             await br.close()
 
@@ -1188,7 +1224,8 @@ async def _worker(k: int, queue, state: dict, url: str, fps: float, crf: int, pr
 # ---------------------------------------------------------------- render_full
 def render_full(html_path, out_mp4, duration, *, workers=2, chunk_s=30.0,
                 resume=True, from_s=0.0, to_s=None, crf=17, preset="slow",
-                deterministic=None, style=None, width=W, height=H, fps=None) -> Path:
+                deterministic=None, style=None, width=W, height=H, fps=None,
+                heartbeat=None) -> Path:
     """并行渲染整片（或一段）→ mp4。返回成片绝对路径。
 
     duration 传 None 时读页面 window.DURATION；传数字时与页面对不上会直接 raise。
@@ -1204,16 +1241,19 @@ def render_full(html_path, out_mp4, duration, *, workers=2, chunk_s=30.0,
     确认要重渲请加 resume=False 或删掉块目录。
     """
     _setup_stdout()
+    # heartbeat：长片渲染期间由调用方注入的锁心跳回调（见 render.py 的渲染锁）。
+    # 缺省 None = 不调用，公共 CLI 行为不变。
     return asyncio.run(_render_full_async(
         html_path, out_mp4, duration, workers=workers, chunk_s=chunk_s, resume=resume,
         from_s=from_s, to_s=to_s, crf=crf, preset=preset, deterministic=deterministic,
-        style=style, width=width, height=height, fps=fps,
+        style=style, width=width, height=height, fps=fps, heartbeat=heartbeat,
     ))
 
 
 async def _render_full_async(html_path, out_mp4, duration, *, workers=2, chunk_s=30.0,
                              resume=True, from_s=0.0, to_s=None, crf=17, preset="slow",
-                             deterministic=None, style=None, width=W, height=H, fps=None) -> Path:
+                             deterministic=None, style=None, width=W, height=H, fps=None,
+                             heartbeat=None) -> Path:
     url = _to_url(html_path)
     out = Path(out_mp4).expanduser()
     if not out.is_absolute():
@@ -1325,7 +1365,7 @@ async def _render_full_async(html_path, out_mp4, duration, *, workers=2, chunk_s
         tasks = [
             asyncio.create_task(_worker(k, queue, state, url, fps, int(crf), str(preset),
                                         deterministic=deterministic, style=style,
-                                        width=width, height=height))
+                                        width=width, height=height, heartbeat=heartbeat))
             for k in range(nw)
         ]
         try:

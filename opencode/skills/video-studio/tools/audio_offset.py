@@ -33,6 +33,12 @@ SR = 48000          # 与 filmkit.SR 同口径：母带就是 48 kHz
 HOP_MS = 20         # 包络步长：20 ms 足够分辨一帧 @30fps 的偏移，又不会被单采样噪声带偏
 MAX_LAG_MS = 200    # 搜索上限：超过 200 ms 就不是编码偏移而是别的问题（cue 打错/音轨换了）
 MIN_SIM = 0.30      # 归一化互相关峰值低于它 -> 两边根本不是同一条声音，拒绝给结论
+# 解码窗口：偏移是常数，取开头一段就够判；整段 PCM 进内存对 10 分钟的片子是数十 MB
+# 的无谓开销。60 s × 48 kHz 单声道 float32 ≈ 11.5 MB。
+ANALYSIS_SEC = 60.0
+# 解码超时：坏文件/网络盘会让 ffmpeg 无限等，主链就挂在这里。口径同 voicekit._CALIB_TIMEOUT
+# （单条合成 30 s）：超时属于测不了，不是偏移不合格，走退出码 2。
+DECODE_TIMEOUT = 60.0
 
 
 # 退出码 2 = "测不了"（环境/媒资不满足），与 main() 的 0=测得/2=测不了 同口径。
@@ -55,11 +61,19 @@ def _ffmpeg() -> str:
     return "ffmpeg"
 
 
-def decode_mono(path: str, ffmpeg: str, sr: int = SR) -> np.ndarray:
-    """把任意音频/视频文件的音轨解成单声道 float32（f32le 直读，不经临时文件）。"""
+def decode_mono(path: str, ffmpeg: str, sr: int = SR, max_sec: float = ANALYSIS_SEC) -> np.ndarray:
+    """把任意音频/视频文件的音轨解成单声道 float32（f32le 直读，不经临时文件）。
+
+    只解前 max_sec 秒（-t）：偏移是常数，整片 PCM 进内存没有意义，10 分钟的片子
+    会平白多读上百 MB。超时照 voicekit._CALIB_TIMEOUT 的口径处理——挂死比测不出更糟。
+    """
     cmd = [ffmpeg, "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
-           "-ar", str(sr), "-f", "f32le", "-"]
-    p = subprocess.run(cmd, capture_output=True)
+           "-ar", str(sr), "-t", "%.3f" % float(max_sec), "-f", "f32le", "-"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=DECODE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print("[测不了] 解码超时（上限 %.0f s）：%s" % (DECODE_TIMEOUT, path), file=sys.stderr)
+        raise SystemExit(_UNMEASURABLE) from None
     if p.returncode != 0:
         # 退出码 2 = "测不了"（与 main() 的 0/1/2 口径一致）。裸 SystemExit("字符串")
         # 的进程码是 1，会被 CI 当成"偏移不合格"而不是"环境/媒资不可测"。
@@ -127,12 +141,20 @@ def measure(video: str, audio: str, ffmpeg: str, fps: float = 30.0,
             frac = 0.5 * (l0 - l2) / denom
             frac = max(-0.5, min(0.5, frac))
     offset_ms = (best_lag + frac) * hop_ms
-    ok = bool(best >= MIN_SIM)
+    # 峰落在搜索边界 = 真实偏移可能超出 ±max_lag：此时 offset_ms 是被夹住的假值。
+    # 以前照样报 ok=True，下游会照抄一个 -200 ms 的补偿；必须先在边界上判失败。
+    at_edge = abs(int(best_lag)) >= int(max_lag)
+    ok = bool(best >= MIN_SIM) and not at_edge
+    why = None
+    if at_edge:
+        why = ("互相关峰值落在搜索边界 ±%d ms：真实偏移可能更大，这不是编码 priming 偏移"
+               "（先确认 --video / --audio 是同一版声音）" % (max_lag_ms,))
     # 没测出来时**不能**给一个具体毫秒值：两段全静音时每个 lag 的 sim 都是 0.0，
     # 第一轮就满足 `sim > best`，于是 best_lag 停在 -max_lag，回报 -200 ms 这种
     # 看起来完全正常的结论，"ok=false + 一个具体偏移量"同时出现，下游很容易只读偏移。
     return {
         "ok": ok,
+        "why": why,
         "offset_ms": round(offset_ms, 2) if ok else None,
         "offset_frames": round(offset_ms / 1000.0 * float(fps), 3) if ok else None,
         "offset_samples": int(round(offset_ms / 1000.0 * SR)) if ok else None,

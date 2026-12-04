@@ -44,8 +44,17 @@ def probe(video):
     cmd = [K.ffprobe_path(), "-v", "error", "-print_format", "json",
            "-show_format", "-show_streams", str(video)]
     try:
-        raw = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+        # 为什么要 timeout：同文件的 scene_cuts/grab 都有超时，只有 probe 没有——ffprobe 在
+        # 网络盘 / 坏文件 / 管道被挂住时可能永不返回，整条 refscan 会卡死且没有任何提示。
+        # 180 秒与 grab 的抽帧超时同口径（同一条 ffmpeg 链路的单步上限）。
+        raw = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=180)
         d = json.loads(raw.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        # 单独给清晰错误：超时不是"文件不是视频"，混在下面的 None 里会让调用方
+        # 打印"ffprobe 读不出视频流（文件坏了？）"，把网络盘/卡死误诊成坏文件。
+        print("[失败] ffprobe 超过 180 秒没有返回（网络盘或损坏文件？）：%s"
+              % video, file=sys.stderr)
+        return None
     except Exception:
         return None
     vs = [s for s in (d.get("streams") or []) if s.get("codec_type") == "video"]

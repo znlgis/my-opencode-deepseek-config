@@ -70,6 +70,17 @@ STAGES = ("style", "tts", "layout", "cues", "score", "sfx", "audio", "frames",
           "mux", "qa", "beats", "stills", "review", "editlist", "jianying",
           "accept", "explain", "all")
 
+# --stage 多值时的**真实出片依赖顺序**（与 main 里 dispatch 的先后一致）：
+#   * style/tts/layout 是上游产物；
+#   * score 必须在 beats/cues 之前——cues 要对着这一版 music.wav 解拍（G14 的
+#     musicFp 校验），先跑 cues 会拿上一轮的音乐建网格，错位且门禁看不出来；
+#   * editlist 排在 qa 后（要读 cues.json 的音效落点）；
+#   * jianying 是出口（要 --no-subs 的干净画面），不在出片必经序列里。
+# 注意它**不是** STAGES 的子集顺序：STAGES 是 CLI 合法值清单（历史上 cues 写在
+# score 前），拿它排序会把 cues 排到 score 前面，与真实依赖相反。
+ALL_ORDER = ("style", "tts", "layout", "score", "beats", "cues", "sfx", "audio",
+             "frames", "mux", "qa", "editlist")
+
 # 两处直接调 ffmpeg 的超时上限（秒）：filmkit._run 统一 900s 并转成可读 RuntimeError，
 # 这两个附带动作以前是裸 subprocess.run —— 坏输入会让整条管线无限挂起。
 # GIF 只是"快速看一眼"的派生产物；抽一帧更该是秒级。
@@ -839,6 +850,7 @@ def st_layout(script, work, lines=None):
     json.dump(tl, open(os.path.join(work, "timeline.json"), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     n_srt = K.write_srt(tl["scenes"], os.path.join(work, "sub.srt"))
+    _lint_srt(work, tl)
     # 同上：设计计划自带 theme，不能假定 theme_id 一定在内置表里（见 _theme_for 的注释）
     # 没有内置主题表：theme 必须由计划自带（design 路径一定有）
     theme = (plan.get("theme") if not plan["legacy"] else None)
@@ -1747,6 +1759,10 @@ def _render_range(tl, mod, script, f0, f1, out_path, crf, preset, progress=True)
                 wipe = tuple(th["bg2"])
             frame = K.Image.blend(K.Image.new("RGB", (K.W, K.H), wipe), frame, fade)
         sink.write(frame)
+        # 渲染锁心跳：单进程整片渲染一跑几分钟，而锁的 stale_s 只有 30s 量级。
+        # 每帧调一次，函数内部按 min(stale_s/3, 10s) 节流；分块子进程没有持锁，
+        # 这里是空操作（只多一次字典查找 + 时间比较）。
+        _touch_render_lock()
         if progress and fi - last_rep >= 300:
             last_rep = fi
             el = max(1e-6, time.time() - t_start)
@@ -1985,10 +2001,20 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil",
         with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as ex:
             futs = {ex.submit(_render_chunk_worker, a): a for a in todo}
             done = 0
-            for fu in futs:
-                fu.result()
-                done += 1
-                print("   段完成 %d/%d  %.0fs" % (done, len(todo), time.time() - t0), flush=True)
+            # 不能只「for fu in futs: fu.result()」：段平均耗时一旦超过锁的 stale_s，
+            # 主线程在这段时间里完全阻塞、没有心跳，锁会被另一个进程判成陈旧并抢走。
+            # 按心跳间隔轮询完成情况，每次醒来先续期再等。
+            from concurrent.futures import FIRST_COMPLETED, wait as _cf_wait
+            pending = set(futs)
+            while pending:
+                _touch_render_lock()
+                finished, pending = _cf_wait(pending, timeout=_lock_heartbeat_s(),
+                                             return_when=FIRST_COMPLETED)
+                for fu in finished:
+                    fu.result()
+                    done += 1
+                    print("   段完成 %d/%d  %.0fs" % (done, len(todo), time.time() - t0),
+                          flush=True)
 
     # ---- 缺口检测 + 拼接 ----
     parts = []
@@ -2089,7 +2115,11 @@ def _st_frames_web(tl, work, script, jobs=1, resume=True, deterministic=False):
                              # 页面的 random/时钟/光栅差异会让同一帧两次截图不同字节：
                              # 要跨会话字节级复现必须显式打开（同 WEBENGINE_DETERMINISTIC=1），
                              # 代价约 +22%/帧，所以不做默认。
-                             deterministic=bool(deterministic))
+                             deterministic=bool(deterministic),
+                             # 长片渲染动辄几分钟：把渲染锁心跳注入 webengine 的
+                             # 逐帧写循环，否则锁 mtime 超过 stale_s 会被第二个进程
+                             # 判成陈旧锁抢走（两个 render 同时写同一个 work/）。
+                             heartbeat=_touch_render_lock)
     except ValueError as e:
         # webengine 的断点续跑会比对块目录里的 _plan.json 指纹（页面/帧率/块长/crf/preset/画布），
         # 不一致就拒绝复用旧块。这里转成一行中文 + 可执行修法，别把 ValueError 的 traceback
@@ -2346,20 +2376,128 @@ def _word_gate(lg, tl, work):
 # 真实标定（qavmaf 作者实测，参考帧含字幕与片头片尾淡入淡出）：
 #   模板片 crf17 VMAF 97.24(pass) / crf30 95.74(pass+warning) / 二次编码坏片 29.45(fail)
 # 想按片收紧或放宽就写 film.json 的 qa.vmaf.pass / qa.vmaf.warn，会透传给 qavmaf。
-def _qa_text_layout_gate(lg, tl, work, scenes_mod, script):
+def _dump_text_layout(work, rep):
+    """把 G13 的采集/判定结果落 qa/text_layout.json（PIL 与 web 两条分支共用）。"""
+    if rep is None:
+        return
+    try:
+        os.makedirs(os.path.join(str(work), "qa"), exist_ok=True)
+        with open(os.path.join(str(work), "qa", "text_layout.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(rep, fh, ensure_ascii=False, indent=1)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+# G13 的 web 分支采样步长（秒）。0.2 与 webengine CLI 的 textqa 默认一致：qa_text.js 的
+# 「一闪而过」阈值是 0.6 s，步长必须明显小于它，否则每段文字最多被采到 1 个点，
+# brief 判据永远不可能触发。长片按 0.5 s 采样（仍 < 0.6），避免上万个采样点把 QA 拖成小时。
+QA_WEB_TEXT_STEP = 0.2
+QA_WEB_TEXT_STEP_LONG = 0.5
+QA_WEB_TEXT_LONG_S = 300.0
+
+
+def _qa_text_layout_gate_web(lg, tl, work, script):
+    """G13 的浏览器分支：调用 webengine.qa_text 对页面层文字做版式质检。
+
+    为什么必须有这条分支：web 引擎的画面文字全在页面里，PIL 路线依赖的
+    scenes.text_qa_start 采集钩子根本不存在。旧实现在 engine=web 时让 G13 恒
+    skipped——交付报告里看起来像"没查"，实际是整条门禁对两条渲染路线中的一条完全
+    失效。页面层已有 qa_text（重叠 / 出画 / 一闪而过 / 从没露面），这里直接复用，
+    不另造第二套判据；映射口径：overlaps / offscreen -> fail；brief / never 记
+    warning（与 webengine textqa 的 CLI 口径一致：四类都算缺陷，但 G13 的阻断只到
+    前两类）。调用失败（缺 playwright / 浏览器起不来 / 页面没导出 qaText）-> skipped
+    并写明原因——**不许**把"没查成"记成零缺陷的 pass。
+    """
+    gname = "版式文字冲突（压盖/越界）"
+    we = _try_module("webengine")
+    if we is None or not callable(getattr(we, "qa_text", None)):
+        lg.skip("G13", gname,
+                "web 引擎没有可调用的文字质检入口（缺 webengine.qa_text）：本片没查")
+        print("   [WARN][G13] web 引擎没有可调用的文字质检入口——本片版式未检查（skipped != 通过）")
+        return None
+    try:
+        entry = _web_entry(script)
+    except SystemExit as e:                                 # noqa: BLE001
+        lg.skip("G13", gname, "web 引擎找不到入口页面：%s" % e)
+        return None
+    vp = tl.get("video") or {}
+    canvas_w = int(vp.get("out_w") or K.W)
+    canvas_h = int(vp.get("out_h") or K.H)
+    fps_v = float(vp.get("fps") or tl.get("fps") or K.FPS)
+    total = float(tl.get("total") or 0.0)
+    step = (QA_WEB_TEXT_STEP if total <= QA_WEB_TEXT_LONG_S
+            else QA_WEB_TEXT_STEP_LONG)
+    style = _web_style_payload(we, script, tl, work)
+    try:
+        rep_web = we.qa_text(entry, 0.0, total, step, style=style,
+                             width=canvas_w, height=canvas_h, fps=fps_v)
+    # 连 SystemExit 一起接：webengine 在"参数/页面契约不对"时用 SystemExit 报用法错，
+    # 只 catch Exception 会让整个 qa 阶段直接退出，报告里连"这项没查成"都没有。
+    except (Exception, SystemExit) as e:                    # noqa: BLE001
+        lg.skip("G13", gname,
+                "web 文字质检调用失败（%s: %s）：本片没查，skipped != 通过"
+                % (type(e).__name__, str(e)[:200]))
+        print("   [WARN][G13] web 文字质检调用失败（%s）：本片版式未检查" % type(e).__name__)
+        return None
+    overlaps = list(rep_web.get("overlaps") or [])
+    offscreen = list(rep_web.get("offscreen") or [])
+    brief = list(rep_web.get("brief") or [])
+    never = list(rep_web.get("never") or [])
+    detail = ("web 页面 %s 帧 / %s 段文字：重叠 %d / 出画 %d / 一闪而过 %d / 从没露面 %d"
+              % (rep_web.get("frames"), rep_web.get("texts"), len(overlaps),
+                 len(offscreen), len(brief), len(never)))
+    for o in overlaps[:3]:
+        print("   [FAIL][G13] 页面文字重叠 %.0f%%：%s @%.2fs" %
+              (float(o.get("ratio") or 0) * 100, o.get("pair"), float(o.get("at") or 0)))
+    for o in offscreen[:3]:
+        print("   [FAIL][G13] 页面文字出画：%s 框=%s @%.2fs" %
+              (o.get("el"), o.get("box"), float(o.get("at") or 0)))
+    for w in brief[:5]:
+        print("   [WARN][G13] 页面文字一闪而过 %.2fs：%s @%.2fs" %
+              (float(w.get("dur") or 0), w.get("el"), float(w.get("at") or 0)))
+    for w in never[:5]:
+        print("   [WARN][G13] 页面文字从没露面：%s" % w)
+    rep = dict(checked=int(rep_web.get("frames") or 0), boxes=int(rep_web.get("texts") or 0),
+               errors=[], warnings=[], skipped=[], failed=[], web=rep_web)
+    if overlaps or offscreen:
+        rep["errors"] = (["文字重叠 %.0f%%：%s @%.2fs"
+                          % (float(o.get("ratio") or 0) * 100, o.get("pair"),
+                             float(o.get("at") or 0)) for o in overlaps[:10]]
+                         + ["文字出画：%s 框=%s @%.2fs"
+                            % (o.get("el"), o.get("box"), float(o.get("at") or 0))
+                            for o in offscreen[:10]])
+        lg.fail("G13", gname, detail + "；" + "；".join(rep["errors"][:3]))
+    else:
+        lg.ok("G13", gname, detail)
+    rep["warnings"] = (["一闪而过 %.2fs：%s @%.2fs"
+                        % (float(w.get("dur") or 0), w.get("el"), float(w.get("at") or 0))
+                        for w in brief[:10]]
+                       + ["从没露面：%s" % w for w in never[:10]])
+    return rep
+
+
+def _qa_text_layout_gate(lg, tl, work, scenes_mod, script, engine="pil"):
     """G13 版式文字冲突：任意两行字的落笔矩形是否相交 / 是否越出安全区。
 
     为什么这是一个**独立**门禁而不是塞进 G9：G9 看的是成片帧上的亮度/位移异常，
     "两行字叠在一起"在帧上只是"有一块更黑的字"，既不是闪烁也不是空窗——实测整片压字，
     G4..G12 全绿。这条与 qa_text_safe（只看字幕）互补：那个量字幕，这个量版式。
+
+    engine=web 时走 _qa_text_layout_gate_web（页面层 webengine.qa_text）；PIL 路线才
+    用 qatext.scan 重渲关键帧。两条分支都落 qa/text_layout.json，交付报告里同一条 G13。
     """
+    if str(engine or "").lower() == "web":
+        rep = _qa_text_layout_gate_web(lg, tl, work, script)
+        _dump_text_layout(work, rep)
+        return rep
     qx = _try_module("qatext")
     if qx is None:
         lg.skip("G13", "版式文字冲突（压盖/越界）", "没有 qatext.py（拷一份进来才能查版式）")
         return None
     if scenes_mod is None:
         lg.skip("G13", "版式文字冲突（压盖/越界）",
-                "web 引擎/缺 scenes.py：没有文字框可采集（页面层请用 webengine textqa）")
+                "缺 scenes.py：没有文字框可采集（engine=%s）" % engine)
         return None
     if not hasattr(scenes_mod, "text_qa_start"):
         lg.skip("G13", "版式文字冲突（压盖/越界）",
@@ -2388,13 +2526,7 @@ def _qa_text_layout_gate(lg, tl, work, scenes_mod, script):
         lg.ok("G13", "版式文字冲突（压盖/越界）", detail)
     for w in rep.get("warnings") or []:
         print("   [WARN][G13]", w)
-    try:
-        os.makedirs(os.path.join(str(work), "qa"), exist_ok=True)
-        with open(os.path.join(str(work), "qa", "text_layout.json"), "w",
-                  encoding="utf-8") as fh:
-            json.dump(rep, fh, ensure_ascii=False, indent=1)
-    except Exception:                                       # noqa: BLE001
-        pass
+    _dump_text_layout(work, rep)
     return rep
 
 
@@ -2555,7 +2687,8 @@ def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None, skip=False):
     return res
 
 
-def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=False):
+def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=False,
+          engine="pil"):
     print("== QA")
     th = _theme_for(script, work) if script is not None else None
     shots, refs = [], []             # refs: [(frac 下标, PIL 原图)]
@@ -2661,7 +2794,7 @@ def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=F
         _qa_gates(lg, rep, deep, tl, work)
         # 全片 VMAF/SSIM 放在最后跑：它最贵（约 1.2× 实时），前面有 fail 时可省下这十分钟。
 
-        _qa_text_layout_gate(lg, tl, work, scenes_mod, script)
+        _qa_text_layout_gate(lg, tl, work, scenes_mod, script, engine=engine)
         _qa_beat_gate(lg, tl, work, script)
         _qa_duration_gate(lg, tl, script)
         _qa_vmaf_gate(lg, film, tl, work, scenes_mod, script, mode=vmaf_mode)
@@ -2824,6 +2957,82 @@ def _qa_deep(film, work, tl, script, theme=None, transition_windows=None):
 
 
 # ---------------------------------------------------------------- 母版预览
+def _lint_srt(work, tl):
+    """字幕可读性 lint（sublint.py）：行宽 / 字每秒 / 时长 / 重叠。
+
+    为什么放在 sub 阶段而不是 qa：这是**零帧成本**的判据（只读 sub.srt），在渲染前就能
+    拦住"16 个字只有 0.9 秒"这类成片里根本来不及读的问题；等 QA 才发现时已经花了整片
+    渲染时间。结果同时落 work/sub-lint.json，供 QC 报告与独立评审引用。
+    """
+    path = os.path.join(work, "sub.srt")
+    if not os.path.exists(path):
+        return []
+    try:
+        import sublint as SL
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            cues = SL.parse_srt(fh.read())
+        # 竖屏一行放不下 16 字：按 timeline 的画布高宽判，与 layoutkit profile 同源。
+        portrait = int(tl.get("h") or 0) > int(tl.get("w") or 0)
+        rows = SL.lint_cues(cues, max_chars=(12 if portrait else 16))
+    except Exception as e:                                  # noqa: BLE001
+        print("   [WARN] 字幕可读性 lint 没跑成：%s" % e)
+        return []
+    out = os.path.join(work, "sub-lint.json")
+    try:
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(dict(cues=len(cues), issues=rows), fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+    errs = [r for r in rows if r.get("level") == "error"]
+    warns = [r for r in rows if r.get("level") == "warn"]
+    if errs:
+        print("   [WARN] 字幕可读性 %d error / %d warn（改 sub 文本或时长；详见 %s）"
+              % (len(errs), len(warns), out))
+        for r in errs[:5]:
+            print("      #%s %s：%s" % (r.get("cue"), r.get("code"), r.get("message")))
+    elif warns:
+        print("   [note] 字幕可读性 %d warn -> %s" % (len(warns), out))
+    return rows
+
+
+def _warn_answers_note(warn_payload):
+    """reviewscore.check_warn_answers 的结果 -> 一句人读结论（三档：pass/skip/fail）。
+
+    为什么单独抽出来：旧代码用「if warn_payload.get("ok"):」两分法，而 reviewscore
+    的三档里 skip 的 ok 是 None（"没查"，见 _verdict_ok），会掉进 else 打成
+    "未答复 0 条 / 无效 0 条"——把"没查"伪装成"查了没问题"。这里按 verdict 显式分支，
+    并把 skip 原因 / 上游失败数 / 未答复数一起写出来。
+    条数一律取 payload 里的去重 counts（warnings / unanswered / invalid / source）；
+    **不读** warns_doc：它可能是裸数组（老格式），warns_doc.get("warnings") 会
+    AttributeError，把"清单格式不同"误报成"答复校验失败"。
+    """
+    if not isinstance(warn_payload, dict):
+        return "告警答复校验没有结果（payload=%r）" % (warn_payload,)
+    wc = warn_payload.get("counts") or {}
+    checked = int(wc.get("warnings", warn_payload.get("checked_warnings") or 0))
+    unanswered = int(wc.get("unanswered", 0))
+    invalid = int(wc.get("invalid", 0))
+    source = int(wc.get("source", 0))
+    verdict = str(warn_payload.get("verdict") or "").strip().lower()
+    if verdict == "pass":
+        return "warning 已逐条答复（%d 条）" % checked
+    if verdict == "skip":
+        note = ("warning 答复本次**没查**：%s"
+                % (warn_payload.get("skip_reason") or "没有可答复对象"))
+        print("   [note]", note)
+        return note
+    # verdict 不是 pass/skip：按 fail 处理并给出可分项的数字；未答复的具体条目也打印
+    # （最多 5 条），别只给一个总数。不认识的 verdict 不能当 pass，也不能当 skip。
+    if verdict and verdict != "fail":
+        print("   [WARN] 未知 verdict=%r，按失败口径处理" % (verdict,))
+    note = ("warning 收口失败：上游清单失败 %d 项 / 未答复 %d 条 / 无效 %d 条"
+            % (source, unanswered, invalid))
+    for it in (warn_payload.get("unanswered_details")
+               or warn_payload.get("unanswered") or [])[:5]:
+        print("   [WARN] 未答复:", it.get("code") if isinstance(it, dict) else it)
+    return note
+
+
 def st_review(tl, work, script, out_mp4, report_path=""):
     """独立终检评审包：--stage review -> work/review/（PACKET.md / packet.json / 帧 / 联系表）。
 
@@ -2976,6 +3185,69 @@ def st_review(tl, work, script, out_mp4, report_path=""):
         print("   [WARN] REVIEWER-BRIEF.md 写不出来：%s" % e)
     print("   评审包:", md)
     print("   清单  :", pj)
+    # ---- 评审回执复算（reviewscore.py）----
+    # 独立评审最容易腐化的地方是"模型自己给的分数/结论直接当真"。这里只做一件事：
+    # 如果评审已经把回执写成 work/review/REVIEW.json，就按固定权重**复算**一遍，
+    # 并把它自填的 weighted_score / passed / blocking_issue_count 与复算值逐项比对。
+    # 不一致就报出来（REVIEW_*_MISMATCH），并在 gates 里说明"评审自证不一致"。
+    # 没有回执时明确打印 skipped——没评审 ≠ 评审通过。
+    score_json = os.path.join(outdir, "SCORE.json")
+    receipt = os.path.join(outdir, "REVIEW.json")
+    score_note = "未评审（没有 work/review/REVIEW.json）：复算本次 skipped"
+    score_payload = None
+    if os.path.exists(receipt):
+        try:
+            import reviewscore as RS
+            with open(receipt, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            score_payload = RS.evaluate(payload)
+            with open(score_json, "w", encoding="utf-8") as fh:
+                json.dump(score_payload, fh, ensure_ascii=False, indent=1)
+            if score_payload.get("passed"):
+                score_note = "复算通过（%s 分，阻断 %d 条）-> %s" % (
+                    score_payload.get("weighted_score"), len(score_payload.get("blocking") or []),
+                    score_json)
+            else:
+                score_note = "复算**不通过**（%s 分，阻断 %s）-> %s" % (
+                    score_payload.get("weighted_score"),
+                    (score_payload.get("blocking") or ["无"])[:3], score_json)
+            print("   评审复算:", score_note)
+        except Exception as e:                              # noqa: BLE001
+            score_note = "评审回执读不了/复算失败：%s" % e
+            print("   [WARN]", score_note)
+    else:
+        print("   [note]", score_note)
+    # ---- warning 答复完整性（reviewscore.check_warn_answers）----
+    # precheck/filmcheck 的 warning 过去没有任何机制强制回应，"已知风险没人处理"于是静默带进
+    # 交付。这里要求：precheck --out 落盘的每条 warning，评审回执里都要有一条答复
+    # （ACCEPTED_WITH_REASON / REVISED + evidence）。没有答复就明说"未答复 N 条"，
+    # 而不是让 review 阶段看起来一切正常。
+    warn_note = ""
+    warn_payload = None
+    pcheck = os.path.join(os.path.dirname(os.path.abspath(str(work))), "precheck.json")
+    if not os.path.exists(pcheck):
+        pcheck = os.path.join(str(work), "..", "precheck.json")
+    answers = os.path.join(outdir, "ANSWERS.json")
+    if os.path.exists(pcheck) and os.path.exists(answers):
+        try:
+            import reviewscore as RS
+            with open(pcheck, encoding="utf-8") as fh:
+                warns_doc = json.load(fh)
+            with open(answers, encoding="utf-8") as fh:
+                ans_doc = json.load(fh)
+            warn_payload = RS.check_warn_answers(warns_doc, ans_doc)
+            warn_note = _warn_answers_note(warn_payload)
+            print("   告警答复:", warn_note)
+        except Exception as e:                              # noqa: BLE001
+            warn_note = "告警答复校验失败：%s" % e
+            print("   [WARN]", warn_note)
+    elif os.path.exists(pcheck):
+        warn_note = ("precheck 有 warning 但缺 %s：本次**未答复**（没查 != 通过）"
+                     % os.path.relpath(answers, outdir))
+        print("   [note]", warn_note)
+    else:
+        warn_note = "没有 work/precheck.json：告警答复校验本次 skipped"
+        print("   [note]", warn_note)
     # 这里不能用 ✓/✗：Windows 控制台代码页是 GBK，print 会 UnicodeEncodeError 直接把
     # 整个 stage 打崩（帧和清单都写好了，退出码却是异常）。终端输出只用 ASCII 安全字符。
     print("   下一步: 派一个**干净上下文**的 subagent，只给它 %s 与上面的清单；"
@@ -2991,9 +3263,30 @@ def st_review(tl, work, script, out_mp4, report_path=""):
                     "%d/%d 张（缺 %d 张，评审会缺证据）" % (len(made), total_want,
                                                           total_want - len(made)))
         else:
-            lg.ok("R1", "独立终检评审包",
-                  "%d 段 x2 帧 + 清单 + 门禁摘要已产出（**要人/评审 agent 看过才算过**）"
-                  % len(marks))
+            extra = ""
+            if score_payload is not None:
+                extra = "；评审回执已复算：%s（%s 分）" % (
+                    "通过" if score_payload.get("passed") else "不通过",
+                    score_payload.get("weighted_score"))
+            if warn_note:
+                extra += "；" + warn_note
+            # 告警答复的结论要**跟着 R1 的记账走**：verdict=fail 时 R1 仍记 pass 的话，
+            # "warning 没答复/答复不合规"就只留在 stdout 里，交付报告（gates.json /
+            # QC-REPORT.md）看不到——那正是这条门禁要防的静默。skipped 同理：
+            # 没查不等于通过，按仓库口径记 skipped（--strict-gates 能把它变成失败）。
+            _wv = str((warn_payload or {}).get("verdict") or "").strip().lower() \
+                if warn_payload is not None else ""
+            if _wv == "fail":
+                lg.fail("R1", "独立终检评审包",
+                        "%d 段 x2 帧已产出，但 warning 收口失败：%s" % (len(marks), warn_note))
+            elif _wv == "skip":
+                lg.skip("R1", "独立终检评审包",
+                        "%d 段 x2 帧已产出；warning 答复本次没查（skipped != 通过）：%s"
+                        % (len(marks), warn_note))
+            else:
+                lg.ok("R1", "独立终检评审包",
+                      "%d 段 x2 帧 + 清单 + 门禁摘要已产出（**要人/评审 agent 看过才算过**）%s"
+                      % (len(marks), extra))
     return md
 
 
@@ -3661,6 +3954,102 @@ def _resolve_scenes(scenes_arg, script_path) -> str:
 
 
 # ---------------------------------------------------------------- main
+# 本次进程持有的渲染锁（work/.render-lock）；atexit 时按 token 释放。
+# stale_s 一并记下来：心跳间隔按它算（min(stale_s/3, 10s)）。
+_RENDER_LOCK = {"path": "", "token": "", "stale_s": 0.0}
+# 心跳节流状态：上一次 touch 的时间 + 失败是否已经喊过。
+# 为什么需要它：lockfile.DEFAULT_STALE_S 只有 30s 量级，而一次 1080p 全片渲染动辄
+# 几分钟——旧实现 acquire() 之后从不 touch()，锁文件 mtime 一旦超过 stale_s，第二个
+# 进程的 acquire() 就会把**正在跑**的渲染判成陈旧并抢锁，两边同时写同一个 work/
+# （产物半新半旧，而两个进程都 exit 0）。所以持有者必须在长耗时路径上定期续期。
+_LOCK_HEARTBEAT = {"at": 0.0, "warned": False}
+
+
+def _release_render_lock():
+    """释放本进程持有的渲染锁（只删自己的，token 不符不动手）。"""
+    if not _RENDER_LOCK.get("token"):
+        return
+    try:
+        import lockfile as _LK
+        _LK.release(_RENDER_LOCK["path"], _RENDER_LOCK["token"])
+    except Exception:                                   # noqa: BLE001
+        pass
+    _RENDER_LOCK["path"] = ""
+    _RENDER_LOCK["token"] = ""
+    _RENDER_LOCK["stale_s"] = 0.0
+
+
+def _acquire_render_lock(work, *, stale_s=30.0):
+    """对 work 取跨进程写锁；已被活着的进程持有时**直接拒绝本次运行**。
+
+    为什么拒绝而不是等待：两个 render 对同一个 work 并发跑时，分块与 manifest 会互相
+    覆盖，产物半新半旧而两边都返回 0——"等一会儿"只会让事故更晚暴露。这里要求用户
+    要么等对方跑完，要么换一个 --work（或删掉陈旧锁：进程已死会自动判陈旧）。
+
+    锁放在 <work>/.render-lock；只读阶段（--stage explain 之类）不经过 main 的这条路径。
+    """
+    import atexit
+    try:
+        import lockfile as _LK
+    except Exception:                                   # noqa: BLE001
+        print("   [WARN] 没有 lockfile.py：本次不做并发保护（两个窗口同时跑会互相踩）", flush=True)
+        return ""
+    path = os.path.join(str(work), ".render-lock")
+    token = _LK.acquire(path, stale_s=stale_s, instance="render")
+    if not token:
+        st = _LK.status(path, stale_s)
+        holder = st.get("holder") or {}
+        raise SystemExit("[并发冲突] %s 正被另一个 render 占用（pid=%s%s）。\n"
+                         "  等它跑完，或换一个 --work；确认它已死后重跑（锁超过 %.0fs 自动判陈旧）。"
+                         % (path, holder.get("pid"),
+                            ("，since=" + str(holder.get("since"))) if holder.get("since") else "",
+                            stale_s))
+    _RENDER_LOCK["path"] = path
+    _RENDER_LOCK["token"] = token
+    _RENDER_LOCK["stale_s"] = float(stale_s)
+    # 新锁从"刚刚 touch 过"开始计时：acquire 自己就写了文件，mtime 是新的。
+    _LOCK_HEARTBEAT["at"] = time.time()
+    _LOCK_HEARTBEAT["warned"] = False
+    atexit.register(_release_render_lock)
+    return token
+
+
+def _lock_heartbeat_s():
+    """锁心跳间隔：min(stale_s/3, 10s)。
+
+    取 stale_s/3 是给"下一次心跳被漏掉一次"留两倍余量；上限 10s 避免每帧都做一次
+    utime（在 30 fps 下那会变成每帧一次系统调用）。stale_s 缺省 30s -> 10s。
+    """
+    stale = float(_RENDER_LOCK.get("stale_s") or 30.0)
+    return max(1.0, min(stale / 3.0, 10.0))
+
+
+def _touch_render_lock(force=False):
+    """持锁期间刷新锁文件 mtime（心跳）。没持锁 / 未到间隔时是空操作。
+
+    force=True 用于阶段边界这种"刚做完一件可能很久的事"的点：立即续期，不等节流窗口。
+    失败（例如锁文件被外部删掉）只告警一次：并发保护已经失效必须让人看见，但每帧都
+    打一行会把日志淹掉。
+    """
+    path = _RENDER_LOCK.get("path")
+    if not path or not _RENDER_LOCK.get("token"):
+        return False
+    now = time.time()
+    if not force and now - float(_LOCK_HEARTBEAT.get("at") or 0.0) < _lock_heartbeat_s():
+        return True
+    try:
+        import lockfile as _LK
+        ok = bool(_LK.touch(path))
+    except Exception:                                       # noqa: BLE001
+        ok = False
+    _LOCK_HEARTBEAT["at"] = now
+    if not ok and not _LOCK_HEARTBEAT.get("warned"):
+        _LOCK_HEARTBEAT["warned"] = True
+        print("   [WARN] 渲染锁心跳写入失败：%s（锁可能已被外部删除，并发保护已失效）" % path,
+              flush=True)
+    return ok
+
+
 def main():
     _setup_stdio()
     ap = argparse.ArgumentParser(description="video-studio 编排器")
@@ -3673,8 +4062,10 @@ def main():
     ap.add_argument("--out", default="out/film.mp4")
     ap.add_argument("--work", default="work")
     ap.add_argument("--stage", default="all",
-                    help="阶段：all（默认）/ 单个阶段 / 逗号分隔多个（如 tts,layout —— 按依赖顺序归一，"
-                         "与 footage.py 的 --stage 口径一致）。合法值：%s" % " / ".join(STAGES))
+                    help="阶段：all（默认）/ 单个阶段 / 逗号分隔多个（如 tts,layout —— 多值时按"
+                         "真实出片依赖顺序执行：score 在 beats/cues 前、qa 在 editlist 前；"
+                         "不在出片主链上的阶段排在最后并保持输入顺序）。合法值：%s"
+                         % " / ".join(STAGES))
     ap.add_argument("--engine", default="", choices=("", "pil", "web"),
                     help="渲染引擎：pil=逐帧 Pillow（默认）；web=无头浏览器（需 webengine.py + 页面）")
     ap.add_argument("--jobs", type=int, default=0,
@@ -3766,10 +4157,17 @@ def main():
         raise SystemExit("[stage] 不认识这些阶段：%s\n  合法值：%s"
                          % ("、".join(_bad_any), " / ".join(STAGES)))
     if "," in _stage_raw and not os.environ.get("FILMKIT_STAGE_REENTRY"):
-        _wanted = _stage_parts
-        _order = {n: i for i, n in enumerate(STAGES)}
-        _wanted = sorted(dict.fromkeys(_wanted), key=lambda s: _order.get(s, 999))
-        print("[stage] 多阶段：%s（按依赖顺序逐个执行）" % " → ".join(_wanted))
+        # 排序必须按 ALL_ORDER（真实出片依赖），不能按 STAGES（只是合法值清单）：
+        # STAGES 里 cues 在 score 前，拿它排 --stage cues,score 会先跑 cues——
+        # 用旧 music.wav 建节拍网格，静默错位（G14 的 musicFp 只能发现音乐文件变了，
+        # 发现不了"网格建在旧音乐上"）。不在 ALL_ORDER 里的阶段（stills/review/
+        # jianying/accept/explain）保持用户给的相对顺序，排在已知阶段之后。
+        _wanted = list(dict.fromkeys(_stage_parts))
+        _rank = {n: i for i, n in enumerate(ALL_ORDER)}
+        _wanted = sorted(_wanted, key=lambda s: (_rank.get(s, len(ALL_ORDER)),
+                                                 _wanted.index(s)))
+        print("[stage] 多阶段：%s（按出片依赖顺序执行；不在出片主链上的阶段排在最后，"
+              "保持输入顺序）" % " → ".join(_wanted))
         _env = dict(os.environ, FILMKIT_STAGE_REENTRY="1")
         for _st in _wanted:
             _argv = [sys.executable, os.path.abspath(__file__)]
@@ -3840,6 +4238,11 @@ def main():
         os.makedirs(a.work, exist_ok=True)
     except OSError as e:
         raise SystemExit("[工作目录不可用] %s：%s（--work 指到一个能写的目录）" % (a.work, e)) from e
+    # ---- 并发守卫：同一个 work 同时只允许一个 render 写 ----
+    # 两窗口对同一 work 跑 --stage frames 会互相覆盖/删分块，产物半新半旧，两边都返回 0。
+    # 这里用跨进程锁把它变成一句明确拒绝；释放放在 atexit（main 有多处 return 分支，
+    # 用 with/try-finally 包裹会让整个函数体缩进，改动面太大）。
+    _acquire_render_lock(a.work)
     script = load_script(a.script)
     engine = _engine(script, a.engine or None)
     if engine not in ("pil", "web"):
@@ -3888,8 +4291,9 @@ def main():
     # jianying 不在里面：它是出口（要 --no-subs 的干净画面），不是出片必经。
     # 顺序必须与下面的 dispatch 一致：**score 在 beats/cues 之前**——cues 要对着这一版的
     # music.wav 解拍（G14 的 musicFp 校验），排后面会拿上一轮的音乐建网格。
-    _ALL_ORDER = ("style", "tts", "layout", "score", "beats", "cues", "sfx", "audio",
-                  "frames", "mux", "qa", "editlist")
+    # 真实出片依赖顺序已提为模块级 ALL_ORDER（--stage 多值归一化也要用同一份：
+    # 两处各写一份顺序，改了一处另一处就会悄悄漂移）。
+    _ALL_ORDER = ALL_ORDER
 
     def _planned(stage_name):
         if stage_name == "all":
@@ -3905,6 +4309,8 @@ def main():
         --allow-stale 也要调用：它承诺的是"放行并留痕"（QC 报告里记一条 skipped），
         直接跳过检查连痕都没有——那就成了静默。
         """
+        # 阶段边界强制续期渲染锁：上一个阶段可能刚跑了很久（如 VMAF/ASR）。
+        _touch_render_lock(force=True)
         if name:
             # 本阶段本轮一定真的会跑，所以必须进 pending：`--stage tts` 会顺带排轴、
             # `--stage stills` 会自动补 tts/layout，这些"顺手跑的下游"不在 _planned(stage)
@@ -3947,6 +4353,8 @@ def main():
 
     def _stage_end(name, t0, **extra):
         """stage 结束时落盘：manifest 快照 + 耗时台账。"""
+        # 刚跑完的阶段可能耗时数分钟：结束点强制续期，别让下一个阶段一开始就撞上陈旧锁。
+        _touch_render_lock(force=True)
         if not name:
             return
         try:
@@ -4321,12 +4729,32 @@ def main():
         _t0 = _stage_begin("stills")
         made = st_stills(tl, a.work, mod, script, specs)
         _stage_end("stills", _t0)
-        _LEDGER.add("stills", "母版静帧已产出", GT.OK if made else GT.FAIL,
-                    "%d 张（要人看过才算过：--stage accept --gate stills）" % len(made or []))
-        # 0 张静帧 = fail 门禁：无条件 return 0 的话，`--stills 写错 id` 会
-        # "全部跳过 + 退出码 0"，CI 看不出根本没出图。
+        # --stills 的请求数与实出数必须对账：st_stills 遇到不存在的 id 只 print 一行
+        # [skip] 就继续，旧实现因此会"部分出图 + 退出码 0"——CI 以为要的图都出了。
+        missing = []
+        if specs:
+            known = {str(s.get("id")) for s in (tl.get("scenes") or [])}
+            requested = [sp.split(":", 1)[0].strip() for sp in specs]
+            missing = [sid for sid in requested if sid not in known]
+        short = bool(specs) and len(made or []) != len(specs)
+        ls_detail = "%d 张（要人看过才算过：--stage accept --gate stills）" % len(made or [])
+        if short:
+            ls_detail += ("；--stills 请求 %d 张，实出 %d 张%s"
+                          % (len(specs), len(made or []),
+                             ("，缺失 id：" + "、".join(missing)) if missing else ""))
+        _LEDGER.add("stills", "母版静帧已产出",
+                    GT.OK if (made and not short) else GT.FAIL, ls_detail)
+        # 0 张静帧 = fail 门禁：无条件 return 0 的话，--stills 写错 id 会
+        # "全部跳过 + 退出码 0"，CI 看不出根本没出图。部分缺失同理——请求 3 张只出 1 张
+        # 也必须失败，否则"少了一张"只能靠人翻目录才能发现。
+        if short:
+            print("[stills] --stills 请求 %d 张，实出 %d 张%s"
+                  % (len(specs), len(made or []),
+                     ("；缺失的场景 id：%s（timeline.json 的 scenes[].id 里没有）"
+                      % "、".join(missing)) if missing
+                     else "；数量不符但 id 都在，检查场景是否被跳过"))
         rc = _finish_gates(a)
-        return 1 if (rc or _LEDGER.fails()) else 0
+        return 1 if (short or rc or _LEDGER.fails()) else 0
 
     if stage == "review":
         # 独立终检包：只读成片 + timeline + 门禁账本，不重渲、不改任何既有产物。
@@ -4381,7 +4809,7 @@ def main():
         st_qa._llm_output_budget = a.llm_output_budget
         errs = st_qa(a.out, tl, a.work, scenes_mod=mod, script=script,
                      vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
-                     asr_skip=bool(a.qa_quick or a.no_asr))
+                     asr_skip=bool(a.qa_quick or a.no_asr), engine=engine)
         _stage_end("qa", _t0)
         _check_signoff("qa")
         rc = _finish_gates(a)
@@ -4440,7 +4868,7 @@ def main():
                 st_qa._llm_output_budget = a.llm_output_budget
                 errs = st_qa(film, tl, a.work, scenes_mod=mod, script=script,
                              vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
-                             asr_skip=bool(a.qa_quick or a.no_asr))
+                             asr_skip=bool(a.qa_quick or a.no_asr), engine=engine)
                 _stage_end("qa", _t0)
                 rc = _finish_gates(a)
                 if errs or rc:

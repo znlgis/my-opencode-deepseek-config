@@ -20,8 +20,11 @@
 
 A 组的阈值是按 --dur 的默认 20 s 标定的：对照时长改小会改变相关性（实测 4/6/10 s
 时 A2 分别为 0.58/0.62/0.54，都超过 0.52），短时长只适合快速诊断，不是验收口径。
+因此 --dur < 12 s 时 --strict 下 A1/A2 记 SKIP（数值照常打印，但不参与判定）：以前这里
+照样 FAIL 并 exit 1，和上面"此时的 FAIL 不代表回归"自相矛盾，CI 会把诊断窗口当成回归。
 
-两种用法：不带 --strict 是诊断（打印对照数值），--strict 是验收（逐条对阈值判定，失败 exit 1）。
+两种用法：不带 --strict 是诊断（打印对照数值），--strict 是验收（逐条对阈值判定，失败 exit 1；
+--dur < 12 s 的 A1/A2 不判）。
 """
 from __future__ import annotations
 
@@ -207,10 +210,14 @@ def main(argv=None):
     # ValueError traceback（退出码 1 与"阈值不达标"混在一起）。参数错误在这里说清楚。
     if not (math.isfinite(args.dur) and args.dur > 0.0):
         ap.error("--dur 必须是有限正数（秒），收到 %r" % (args.dur,))
-    if args.dur < 12.0:
+    # 短窗口的 A1/A2 只适合诊断：阈值按 20 s 标定，窗口一小相关系数就会漂（实测 4/6/10 s
+    # 的 A2 都 > 0.52）。这里记下口径，strict 判定时把 A1/A2 降级为 SKIP 而不是 FAIL。
+    short_window = bool(args.dur < 12.0)
+    if short_window:
         print("[WARN] --dur %.2f s 过短：A 组相关系数随对照窗口变化，阈值按默认 20 s 标定"
-              "（实测 4/6/10 s 的 A2 = 0.58/0.62/0.54，都 > 0.52），"
-              "此时的 STRICT FAIL 不代表回归" % args.dur, file=sys.stderr)
+              "（实测 4/6/10 s 的 A2 = 0.58/0.62/0.54，都 > 0.52）；"
+              "此时 A1/A2 在 --strict 下记 SKIP（数值照常打印），不作为验收判定" % args.dur,
+              file=sys.stderr)
 
     import sfxkit as SX
 
@@ -235,10 +242,15 @@ def main(argv=None):
         # A0 是前置条件：若配乐渲染成静音/常量，A1/A2 的相关系数没有定义（NaN），
         # 必须显式判 FAIL，而不是让 NaN 比较悄悄变成 False 后只剩一句 corr=nan。
         _ok("A0 配乐非静音", rms_a1 > 0.001, "rms=%.4f" % rms_a1)
-        _ok("A1 同参数换指纹可区分", same_style <= THRESH_A_SAME_STYLE_MAX,
-            "corr=%.3f" % same_style)
-        _ok("A2 换编排参数更不像", cross_style <= THRESH_A_CROSS_STYLE_MAX,
-            "corr=%.3f" % cross_style)
+        if short_window:
+            # 短窗口不判 A1/A2：阈值是 20 s 标定的，硬判会把"诊断窗口"当成回归红灯。
+            # 数值已经打印在上面，用户仍能看到趋势；这不算"没查"，是口径上不可判定。
+            print("   [SKIP] A1/A2 短窗口（--dur < 12 s）不作验收判定，数值见上")
+        else:
+            _ok("A1 同参数换指纹可区分", same_style <= THRESH_A_SAME_STYLE_MAX,
+                "corr=%.3f" % same_style)
+            _ok("A2 换编排参数更不像", cross_style <= THRESH_A_CROSS_STYLE_MAX,
+                "corr=%.3f" % cross_style)
         _ok("A3 配乐可复现", bool(np.array_equal(a1, a4)), "同指纹逐样本一致")
 
     print()

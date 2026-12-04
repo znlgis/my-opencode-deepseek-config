@@ -692,7 +692,11 @@ def describe(plan):
 # 八、校准：真合成、真实测；离线优雅降级（不抛异常，不阻塞主链）
 # ============================================================================
 def _measure_wav(path, text=CALIB_TEXT):
-    """读 24k 单声道 16-bit wav，返回 dur/cps/rms_db（纯标准库，不用 numpy）。"""
+    """读 24k 单声道 16-bit wav，返回 dur/cps/rms_db + measured/why（纯标准库，不用 numpy）。
+
+    measured=False 表示这段 wav 不是有效语音（全静音/只有底噪），调用方必须降级为"没测"，
+    不能拿它的 rms_db 去算补偿。
+    """
     with wave.open(path, "rb") as w:
         sr = w.getframerate()
         n = w.getnframes()
@@ -717,9 +721,20 @@ def _measure_wav(path, text=CALIB_TEXT):
             acc += v * v
         frames.append(math.sqrt(acc / float(len(seg))) / 32768.0)
     gated = [x for x in frames if x > 10 ** (-45.0 / 20.0)]
-    rms = math.sqrt(sum(x * x for x in gated) / len(gated)) if gated else 1e-6
-    return {"dur": dur, "cps": hanzi_count(text) / dur if dur else 0.0,
-            "rms_db": 20.0 * math.log10(rms + 1e-12)}
+    # 全静音不能算"测量成功"：gated 为空时旧实现按 1e-6（-120 dBFS）继续，_gain_for 会
+    # 给出 +3 dB 的钳位补偿并写进 voice_calib.json —— 之后每句都按"测过"处理，整片旁白
+    # 的响度都被一个假测量值污染。同理，低于 -70 dBFS 也不是语音（对白通常 -20~-30）。
+    cps = hanzi_count(text) / dur if dur else 0.0
+    if not gated:
+        return {"dur": dur, "cps": cps, "rms_db": -120.0, "measured": False,
+                "why": "整段 gated 帧为空（全静音或只有 < -45 dBFS 的底噪）：测不出人声响度"}
+    rms = math.sqrt(sum(x * x for x in gated) / len(gated))
+    rms_db = 20.0 * math.log10(rms + 1e-12)
+    if rms_db < _CALIB_RMS_FLOOR_DB:
+        return {"dur": dur, "cps": cps, "rms_db": rms_db, "measured": False,
+                "why": "实测 RMS %.1f dBFS 低于 %.0f dBFS：不是有效语音（音色或文本写错？）"
+                       % (rms_db, _CALIB_RMS_FLOOR_DB)}
+    return {"dur": dur, "cps": cps, "rms_db": rms_db, "measured": True}
 
 
 def _gain_for(rms_db):
@@ -728,6 +743,9 @@ def _gain_for(rms_db):
 
 
 _CALIB_TIMEOUT = 30.0                    # 单条合成上限：没网时不能让主链挂死
+# 校准实测的 RMS 下限：低于它就不是语音（edge-tts 正常旁白实测 -20~-30 dBFS）。
+# 与 _measure_wav 的 gated 判断、_store_calib 的拒收三处同口径。
+_CALIB_RMS_FLOOR_DB = -70.0
 _CALIB_CACHE = os.path.join("work", "voice_calib.json")
 _CALIB_SCHEMA = 1
 
@@ -755,6 +773,12 @@ def _store_calib(cache_path, text, row):
     voices = dict(voices)
     if not math.isfinite(float(row["rms_db"])):   # 非有限值不落盘：写进去就是永久假数据
         return "rms_db 非有限值（%r），未写缓存" % (row["rms_db"],)
+    # 静音/无效测量同样不能缓存：缓存语义是"测过"，写进去之后每台机器都会照抄假增益。
+    if row.get("measured") is False:
+        return "测量未成功（%s），未写缓存" % (row.get("why") or "全静音/响度过低",)
+    if float(row["rms_db"]) < _CALIB_RMS_FLOOR_DB:
+        return ("rms_db %.2f dBFS 低于 %.0f dBFS：不是有效语音，未写缓存"
+                % (float(row["rms_db"]), _CALIB_RMS_FLOOR_DB))
     voices[row["voice"]] = {"rms_db": row["rms_db"], "cps": row["cps"], "dur": row["dur"]}
     # target_db 记下来只为审计（换机后一眼看出上次按多少 dBFS 补的）；
     # 读缓存时 gain 仍然用**当前** CALIB_TARGET_DB 现算，改目标不用清缓存。
@@ -863,6 +887,11 @@ def calibrate_voice(voice_id, cache_path=None, text=None):
             if r.returncode != 0:
                 raise RuntimeError((r.stderr or "")[-200:])
             m = _measure_wav(wav, text)
+            # 测出来不是语音（全静音/响度过低）必须降级成"没测"，不能拿 -120 dBFS 去算
+            # +3 dB 的补偿并写缓存——那会让整片旁白按一个假测量值处理。
+            if not m.get("measured", True):
+                base["reason"] = m.get("why") or "实测响度过低（低于 -70 dBFS），未写入校准缓存"
+                return base
         except Exception as e:          # noqa: BLE001 — 解码/测量失败同样降级
             base["reason"] = "ffmpeg 解码或测量失败：%s" % str(e)[:160]
             return base

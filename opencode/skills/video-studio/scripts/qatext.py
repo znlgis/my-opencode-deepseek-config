@@ -54,9 +54,11 @@ def find_conflicts(boxes, safe=None, sub_band=None):
     """纯函数：给一组 (text,x0,y0,x1,y1,size,role)，返回 (errors, warnings)。"""
     errs, warns = [], []
     rows = [b for b in boxes if _area(b) > 0]
+    # 角色豁免**只**作用于下面的两两相交循环：hud/number/decor 按设计允许与正文重叠
+    # （品牌名压正文是常见的），但"越出安全区 / 压进字幕带"是对画面本身的约束，与角色
+    # 无关。旧实现把 continue 写在这里，这三类框连越界都不查——而 frame-qa.md 写的是
+    # "不参与两两相交"，代码却顺手把 SAFE / 字幕带一起放过了。
     for b in rows:
-        if b[6] in ROLE_EXEMPT:
-            continue
         x0, y0, x1, y1 = b[1], b[2], b[3], b[4]  # noqa: E501 (box: text,x0,y0,x1,y1,size,role)
         if safe:
             if (x0 < safe[0] - SAFE_TOL or x1 > safe[2] + SAFE_TOL

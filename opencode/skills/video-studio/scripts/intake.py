@@ -519,6 +519,48 @@ def _apply(data, qid, raw):
     return val
 
 
+def duration_answer_text(text, default_mode="at_least"):
+    """把一句自然语言里的时长要求转成 duration 答案文本（认不出返回空串）。
+
+    单一真源：intake 的 --defaults 推断与 make.py 的 --brief 注入都调这里，
+    避免两处各写一份格式化（改口径时只改一处）。解析器用 propose.parse_duration_spec，
+    与 designkit 的目标时长解析同源；下限语义（不少于/至少）原样保留。
+    """
+    try:
+        import propose as _P                                # noqa: PLC0415
+        secs, mode = _P.parse_duration_spec(text)
+    except Exception:                                       # noqa: BLE001 —— 解析器不可用就不推
+        return ""
+    if not secs:
+        return ""
+    total = int(round(float(secs)))
+    mins, rest = divmod(total, 60)
+    if mins and rest:
+        human = "%d 分 %d 秒" % (mins, rest)
+    elif mins:
+        human = "%d 分钟" % mins
+    else:
+        human = "%d 秒" % rest
+    # 下限语义与用户原话一致（"30 秒的片子"＝不少于 30 秒）：渲染器只保证"不短于"，
+    # 写"目标 N"会让成片偏长时反被判超时。
+    if mode == "at_least" or default_mode == "at_least":
+        return "不少于 " + human
+    return human
+
+
+def _infer_duration(data):
+    """从题材原话里推时长要求，返回 --set duration 能接受的原话；认不出返回空串。
+
+    为什么需要：duration 题的默认值是 at_least_3m（"不少于 3 分钟"）。一句 brief 写着
+    "30 秒科普"时，--defaults 会把时限补成 180 秒，成片实测 21 秒 -> G15（时长下限）直接
+    fail，而用户明明写得清清楚楚。解析器复用 propose.parse_duration_spec（唯一真源），
+    下限语义原样保留；认不出就不猜，仍用档位默认（宁可比对少认，也不要猜错）。
+    """
+    answers = data.get("answers") or {}
+    text = " ".join(str(answers.get(k) or "").strip() for k in ("topic", "note")).strip()
+    return duration_answer_text(text)
+
+
 def _missing(data):
     """必答题里还没答（或答成空）的项。题目上的 required 才是判据，别在别处再抄一份。"""
     answers = data.get("answers") or {}
@@ -561,8 +603,44 @@ def brief_text(data):
     return "，".join(p for p in parts if p)
 
 
+def platform_route(data):
+    """从已答内容里推断投放平台（platforms.py 的关键词表），**不新增第 9 题**。
+
+    为什么挂在路由而不是问诊单：问诊 8 题是硬约束（多一题就多一轮往返），而平台
+    通常已经从题材/补充要求里说出来了（"发抖音的""做条小红书的"）。猜不到就返回 None，
+    并在 --finalize 的输出里明说"没识别平台：按通用规格出片"，绝不静默套一个默认平台
+    （套错了等于用 B 站规格做抖音片，成片上下字幕被盖住还没人知道）。
+    """
+    answers = (data or {}).get("answers") or {}
+    text = " ".join(str(answers.get(k) or "") for k in ("topic", "note"))
+    try:
+        import platforms as P
+        return P.detect_platform(text)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def platform_brief(data):
+    """把平台规格翻成一句人话（含安全区与时长上限），给 --finalize 打印与交付前对照。"""
+    pid = (data or {}).get("platform") or platform_route(data)
+    if not pid:
+        return "投放平台：未识别（按通用规格出片；要按平台规格出片，在 note 里写「发抖音」这类字样）"
+    try:
+        import platforms as P
+        s = P.spec_for(pid)
+        sa = s["safe_area"]
+        return ("投放平台：%s（%dx%d / %s / 上限 %ss）安全区 上%.0f%% 下%.0f%% 左%.0f%% 右%.0f%% — %s"
+                % (s["name"], s["size"][0], s["size"][1], s["aspect"],
+                   s["max_duration_s"] or "无", sa["top_pct"], sa["bottom_pct"],
+                   sa["left_pct"], sa["right_pct"], s["note"]))
+    except Exception as e:                              # noqa: BLE001
+        return "投放平台：%s（规格读不出来：%s）" % (pid, e)
+
+
 def save(work, data):
     data["schema"] = SCHEMA
+    # 平台是**推断字段**（不是第 9 题）：写进 intake.json 供 downstream 读，猜不到就是 None。
+    data["platform"] = platform_route(data)
     _atomic_write(intake_path(work), json.dumps(data, ensure_ascii=False, indent=1))
     return intake_path(work)
 
@@ -704,13 +782,23 @@ def main(argv=None):
                   file=sys.stderr if a.json else sys.stdout)
         if a.defaults:
             got = 0
+            # 时长优先按题材原话推：用户写"30 秒科普片"时，把 duration 补成"不少于 3 分钟"
+            # 等于当场否掉他的原话，成片 21s 对下限 180s，G15 必挂（实测差 159s）。
+            # 只在用户没显式给 duration 时推；认不出仍走档位默认。
+            duration_note = ""
+            if not str((data.get("answers") or {}).get("duration") or "").strip():
+                inferred = _infer_duration(data)
+                if inferred:
+                    _apply(data, "duration", inferred)
+                    got += 1
+                    duration_note = "；时长按题材原话推成「%s」" % inferred
             for q in QUESTIONS:
                 if q["kind"] == "text" or not q.get("default"):
                     continue
                 if not str((data.get("answers") or {}).get(q["id"]) or "").strip():
                     _apply(data, q["id"], q["default"])
                     got += 1
-            print("[intake] 用推荐项补齐了 %d 项（--defaults）" % got,
+            print("[intake] 用推荐项补齐了 %d 项（--defaults）%s" % (got, duration_note),
                   file=sys.stderr if a.json else sys.stdout)
         miss = _missing(data)
         data["missing"] = miss

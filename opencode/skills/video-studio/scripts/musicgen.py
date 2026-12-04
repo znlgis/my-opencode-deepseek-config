@@ -41,6 +41,9 @@ TARGET_PEAK = 10.0 ** (PEAK_DBFS / 20.0)
 # bpm 合法区间（与 scorekit 同口径）：区间外不是"慢/快"，而是小节数/拍数按 1/bar_s 爆炸
 # —— 1e-9 会让 nbars 到 10^15（MemoryError: allocate 8.39 PiB），1e9 会让编排循环卡死。
 BPM_MIN, BPM_MAX = 10.0, 1000.0
+# duration 上限：render(1e5) 会在 n = round(dur*SR) 处直接分配 35.8 GiB（实测 MemoryError）。
+# 30 分钟足够任何一条片/一段环境声，超出几乎必然是参数写错 —— 与 bpm 护栏同口径报 ValueError。
+DUR_MAX = 1800.0
 
 VOICE_IDS = ("saw", "sine", "square", "triangle", "bell", "pluck")
 VOICE_SLOTS = ("pad", "bass", "arp", "lead")
@@ -948,6 +951,11 @@ def _build_plan(duration, bpm, key, scale, mood, seed, sections, progressions,
     except (TypeError, ValueError):
         raise ValueError("duration 必须是数字，收到 %r" % (duration,)) from None
     _require(math.isfinite(dur) and dur > 0.0, "duration 必须是有限正数，收到 %r" % (duration,))
+    # 有限正数也不够：render(1e5) 的 n = dur*SR 是 48 亿采样（35.8 GiB），先 MemoryError
+    # 再把机器打死。上限与 bpm 区间同一口径：明确 ValueError，让调用方看到参数错误。
+    _require(dur <= DUR_MAX,
+             "duration 不能超过 %.0f s（%.1f 分钟），收到 %r（超长会按 dur*SR 分配几十 GB 内存）"
+             % (DUR_MAX, DUR_MAX / 60.0, duration))
     if bpm is None:
         bpm = 96.0
     if key is None:
@@ -968,6 +976,9 @@ def _build_plan(duration, bpm, key, scale, mood, seed, sections, progressions,
              "bpm 必须在 %.0f~%.0f 之间，收到 %r（区间外会算出天文数量的小节/拍导致 OOM 或卡死）"
              % (BPM_MIN, BPM_MAX, bpm))
     try:
+        # 负 seed 取绝对值是**历史契约**（seed=-7 与 seed=7 逐样本相同），不是另一个种子。
+        # 这里不改行为（改抛 ValueError 会让既有工程里的 seed=-N 直接失败），只把语义写清：
+        # render() 的 docstring 已注明，避免再被当成"负 seed 是独立种子"去用。
         seed_i = 0 if seed is None else abs(int(seed))
     except (TypeError, ValueError):
         raise ValueError("seed 必须是整数，收到 %r" % (seed,)) from None
@@ -1729,6 +1740,8 @@ def render(duration, *, bpm=96.0, key="Dm", scale="minor", mood="steady",
     samples 为 (N,2) float32，N = round(duration*48000)，峰值 -6 dBFS；
     report 至少包含 bpm/key/scale/mood/seed/sections/energy/variation/fingerprint。
     同参数两次运行逐采样一致（确定性来自 sha1 派生的 RandomState）。
+    duration 上限 1800 s（超出 ValueError）；seed 取**绝对值**：seed=-7 与 seed=7
+    逐样本相同（历史契约，不是两个独立种子）。
     """
     plan = _build_plan(duration, bpm, key, scale, mood, seed, sections,
                        progressions, motif, drums, voices, energy_curve)

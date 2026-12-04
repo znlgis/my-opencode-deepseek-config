@@ -1479,6 +1479,14 @@ def _music_key(design):
     return "%s/%s/%s" % (mu.get("scale"), bucket, mu.get("mood"))
 
 
+# 判「伪多方案」的维度表：**每一轴必须是独立信息**，否则一处改动会被重复计数。
+#
+# 这里曾经在 music 复合轴（调式 + BPM 档 + 情绪，见 _music_key）之外又单列了 mood 与
+# scale 两轴，而这两项本来就包含在复合轴里。后果：手改 audio.music.mood 一处，
+# design_distance 同时命中 music 与 mood、n=2——"两两至少差 2 维"的判据被**一个字段**
+# 骗过，sample_designs 的伪多方案自检与 propose 的片间去重一起失效。
+# 去重原则：复合轴与单列轴二选一，保留复合轴（它同时覆盖调式 / BPM 档 / 情绪三件事），
+# 删掉重复的单列轴。去重后 8 轴互相独立：n=1 才真等于"只改了一处"，n>=2 才有意义。
 _AXES = (
     ("palette", _palette_key),
     ("motif", lambda d: _dig(d, ("visual", "motif", "kind"))),
@@ -1487,10 +1495,13 @@ _AXES = (
     ("number", lambda d: _dig(d, ("visual", "typography", "number"))),
     ("music", _music_key),
     ("voice", _voice_key),
-    ("mood", lambda d: _dig(d, ("audio", "music", "mood"))),
     ("layout", lambda d: _dig(d, ("visual", "layout"))),
-    ("scale", lambda d: _dig(d, ("audio", "music", "scale"))),
 )
+
+# 「两两至少差几维」的门槛：按**独立维度**数（去重之后 axis 与维度一一对应）。
+# 2 = 至少两处独立改动。sample_designs 的互质步长轮转（母题/转场/编号 3*index、
+# 声线/版式 +index、配乐随 scale/mood 换）在去重后仍覆盖多个独立轴，所以门槛保持 2。
+MIN_AXES_GAP = 2
 
 
 def design_distance(a, b):
@@ -2415,9 +2426,10 @@ def sample_designs(brief, n=3, seed=None):
                 why_not.append("违反 brief 约束：%s" % violated[0])
                 continue
             too_close = [o["id"] for o in out
-                         if design_distance(cand, o)["n"] < 2]
+                         if design_distance(cand, o)["n"] < MIN_AXES_GAP]
             if too_close:
-                why_not.append("与前序候选不足 2 维差异：%s" % " / ".join(too_close))
+                why_not.append("与前序候选不足 %d 维差异：%s"
+                               % (MIN_AXES_GAP, " / ".join(too_close)))
                 continue
             # 同批候选的**版式**不许撞车（n<=3 时）。
             #
@@ -2469,7 +2481,10 @@ def sample_designs(brief, n=3, seed=None):
                 #   · 色相差 < 6°：无论别的维度多不同，并排看都是同一片底色 -> 必须换；
                 #   · 色相差 < 12°：只有在**结构差异够强**（≥3 个维度不同）时才接受，
                 #     这正是"第一眼是不同方案"的判据（底色接近但版式/母题/转场/字体全变）。
-                if clash is not None and (min_gap < 6.0 or design_distance(cand, _by_id(out, clash[0]))["n"] < 3):
+                # 结构够强 = 比"两两"底线多一维（按独立维度数：3 = 三处独立改动）。
+                # 以前这里写死 3，但 axis 里有重复计数（mood/scale 已含在 music 里），
+                # "三处"可能其实只改了一处配乐参数；去重后这个门槛才真的要求三处独立差异。
+                if clash is not None and (min_gap < 6.0 or design_distance(cand, _by_id(out, clash[0]))["n"] < MIN_AXES_GAP + 1):
                     why_not.append("底色色相与前序候选 %s 只差 %.1f°（色相差太小，并排看是同一片）"
                                    % (clash[0], clash[1]))
                     continue

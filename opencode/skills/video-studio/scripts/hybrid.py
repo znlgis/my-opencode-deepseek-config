@@ -26,6 +26,7 @@ render.py --stage all）加一句"再 ffmpeg concat"。手工拼接要自己统�
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -36,16 +37,63 @@ if HERE not in sys.path:
 
 STAGES = ("footage", "graphic", "endcard", "normalize", "concat")
 
-# 三段统一到这个规格：与 render.py 的默认输出一致，且都是 yuv420p limited range。
-#
-# 输入 range **不能写死**：素材段的 yuvj420p 是 full-range，而 render.py 产出的图文段是
-# yuv420p limited-range。以前这里写死 `in_range=pc`（把每一段都当 full-range 解释），
-# 于是 limited 的图文段黑位被抬到约 30：实测同一源 YAVG 23.88 -> 36.51，深色背景整片发灰。
-# 省略 in_range 走 swscale 的 auto（按输入帧的 color_range 元数据判断），两类源都对；
-# 只强约束输出 out_range=tv + yuv420p，拼接时才不会偏色。
-VIDEO_ARGS = ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
-              "-pix_fmt", "yuv420p", "-r", "30",
-              "-vf", "fps=30,scale=1920:1080:out_range=tv,format=yuv420p"]
+# 默认规格：与 render.py 的默认输出一致（footage.json 没写 video 块时用它）。
+_DEFAULT_VIDEO = {"width": 1920, "height": 1080, "fps": 30}
+
+
+def video_spec_from(a):
+    """从 footage.json 的 video 块读成片画幅与帧率 -> (w, h, fps)。
+
+    为什么不能写死 1920x1080@30：hybrid 形态 1 的成片画幅由 footage.json 决定。
+    竖屏项目（1080x1920@25）被硬转成 1920x1080@30 会同时坏两件事——画面被横向拉伸
+    （旧 scale 没有 force_original_aspect_ratio，1920:1080 是"强制拉伸"而不是"缩放"），
+    以及时基被改成 30fps（与素材段/图文段自己的节奏对不上）。
+    读不到时退回默认规格并**明说**，不让"没读到"变成"按某个猜的值统一"。
+    """
+    path = str(getattr(a, "footage", "") or "")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        v = d.get("video") or {}
+        w = int(v.get("width") or _DEFAULT_VIDEO["width"])
+        h = int(v.get("height") or _DEFAULT_VIDEO["height"])
+        fps = float(v.get("fps") or _DEFAULT_VIDEO["fps"])
+        if w < 2 or h < 2 or fps <= 0:
+            raise ValueError("画幅/帧率非法：%rx%d@%g" % (w, h, fps))
+    except (OSError, ValueError, TypeError) as e:
+        print("   [spec] 读不出 footage.json 的 video 块（%s），按默认 %dx%d@%g 统一"
+              % (e, _DEFAULT_VIDEO["width"], _DEFAULT_VIDEO["height"],
+                 _DEFAULT_VIDEO["fps"]))
+        w, h, fps = (_DEFAULT_VIDEO["width"], _DEFAULT_VIDEO["height"],
+                     _DEFAULT_VIDEO["fps"])
+    # 编码器要求偶数宽高：奇数画幅直接报错不如就近取偶，并在下面统一规格时保持一致。
+    return (w - w % 2, h - h % 2, fps)
+
+
+def video_args(width=None, height=None, fps=None):
+    """按目标画幅/帧率生成"统一规格"的 ffmpeg 视频参数。
+
+    输入 range **不能写死**：素材段的 yuvj420p 是 full-range，而 render.py 产出的图文段是
+    yuv420p limited-range。以前这里写死 `in_range=pc`（把每一段都当 full-range 解释），
+    于是 limited 的图文段黑位被抬到约 30：实测同一源 YAVG 23.88 -> 36.51，深色背景整片发灰。
+    省略 in_range 走 swscale 的 auto（按输入帧的 color_range 元数据判断），两类源都对；
+    只强约束输出 out_range=tv + yuv420p，拼接时才不会偏色。
+
+    scale 改成 decrease + 居中 pad：素材段/图文段/片尾卡的原始比例各不相同，以前直接
+    `scale=1920:1080` 是**拉伸**（4:3 变扁、竖屏变宽）。decrease 先等比缩到能放进画布，
+    pad 再把多出来的边补成黑——保比例，也和素材线的 contain 口径一致。
+    """
+    w = int(width or _DEFAULT_VIDEO["width"])
+    h = int(height or _DEFAULT_VIDEO["height"])
+    f = float(fps or _DEFAULT_VIDEO["fps"])
+    vf = ("fps=%g,scale=%d:%d:force_original_aspect_ratio=decrease:out_range=tv,"
+          "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
+          % (f, w, h, w, h))
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-r", "%g" % f, "-vf", vf]
+
+
+VIDEO_ARGS = video_args()
 AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 
 
@@ -86,6 +134,11 @@ def stage_graphic(a):
     cmd = [sys.executable, os.path.join(HERE, "render.py"),
            "--script", a.script, "--work", os.path.join(a.work, "graphic_work"),
            "--out", seg, "--stage", "all"]
+    # --layout 必须透传：render.py 的画布由 --layout 决定，hybrid 只负责拼接。
+    # 竖屏项目在这里丢掉 --layout，图文段会按横屏画布渲出来（1080x1920 的片子中间夹
+    # 一段 1920x1080），而每段单独看都是"成功"的——只有拼完才发现画幅来回跳。
+    if getattr(a, "layout", ""):
+        cmd += ["--layout", a.layout]
     if a.jobs:
         cmd += ["--jobs", str(a.jobs)]
     if a.qa_quick:
@@ -104,14 +157,19 @@ def stage_endcard(a):
     seg = os.path.join(_seg_dir(a), "endcard.mp4")
     dur = float(a.end_card_seconds)
     fade_out = max(0.0, dur - 0.8)
-    vf = "scale=1920:1080,format=yuv420p,fade=t=in:st=0:d=0.6,fade=t=out:st=%.3f:d=0.8" % fade_out
+    w, h, fps = video_spec_from(a)
+    # 片尾卡同样不能写死 1920x1080@30：它是拼进成片的一段，画幅/帧率必须和目标一致。
+    # 比例不同时用 decrease+pad（同 video_args），不给一张 4:3 的图硬拉成 16:9。
+    vf = ("fps=%g,scale=%d:%d:force_original_aspect_ratio=decrease,"
+          "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p,"
+          "fade=t=in:st=0:d=0.6,fade=t=out:st=%.3f:d=0.8" % (fps, w, h, w, h, fade_out))
     _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-          "-loop", "1", "-framerate", "30", "-t", "%.3f" % dur, "-i", a.end_card,
+          "-loop", "1", "-framerate", "%g" % fps, "-t", "%.3f" % dur, "-i", a.end_card,
           "-f", "lavfi", "-t", "%.3f" % dur,
           "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
           "-vf", vf,
           "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-          "-pix_fmt", "yuv420p", "-r", "30",
+          "-pix_fmt", "yuv420p", "-r", "%g" % fps,
           "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
           "-shortest", seg], "endcard")
     return seg
@@ -139,18 +197,33 @@ def _duration(path):
 
 def stage_normalize(a, segs):
     print("== [4/5] 统一规格（pix_fmt / 时基 / 音频）")
+    w, h, fps = video_spec_from(a)
+    vargs = video_args(w, h, fps)
+    spec_tag = "%dx%d@%g" % (w, h, fps)
+    print("   目标规格 %s（来自 footage.json 的 video 块；读不到才用默认）" % spec_tag)
     out = []
     for p in segs:
         if not p:
             continue
         n = p[:-4] + "_n.mp4" if p.endswith(".mp4") else p + "_n.mp4"
-        if os.path.exists(n) and os.path.getmtime(n) >= os.path.getmtime(p):
+        # 缓存标记里带上本次目标规格：改了 footage.json 的画幅/帧率后，旧的 _n.mp4
+        # 只按 mtime 判断会被**静默复用**，拼接出来的成片还是老规格（竖屏改横屏时
+        # 半条片子是 1080x1920、半条是 1920x1080，拼完才发现）。
+        spec_file = n + ".spec"
+        tag_ok = False
+        try:
+            with open(spec_file, "r", encoding="utf-8") as fh:
+                tag_ok = fh.read().strip() == spec_tag
+        except OSError:
+            tag_ok = False
+        if (tag_ok and os.path.exists(n)
+                and os.path.getmtime(n) >= os.path.getmtime(p)):
             print("   skip", os.path.basename(n))
             out.append(n)
             continue
         if _has_audio(p):
             _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", p]
-                 + VIDEO_ARGS + AUDIO_ARGS + [n], "normalize")
+                 + vargs + AUDIO_ARGS + [n], "normalize")
         else:
             # 没有音轨的段（例如 --stage frames 的 silent.mp4）如果直接拼，filmkit 会判
             # "第 N 段无音轨" 并降级重编码（多一次有损 + 码率不可控）。这里**补一条等长
@@ -162,7 +235,10 @@ def stage_normalize(a, segs):
             _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", p,
                   "-f", "lavfi", "-t", "%.3f" % dur,
                   "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
-                 + VIDEO_ARGS + AUDIO_ARGS + ["-shortest", n], "normalize")
+                 + vargs + AUDIO_ARGS + ["-shortest", n], "normalize")
+        # 只在真的转码成功后写标记：先写标记再转码，失败会留下"看起来已归一"的坏文件。
+        with open(spec_file, "w", encoding="utf-8") as fh:
+            fh.write(spec_tag + "\n")
         out.append(n)
     return out
 
@@ -216,6 +292,9 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=0, help="透传给 render.py 的 --jobs（0=自动）")
     ap.add_argument("--qa-quick", action="store_true", dest="qa_quick",
                     help="透传给 render.py：迭代期跳过 VMAF/ASR")
+    ap.add_argument("--layout", default="", choices=("", "landscape", "portrait"),
+                    help="透传给 render.py 的画布方向（竖屏项目必给 portrait；"
+                         "素材段 footage.py 不支持 --layout，不向它透传）")
     a = ap.parse_args(argv)
     stages = _resolve(a.stage)
     print("== hybrid 形态 1：%s" % " → ".join(stages))

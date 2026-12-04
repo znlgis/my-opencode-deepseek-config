@@ -529,6 +529,25 @@ def _fail(step, rc, tail, log_name):
     return 1
 
 
+def _brief_duration(brief):
+    """从 brief 原话里抠出时长要求，转成 intake 能接受的 --set duration 值。
+
+    为什么由 make.py 做这件事：brief 是**一句话**，用户会自然地写"30 秒科普""2 分钟讲完"，
+    而 intake 的 duration 题只有预置档位 + 自定义文本两路。默认档位是"不少于 3 分钟"，
+    于是一句"30 秒"会被默认值否掉，成片出来后 G15 用 180s 下限判 fail（实测 21s 差 159s）。
+    解析器复用 propose.parse_duration_spec（唯一真源），认不出就返回空串、交给 --defaults。
+    """
+    if not str(brief or "").strip():
+        return ""
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import intake as IT                                 # noqa: PLC0415
+        return IT.duration_answer_text(brief)
+    except Exception:                                       # noqa: BLE001 —— 解析器不可用就别拦流程
+        return ""
+
+
 def _ensure_intake(a, brief):
     """把问诊推到 finalized。
 
@@ -539,10 +558,17 @@ def _ensure_intake(a, brief):
     注意 --questions 在 intake.py 里是**提前返回**的分支，跟 --set 一起传不会写盘，
     这正是第一版的坑。
     """
+    sets = list(a.sets or [])
     st, detail = _intake_state(a.work)
     if st == "finalized":
-        return 0, detail
-    sets = list(a.sets or [])
+        # 已定稿时**显式 --set 仍然要生效**：否则用户按 propose 的报错提示改答案
+        # （"把 must_have 换成与配色同明暗的词 --set tone:... "）会静默无效果——
+        # 实测 2026-12：intake.json 里 tone 仍是旧值，propose 继续按旧 brief 报同一条错，
+        # 用户只能靠猜/直接删 intake.json 才能改。这里重新走一遍写盘 + finalize。
+        if not sets:
+            return 0, detail
+        # 下面的写盘 + 定稿会保留所有已答的题，只覆盖 --set 点名的那几项
+        # （intake 的 --defaults 只补空项，不会覆盖用户显式给的答案）。
     if not sets and brief:
         sets = ["topic:" + brief]
     if not sets:
@@ -576,6 +602,12 @@ def _ensure_intake(a, brief):
         return _fail("intake --questions", rc, tail, "intake-questions"), ""
     if not any(str(s).startswith("topic:") for s in sets) and brief:
         sets = ["topic:" + brief] + list(sets)
+    # brief 里写明的时长必须落到 duration 答案上：只给 --brief "30 秒科普" 时，
+    # --defaults 会把 duration 填成 at_least_3m（推荐项），成片 21s 对下限 180s，
+    # G15 必挂——而用户明明写了"30 秒"。已在 --set 里显式给 duration 的不覆盖。
+    brief_dur = _brief_duration(brief or "")
+    if brief_dur and not any(str(s).startswith("duration:") for s in sets):
+        sets = list(sets) + ["duration:" + brief_dur]
     args = ["--work", a.work]
     for s in sets:
         args += ["--set", s]
@@ -664,6 +696,31 @@ def _ensure_proposal(a, brief):
     return 2
 
 
+def _forward_side_line(a, work, film, out):
+    """问诊选的产线是素材线 / hybrid 时，只打印"该跑哪条命令"并返回 True。
+
+    为什么不用 propose→render：素材线（footage.py）与按段拼接（hybrid.py）各有自己的契约与门禁，
+    propose/render 那条链只服务零素材线。把它俩混起来，用户会得到一条"用代码画实拍题材"的片子。
+    返回 True = 调用方应当直接 return 2（要人/要跑别的脚本）；False = 继续走零素材线。
+    """
+    mode = _intake_mode(work)
+    if mode not in ("footage", "hybrid") or _intake_state(work)[0] != "finalized":
+        return False
+    tool = "footage.py" if mode == "footage" else "hybrid.py"
+    cmd = ("python <SKILL_DIR>/scripts/%s --work %s " % (tool, work)
+           + ("--footage footage.json " if mode == "footage" else "--script " + film + " ")
+           + "--out " + out + " --stage all")
+    msg = dict(ok=False, need=mode, why="问诊选的产线是 %s，不是零素材线" % mode,
+               cmd=cmd, detail="素材线契约见 references/footage.md 与 references/hybrid-overlay.md")
+    if a.json:
+        print(json.dumps(msg, ensure_ascii=False))
+    else:
+        print("[make] 问诊选的产线是 %s —— 这条线不走 propose/render：" % mode)
+        print("  " + cmd)
+        print("  " + msg["detail"])
+    return True
+
+
 def cmd_auto(a):
     if a.full and getattr(a, "qa_quick", False):
         raise SystemExit("[auto] --full 与 --qa-quick 冲突：一个要交付档完整 QA，一个要跳过"
@@ -680,30 +737,26 @@ def cmd_auto(a):
         return 2
     # 问诊说走素材线 / hybrid 时，别把用户骗进画线（propose→render）。
     # 这里只**转发**到对应的现成脚本，不改它们的语义。
-    mode = _intake_mode(work)
-    if mode in ("footage", "hybrid") and _intake_state(work)[0] == "finalized":
-        tool = "footage.py" if mode == "footage" else "hybrid.py"
-        cmd = ("python <SKILL_DIR>/scripts/%s --work %s " % (tool, work)
-               + ("--footage footage.json " if mode == "footage" else "--script " + film + " ")
-               + "--out " + out + " --stage all")
-        msg = dict(ok=False, need=mode, why="问诊选的产线是 %s，不是零素材线" % mode,
-                   cmd=cmd, detail="素材线契约见 references/footage.md 与 references/hybrid-overlay.md")
-        if a.json:
-            print(json.dumps(msg, ensure_ascii=False))
-        else:
-            print("[make] 问诊选的产线是 %s —— 这条线不走 propose/render：" % mode)
-            print("  " + cmd)
-            print("  " + msg["detail"])
+    # ⚠ 这里查一次不够：intake 可能**就是在本次 auto 里定稿的**（第一次调用时没有 intake.json），
+    # 定稿后 mode 才写进 intake.json。所以 _ensure_intake 之后必须再查一次（见下面第二处）。
+    if _forward_side_line(a, work, film, out):
         return 2
     brief = a.brief
     st, b = _intake_state(work)
     if st == "finalized" and not brief:
         brief = b
-    if st != "finalized":
+    # 已定稿时**显式 --set 也要重新落盘**（否则用户按 propose 的报错改答案会静默无效，
+    # 见 _ensure_intake 里的说明）。没有 --set 就完全不动问诊，维持"已定稿不再跑 intake"的语义。
+    if st != "finalized" or (a.sets or []):
         rc, brief2 = _ensure_intake(a, brief)
         if rc:
             return rc
         brief = brief2 or brief
+    # 定稿后重新判定产线：本次 auto 刚把 mode=footage/hybrid 写进 intake.json 时，
+    # 上面那次（问诊前）读到的是空字符串，不重查就会把素材片骗进 propose→render 的零素材线——
+    # 用户拿到一部"自己画"的片子，而他明明选了实拍素材线。
+    if _forward_side_line(a, work, film, out):
+        return 2
     rc = _ensure_proposal(a, brief)
     if rc:
         return rc

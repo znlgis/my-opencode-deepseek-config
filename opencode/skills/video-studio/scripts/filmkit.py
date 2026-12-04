@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 
 import numpy as np
@@ -288,11 +289,130 @@ def _run(cmd, timeout=None, **kw):
     """
     if timeout is None:
         timeout = _RUN_TIMEOUT_S
+    # 外层若有 Deadline（多步流程共享总时限），每步的上限取"剩余总时长"与自身上限的较小者，
+    # 并在进入前先判总时限是否已耗尽——否则"每步都没超时、整条链路超时"永远抓不住。
+    dl = _DEADLINE_STACK[-1] if _DEADLINE_STACK else None
+    if dl is not None:
+        timeout = min(float(timeout), max(0.001, dl.remaining()))
+        if dl.expired():
+            dl.check()                     # 抛 RuntimeError（带总时限与已用时）
     try:
         return subprocess.run(cmd, capture_output=True, timeout=timeout, **kw)
     except subprocess.TimeoutExpired:
         raise RuntimeError("外部命令超时（%ss，可用 FILMKIT_FFMPEG_TIMEOUT 调）：%s"
                            % (timeout, " ".join(str(x) for x in cmd[:4]))) from None
+
+
+class Deadline:
+    """一条流水线共享的**总**时限（不是每一步各给一份）。
+
+    为什么需要：_run 的 timeout 是**每次调用**的上限。mux 里含两遍 loudnorm + 二次
+    mux，concat 是 N+1 次调用——每步都"没超时"，整条链路却可能跑几十分钟，日志停在
+    最后一行，人只能说"卡死了"。多步流程用 with Deadline(...) 包起来，每步取
+    remaining() 作为该步上限，总时长才真正被夹住。
+
+    用法::
+
+        with Deadline(600, "成片合成") as dl:
+            _run(cmd1, timeout=dl.check())
+            _run(cmd2, timeout=dl.check())
+    """
+
+    def __init__(self, total_s, what="流程"):
+        self.total_s = float(total_s)
+        self.what = what
+        self.started = time.monotonic()
+
+    def elapsed(self):
+        return time.monotonic() - self.started
+
+    def remaining(self):
+        return max(0.0, self.total_s - self.elapsed())
+
+    def expired(self):
+        return self.remaining() <= 0.0
+
+    def check(self):
+        """剩余秒数（>0）；已耗尽抛 RuntimeError。给每步当 timeout 用。"""
+        if self.expired():
+            raise RuntimeError(
+                "%s 超出总时限 %gs（已用 %.1fs）：把工作拆小，或用 FILMKIT_FFMPEG_TIMEOUT 调大单步上限"
+                % (self.what, self.total_s, self.elapsed()))
+        return self.remaining()
+
+    def __enter__(self):
+        _DEADLINE_STACK.append(self)
+        return self
+
+    def __exit__(self, *exc):
+        if _DEADLINE_STACK and _DEADLINE_STACK[-1] is self:
+            _DEADLINE_STACK.pop()
+        return False
+
+
+# 当前生效的 Deadline 栈（见 Deadline / _run）：用 with 进来的总时限会传给每一次 _run。
+_DEADLINE_STACK = []
+
+
+# 滤镜参数里的路径必须转义：ffmpeg 的滤镜串是**两层**解析（先按 : , [ ] ; 拆选项，再按
+# 引号规则），Windows 绝对路径 "D:/a/b.ass" 里的盘符冒号会让它报 No option name near
+# '/a/b.ass'。以前 footageedit / compose 靠"cd 到字幕目录 + 只写文件名"绕开，但文件名里
+# 出现 [ ] , ; ' 任意一个还是会崩。这里给唯一一份转义实现，调用处包进单引号。
+_FILTER_ESCAPE_CHARS = (":", "'", "[", "]", ",", ";")
+
+
+def escape_filter_path(path):
+    """把路径转成 ffmpeg 滤镜参数（subtitles= / ass= 的 filename=）里可安全使用的值。
+
+    规则（与 dsh-ffmpeg 的 escapeFilterPath 同口径，实测过）：反斜杠统一成 /，再把
+    : ' [ ] , ; 逐个前置反斜杠；调用方负责用单引号把结果包起来。
+    """
+    s = str(path).replace("\\", "/")
+    for ch in _FILTER_ESCAPE_CHARS:
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def guard_output(out, *sources):
+    """输出路径不得与任一源文件是**同一个文件**（realpath + inode 双查）。
+
+    为什么需要：本仓库大量"同目录、同名前缀"的输出（out/film.mp4 与 work/film.mp4、
+    silent.mp4 与 film.mp4）。一旦 out 恰好等于某个输入，ffmpeg 会先截断再读，成片
+    变成 0 字节或半个文件，而返回码仍是 0。
+
+    三档判断：能 samefile 就用 samefile（跟随硬链接）；否则比 (st_dev, st_ino)；两者
+    都不可用（Windows 上 inode 可能为 0）时退回 normcase(abspath) 比较。只对**已存在**
+    的文件判；不存在的输出视为新建，直接放行。
+    """
+    out_s = str(out or "")
+    if not out_s:
+        raise ValueError("guard_output: 输出路径为空")
+    if not os.path.exists(out_s):
+        return out_s
+    for src in sources:
+        if not src:
+            continue
+        src_s = str(src)
+        if not os.path.exists(src_s):
+            continue
+        same = False
+        try:
+            same = os.path.samefile(out_s, src_s)
+        except (OSError, AttributeError):
+            try:
+                so, ss = os.stat(out_s), os.stat(src_s)
+                if so.st_ino and ss.st_ino:
+                    same = (so.st_dev, so.st_ino) == (ss.st_dev, ss.st_ino)
+                else:
+                    same = (os.path.normcase(os.path.abspath(out_s)) ==
+                            os.path.normcase(os.path.abspath(src_s)))
+            except OSError:
+                same = False
+        if same:
+            raise RuntimeError(
+                "输出会覆盖源文件，已拒绝：out=%s / 源=%s。"
+                "换一个输出路径（产物落 out/，中间件落 work/）" % (out_s, src_s))
+    return out_s
 
 
 # ---------------------------------------------------------------- 字体与字形
@@ -2389,8 +2509,27 @@ class FrameSink:
         if extra_args:
             cmd += list(extra_args)
         self.cmd = cmd
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # stderr 落临时文件，不用 PIPE：-v error 在长片/参数被拒时同样能刷出超过
+        # Windows 64 KB 管道缓冲的报错，而编码期间我们从不读 stderr —— 管道写满后
+        # ffmpeg 阻塞、我们这边 stdin.write 也阻塞，双方互等（webengine._write_chunk
+        # 已踩过同一个坑）。临时文件没有缓冲上限，close()/write() 出错时读回来进报错。
+        self._errf = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                         stdout=subprocess.DEVNULL, stderr=self._errf)
+        except BaseException:
+            self._errf.close()
+            raise
+
+    def _stderr_text(self):
+        """读回 stderr 临时文件的内容（编码期间不消费也不会堵管道）。"""
+        if getattr(self, "_errf", None) is None:
+            return ""
+        try:
+            self._errf.seek(0)
+            return self._errf.read().decode("utf-8", "replace")
+        except Exception:                                   # noqa: BLE001
+            return ""
 
     def write(self, frame):
         if frame is None:
@@ -2408,17 +2547,16 @@ class FrameSink:
             # 编码进程先死了（非法 preset / 缺 libx264 / 参数被拒）。直接抛 BrokenPipe 会
             # 把 ffmpeg 的真正死因（stderr）顶掉，调用方只看到一行 "Broken pipe"，排查
             # 得从头猜。这里先排空 stderr 拿退出码，再把 ffmpeg 的报错原样转出来。
-            err = b""
             rc = None
             try:
-                err = self.proc.stderr.read() if self.proc.stderr is not None else b""
                 rc = self.proc.wait()
             except Exception:                               # noqa: BLE001
                 pass
+            # stderr 在临时文件里：先 wait 再读，才能拿到 ffmpeg 退出前刷出的最后几行。
+            err = self._stderr_text()
             raise RuntimeError(
                 "ffmpeg 编码进程中途退出（帧 %d，exitcode=%s）：%s"
-                % (self.frames, rc,
-                   err.decode("utf-8", "replace")[:800] or "（没有 stderr）")) from None
+                % (self.frames, rc, err[:800] or "（没有 stderr）")) from None
         self.frames += 1
 
     def close(self):
@@ -2428,13 +2566,17 @@ class FrameSink:
             # 编码进程已经死了：真正的死因在 stderr 里，下面统一报，别让 BrokenPipe
             # 把 ffmpeg 的错误信息顶掉（只有裸 close 时异常看不到任何诊断）。
             pass
-        # 先排空 stderr 再 wait：-v error 的报错行也可能多到写满 64KB 管道，
-        # 而 wait() 期间没人读它 -> ffmpeg 卡在写 stderr、双方一起死等。
-        err = self.proc.stderr.read() if self.proc.stderr is not None else b""
+        # stderr 落的是临时文件（不是 PIPE），不存在"没人读 -> ffmpeg 写阻塞"；
+        # 这里 wait 完再读回来，非 0 退出时把 ffmpeg 的报错原样带出去。
         rc = self.proc.wait()
+        err = self._stderr_text()
+        try:
+            if getattr(self, "_errf", None) is not None:
+                self._errf.close()
+        finally:
+            self._errf = None
         if rc != 0:
-            raise RuntimeError("ffmpeg 编码失败（exitcode=%d）: %s"
-                               % (rc, err.decode("utf-8", "replace")[:800]))
+            raise RuntimeError("ffmpeg 编码失败（exitcode=%d）: %s" % (rc, err[:800]))
         return self.out
 
 
@@ -2475,19 +2617,73 @@ def media_dur_checked(path, what="媒体"):
 
 
 def probe(path):
+    """ffprobe 读容器信息；**读不出来返回 {} 并记下原因**。
+
+    ⚠ 这是"给显示/估算用"的宽松版：返回值是 {} 时调用方若写 `pr.get(...) or 0`，
+    就会退化成"没读到 = 没检查"（本项目最忌讳的静默失效）。**门禁/校验必须用
+    probe_checked()**，它在读不出来时抛 RuntimeError 并把真实原因带出来。
+    """
     p = _run([ffprobe_path(), "-v", "error",
               "-show_entries", "format=duration,size,bit_rate",
               "-show_entries", "stream=codec_name,codec_type,width,height,r_frame_rate,nb_frames,"
               "sample_rate,channels",
               "-of", "json", str(path)])
-    try:
-        return json.loads(p.stdout.decode("utf-8", "replace") or "{}")
-    except Exception:
+    rc = getattr(p, "returncode", 0)
+    if rc != 0:
+        _set_probe_error(path, "ffprobe rc=%s：%s" % (rc, _stderr_brief(getattr(p, "stderr", b""))))
         return {}
+    raw = (getattr(p, "stdout", b"") or b"").decode("utf-8", "replace")
+    if not raw.strip():
+        _set_probe_error(path, "ffprobe 没有任何输出（文件为空/不是媒体/被占用）")
+        return {}
+    try:
+        val = json.loads(raw)
+    except Exception as e:                                            # noqa: BLE001
+        _set_probe_error(path, "ffprobe 输出不是合法 JSON（%s）：%r" % (e, raw[:120]))
+        return {}
+    if not isinstance(val, dict):
+        _set_probe_error(path, "ffprobe 输出不是对象（%s）" % type(val).__name__)
+        return {}
+    _clear_probe_error(path)
+    return val
 
 
-def mux(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
-        loudnorm=True, target_i=-16.0, target_tp=-1.5, reencode_video=False):
+_LAST_PROBE_ERROR = {}
+
+
+def _probe_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _set_probe_error(path, reason):
+    _LAST_PROBE_ERROR[_probe_key(path)] = str(reason)
+
+
+def _clear_probe_error(path):
+    _LAST_PROBE_ERROR.pop(_probe_key(path), None)
+
+
+def probe_error(path):
+    """最近一次 probe(path) 失败的原因；成功或从没探过返回 ""。给诊断/报告用。"""
+    return _LAST_PROBE_ERROR.get(_probe_key(path), "")
+
+
+def probe_checked(path, what="媒体"):
+    """ffprobe 读容器信息；**读不出来就抛 RuntimeError**（给门禁/校验用）。
+
+    与 probe() 的分工：probe() 是宽松读（拿不到返回 {} 供显示），probe_checked()
+    是硬判据——它保证"要么给出真数据，要么报错"，绝不让调用方在 {} 上做真值判断。
+    这也正是"没问题"与"没检查"必须分开的落点。
+    """
+    pr = probe(path)
+    if not pr:
+        why = probe_error(path) or "ffprobe 没有返回可解析的信息"
+        raise RuntimeError("%s 媒体信息读取失败（%s）：%s" % (what, path, why))
+    return pr
+
+
+def _mux_impl(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
+              loudnorm=True, target_i=-16.0, target_tp=-1.5, reencode_video=False):
     """合成成片：视频流默认直接 copy（不再二次编码），音频走两遍 loudnorm。
 
     不能对已经 CRF18 编好的 silent.mp4 再编一遍 libx264：既有二次有损
@@ -2497,6 +2693,7 @@ def mux(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
     d = os.path.dirname(os.path.abspath(str(out)))
     if d:
         os.makedirs(d, exist_ok=True)
+    guard_output(out, video, audio)
     af = loudnorm_two_pass(audio, target_i=target_i, target_tp=target_tp) if loudnorm else None
     if loudnorm and not af:
         # 不静默降级：量不到就喊出来（qa 的响度门禁还在，但这里先说清楚）
@@ -2524,8 +2721,24 @@ def mux(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
     cmd += ["-movflags", "+faststart", str(out)]
     p = _run(cmd)
     if p.returncode != 0:
-        raise RuntimeError("mux 失败: " + p.stderr.decode("utf-8", "replace")[:800])
+        raise RuntimeError("mux 失败: " + _stderr_brief(p.stderr, 800))
     return str(out)
+
+
+def mux(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
+        loudnorm=True, target_i=-16.0, target_tp=-1.5, reencode_video=False):
+    """合成成片（轻包装）：把整段合成放进一个 Deadline，再交给 _mux_impl。
+
+    为什么要这层：_mux_impl 里有 2 次 loudnorm + 2 次时长探测 + 1 次封装，
+    每步单看都远小于 _RUN_TIMEOUT_S，但它们**串起来**的总时长没人管。
+    这里用 ambient Deadline（_run 会读栈顶）把整段夹住，超过总时限就报错并说清原因，
+    而不是让日志停在最后一行、人只能说"卡死了"。
+    """
+    with Deadline(_RUN_TIMEOUT_S, "成片合成（loudnorm + 探测 + 封装）"):
+        return _mux_impl(video, audio, out, crf=crf, preset=preset,
+                         audio_bitrate=audio_bitrate, loudnorm=loudnorm,
+                         target_i=target_i, target_tp=target_tp,
+                         reencode_video=reencode_video)
 
 
 def loudnorm_two_pass(src, target_i=-16.0, target_tp=-2.2, target_lra=11.0):
@@ -2801,7 +3014,11 @@ def _probe_concat_part(path):
     p = str(path)
     if not os.path.isfile(p):
         return dict(ok=False, path=p, why="文件不存在")
-    pr = probe(p)
+    # 门禁用硬判据：探测不出来就必须算"这段不能用"，不能拿 {} 继续往下推。
+    try:
+        pr = probe_checked(p, "拼接片段")
+    except RuntimeError as e:
+        return dict(ok=False, path=p, why=str(e))
     streams = pr.get("streams") or []
     v = next((s for s in streams if s.get("codec_type") == "video"), None)
     if v is None:
@@ -3047,7 +3264,14 @@ def qa_report(path, expect_frames=None, ref_png=None, ref_sec=None, ref_img=None
     errors, warns = [], []
     W, H, FPS = (int(expect_w or globals()["W"]), int(expect_h or globals()["H"]),
                  float(expect_fps or globals()["FPS"]))
-    pr = probe(path)
+    # 硬判据：成片读不出来就是"没检查"，不能退化成"没读到=没问题"。
+    # 返回**同一形状**（probe/loudness/quality/black_segments 都在），调用方按原键取值
+    # 不会 KeyError；probe=None 本身就是"探测失败"的结构化信号。
+    try:
+        pr = probe_checked(path, "成片")
+    except RuntimeError as e:
+        return dict(errors=["成片探测失败，以下门禁本次未执行：%s" % e], warnings=[],
+                    probe=None, loudness={}, quality=None, black_segments=None)
     fmt = pr.get("format", {})
     streams = pr.get("streams") or [{}]
     vs = [s for s in streams if s.get("codec_type") == "video"] or [{}]

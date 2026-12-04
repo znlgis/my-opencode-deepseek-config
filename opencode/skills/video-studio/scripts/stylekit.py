@@ -326,8 +326,17 @@ LAYOUTS_PORTRAIT = {
 
 
 def layout_portrait(name):
-    """取竖屏版式几何；名字与横屏一致（章节轮换用的还是那三个 key）。"""
-    return LAYOUTS_PORTRAIT.get(str(name)) or LAYOUTS_PORTRAIT["left-stack"]
+    """取竖屏版式几何；未知名字报错并列出可用值（与横屏 layout() 同一口径）。
+
+    为什么 fail-closed：名字与横屏一致（章节轮换用的还是那三个 key），而横屏 layout()
+    对未知名字是 raise KeyError；旧实现这里却静默回落 left-stack——同一份剧本在横竖屏
+    下对"写错的版式名"反应不同。竖屏时错名会被悄悄画成 left-stack，评审只会看到
+    "版式和预期不一样"，却查不到是谁把错误吞掉的。
+    """
+    if name not in LAYOUTS_PORTRAIT:
+        raise KeyError("未知竖屏版式 %r；可用：%s"
+                       % (name, " / ".join(LAYOUTS_PORTRAIT.keys())))
+    return LAYOUTS_PORTRAIT[name]
 
 
 def layout(name):

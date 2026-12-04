@@ -288,6 +288,20 @@ def ledger_min_distance(designs, recent):
 LEDGER_MIN_GAP = 2
 # 撞车时最多重采几轮（每轮都是一次全新 nonce 采样，成本 = 一次采样，毫秒级）。
 LEDGER_RETRIES = 4
+
+
+def _retry_seed(seed, round_no):
+    """重采用的派生 seed：把轮次并进 seed，避免 --seed 下每轮重采逐字节相同。
+
+    为什么必须派生：sample_designs(seed=固定值) 是**逐字节可复现**的——同参数调多少次
+    都返回同一批设计。片间去重循环若原样再传同一个 seed，等于空转（试满 LEDGER_RETRIES
+    轮仍是同一批），永远拉不开与已交付设计的距离，日志里却写着"重采了 4 轮"。
+    把轮次拼进 seed 后：同 seed + 同台账仍得到同样的最终批次（可复现性不丢），
+    不同轮次则真的换一批候选。没有 seed 时不要派生——那时每次本来就是全新 nonce。
+    """
+    if seed is None:
+        return None
+    return "%s#retry%d" % (seed, int(round_no))
 def proposal_path(work):
     return os.path.join(str(work), PROPOSAL_FILE)
 
@@ -722,8 +736,9 @@ def make_proposal(brief_text, script, work, n=3, seed=None, n_frames=4, json_out
     # 唯一的出方案方式是**按 brief 现场采样**：没有预设、没有模板可套。
     #
     # 片间去重：读台账里最近交付过的设计，若这批候选与其中某一份"太像"
-    # （离散维度差距 < LEDGER_MIN_GAP），换 nonce 重采一次，最多试 LEDGER_RETRIES 轮，
+    # （独立维度差距 < LEDGER_MIN_GAP），换 nonce 重采一次，最多试 LEDGER_RETRIES 轮，
     # 取"最后一批"里与历史距离最大的那组。重试仍近就**明说**（不静默放过）。
+    # 注意重采必须换 seed（见 _retry_seed）：--seed 固定时原样重采是同一批字节。
     recent = [] if no_ledger else ledger_load()
     if no_ledger and not json_out:
         print("   片间去重: 已用 --no-ledger 关闭（本次不与历史设计比对）")
@@ -731,7 +746,8 @@ def make_proposal(brief_text, script, work, n=3, seed=None, n_frames=4, json_out
     ledger_gap = ledger_min_distance(designs, recent)
     if recent and ledger_gap is not None and ledger_gap < LEDGER_MIN_GAP:
         for _try in range(max(1, int(LEDGER_RETRIES))):
-            cand = designkit.sample_designs(brief, n=n, seed=seed)
+            cand = designkit.sample_designs(brief, n=n,
+                                            seed=_retry_seed(seed, _try + 1))
             gap = ledger_min_distance(cand, recent)
             if gap is not None and gap > (ledger_gap or 0):
                 designs, ledger_gap = cand, gap

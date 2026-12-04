@@ -361,14 +361,19 @@ def st_qa(foot, work, args):
         raise SystemExit("找不到成片：先跑 --stage assemble")
     tl = _load_json(work / "timeline.json") if (work / "timeline.json").exists() else {"lines": []}
     edl = _load_json(work / "edl.json") if (work / "edl.json").exists() else {"shots": []}
-    payload = footageqa.run_all(foot, work, out, tl, edl, strict=args.strict_qa)
     # 素材线原来只跑 F1..F9 + 容器级质检，**没有帧级深检**（闪烁/空窗/同步），
     # 而 SKILL.md 说这一步会自动继承深检 —— 报告就"看起来查过了"。这里补上：
     # 复用 qa_frames，切点用 shot_start（真硬切位置），cues.json 存在就带上。
+    #
+    # 顺序很关键：深检必须在 run_all **落盘之前**算好并传进去。以前的写法是
+    # 先 run_all（写 footage-gates.json / QC 报告）再补 deep，于是 deep 只进了
+    # stderr：gates 与报告里永远没有它，--strict-qa 也就不判它（深检有 error 照样 exit 0）。
+    deep = None
     if os.environ.get("FOOTAGE_SKIP_DEEP") != "1" and not getattr(args, "no_deep", False):
         deep = _run_deep_check(work, out, tl)
-        payload["deep"] = deep
         log("  [deep] %s" % (deep.get("summary") or deep.get("error") or ""))
+    payload = footageqa.run_all(foot, work, out, tl, edl,
+                                strict=args.strict_qa, deep=deep)
     return payload
 
 
@@ -473,7 +478,18 @@ def _resolve_stages(raw, names):
                          % (bad, "、".join(names)))
     side = [x for x in want if x in SIDE_STAGES]
     if side:
-        return side                          # accept / explain 就是独立动作，不进链路
+        # accept / explain 是人工闸 / 只读诊断，不是链路阶段：**必须单独跑**。
+        # 以前这里直接 return side，于是 `--stage accept,cut,qa` 只跑 accept 并退 0，
+        # 其余合法阶段被静默吞掉——用户看到 exit 0 会以为片子已经切好、质检过（实测复现）。
+        # 选"显式报错"而不是"顺便把链路也跑了"：签核 accept 绑的是**当前** EDL 指纹，
+        # 同一次调用里边签核边重切，签的到底是哪一版就说不清了。
+        if len(want) > 1:
+            others = [n for n in want if n not in SIDE_STAGES]
+            raise SystemExit("--stage 里的 %s 是独立动作，必须单独跑；"
+                             "不能和链路阶段混写（本次还带了：%s）"
+                             % ("/".join(side), "、".join(others)))
+        return side
+
     if "all" in want:
         return "all"
     return [n for n in ORDER if n in want]

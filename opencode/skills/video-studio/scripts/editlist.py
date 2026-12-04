@@ -47,8 +47,13 @@ def build(timeline, cues=None, out_mp4=""):
         st = float(s.get("start") or 0.0)
         en = float(s.get("end") or 0.0)
         # 每个镜头内属于它的 cue（按时间落入区间；边界归前一段）
+        # "归前一段"必须两个边界都体现，否则边界上的 cue 会被**两段各算一次**或整条丢失：
+        #   * 左边界：除第一段外，正好落在本段 start 的 cue 属于上一段的末尾 -> 左开；
+        #   * 右边界：正好落在本段 end 的 cue 属于本段（也就是下一步的 start）-> 右闭。
+        # 旧实现是 [st, en - 1e-6)：边界 cue 全被推给下一段，末段末尾的 cue 直接丢失。
+        lo = st + 1e-6 if i > 0 else st - 1e-6
         inside = [c for c in cue_rows
-                  if st - 1e-6 <= float(c.get("t") or 0.0) < en - 1e-6]
+                  if lo <= float(c.get("t") or 0.0) <= en + 1e-6]
         items.append(dict(
             n=i + 1,
             id=str(s.get("id") or ("s%02d" % (i + 1))),

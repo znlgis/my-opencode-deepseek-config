@@ -1591,11 +1591,22 @@ def save(path, x, sr: int = SR) -> Path:
 
 
 def load(path, sr: int = SR) -> np.ndarray:
-    """读 WAV 为 (n,2) float32。本模块不做重采样（配乐统一 48 kHz，sr 参数仅保持签名兼容）。"""
+    """读 WAV 为 (n,2) float32。**按 WAV 头校验采样率，不做重采样**。
+
+    sr 只是期望值：本模块的配乐统一 48 kHz，读一个 44.1k 的文件却按 48k 解释，时长会
+    整体缩短 8.8%（4.41 s 被当成 4.0 s），配乐时长/节拍全错。以前 sr 是死参数（只写进
+    签名、从不读 WAV 头），这种错位静默通过；现在对不上直接 ValueError —— 调用方要么
+    用 48 kHz 重新导出，要么自己重采样后显式绕开本函数。
+    """
     with wave.open(str(path), "rb") as w:
         ch = w.getnchannels()
         sw = w.getsampwidth()
+        got_sr = int(w.getframerate())
         raw = w.readframes(w.getnframes())
+    if got_sr != int(sr):
+        raise ValueError(
+            "scorekit.load: %s 的采样率是 %d Hz，与期望的 %d Hz 不符（本模块不做重采样）。"
+            " 请先用 48 kHz 重新导出，或自行重采样后再使用。" % (path, got_sr, int(sr)))
     if sw == 2:
         a = np.frombuffer(raw, "<i2").astype(np.float64) / 32768.0
     elif sw == 3:

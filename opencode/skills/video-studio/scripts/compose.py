@@ -375,21 +375,67 @@ def st_silent(work, footage, force=False):
     return str(dst)
 
 
+AUDIO_NORM_CACHE = "audio_norm.json"    # 复用判据的 sidecar（与 audio_norm.wav 同目录）
+
+
+def _stat_sig(path):
+    """输入/产物的"变没变"指纹：返回 [size, mtime_ns]；读不到返回 None。"""
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        return None
+    return [int(st.st_size), int(st.st_mtime_ns)]
+
+
 def st_audio(work, mix_name, target_i, target_tp, force=False):
-    """mix.wav -> audio_norm.wav（两遍 loudnorm）。成败都要明确。"""
+    """mix.wav -> audio_norm.wav（两遍 loudnorm）。成败都要明确。
+
+    复用一个已有 audio_norm.wav 的前提是「输入与归一参数都没变」：st_silent 会核对帧数，
+    这里此前只判 dst.exists()。实测 mix.wav 变长、或改了 --target-i / --target-tp 之后，
+    仍然打印"复用"并返回上一版音轨——成片音画与响度都还是旧的，日志里却看不出问题。
+    判据写进 sidecar（audio_norm.json）：没 sidecar 的旧产物一律重跑，宁可多付一次
+    两遍 loudnorm 的时间，也不把"验不了"当成"没变"。
+    """
     work = Path(work)
     mix = work / mix_name
     if not mix.exists():
         raise SystemExit("[compose] 缺 %s（先跑 footage.py --stage mix）" % mix)
     dst = work / "audio_norm.wav"
+    side = work / AUDIO_NORM_CACHE
+    want = {"mix": mix.name, "mix_sig": _stat_sig(mix),
+            "target_i": round(float(target_i), 6), "target_tp": round(float(target_tp), 6),
+            "out_sig": _stat_sig(dst)}
+    cached = _load_json(side)
     if dst.exists() and not force:
-        log("  [audio] 复用 %s" % dst.name)
-        return str(dst)
+        if (isinstance(cached, dict) and cached.get("mix") == want["mix"]
+                and cached.get("mix_sig") == want["mix_sig"]
+                and cached.get("target_i") == want["target_i"]
+                and cached.get("target_tp") == want["target_tp"]
+                and cached.get("out_sig") == want["out_sig"]):
+            log("  [audio] 复用 %s（mix 与 target I/TP 均未变）" % dst.name)
+            return str(dst)
+        why = []
+        if not isinstance(cached, dict):
+            why.append("没有 sidecar（旧版产物，无法确认输入是否相同）")
+        else:
+            if cached.get("mix") != want["mix"]:
+                why.append("混音文件从 %r 换成 %r" % (cached.get("mix"), want["mix"]))
+            if cached.get("mix_sig") != want["mix_sig"]:
+                why.append("mix.wav 的 size/mtime 变了")
+            if cached.get("target_i") != want["target_i"]:
+                why.append("target I 从 %r 改成 %r" % (cached.get("target_i"), want["target_i"]))
+            if cached.get("target_tp") != want["target_tp"]:
+                why.append("target TP 从 %r 改成 %r" % (cached.get("target_tp"), want["target_tp"]))
+            if cached.get("out_sig") != want["out_sig"]:
+                why.append("audio_norm.wav 被外部改动过（size/mtime 对不上）")
+        log("  [audio] 不复用 %s：%s；重跑两遍 loudnorm" % (dst.name, "、".join(why) or "判据不一致"))
     af = K.loudnorm_two_pass(str(mix), target_i=target_i, target_tp=target_tp)
     if not af:
         raise SystemExit("[compose] loudnorm 测量失败（全静音或音频坏）：%s" % mix)
     _run([K.FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", str(mix), "-af", af,
           "-ar", "48000", "-ac", "2", str(dst)])
+    want["out_sig"] = _stat_sig(dst)
+    _write_json(side, want)                 # sidecar 原子写（tmp + os.replace），下次据此判复用
     log("  [audio] 两遍 loudnorm -> %s（I=%.1f / TP=%.1f）" % (dst.name, target_i, target_tp))
     return str(dst)
 
@@ -436,7 +482,15 @@ def st_compose(footage, work, out, spec, args):
     if vd <= 0 or ad <= 0:
         raise SystemExit("[compose] 读不到底片/音轨时长（%.3f / %.3f）" % (vd, ad))
     fps = float((footage.get("video") or {}).get("fps") or 30)
+    # 输出时长取底片与音轨中**较长**的那个：以前固定 -t ad，音轨比画面短时会静默裁掉
+    # 视频尾部（日志、退出码一切正常）。音轨更长时 tpad 补帧；音轨更短时按画面出，
+    # 并且必须显式说一声——"画面被截断"不能靠用户看出片才发现。
     pad = max(0.0, ad - vd)
+    out_dur = max(vd, ad)
+    if ad < vd - 1.0 / max(fps, 1e-9):
+        log("  [audio WARN] 音轨 %.3fs 比画面 %.3fs 短 %.3fs（> 1 帧）：mix.wav 可能没覆盖全片；"
+            "按画面时长 %.3fs 输出（-t %.3fs），尾部会是静音"
+            % (ad, vd, vd - ad, out_dur, out_dur))
     chain = ["[0:v]fps=%g,format=yuv420p%s[base]"
              % (fps, (",tpad=stop_mode=clone:stop_duration=%.3f" % pad) if pad > 0.01 else "")]
     cur = "base"
@@ -464,7 +518,10 @@ def st_compose(footage, work, out, spec, args):
     sub_ass = spec.get("subtitle")
     ap = (work / sub_ass) if sub_ass else None
     if ap is not None and ap.exists():
-        chain.append("[%s]ass=filename='%s',format=yuv420p[vout]" % (cur, ap.name))
+        # 绝对路径也行：转义后进滤镜串（盘符冒号 / [ ] , ; 会被解析成选项边界，
+        # 只写 ap.name 时文件名带这些字符就崩）。转义实现只有一份：filmkit.escape_filter_path。
+        chain.append("[%s]ass=filename='%s',format=yuv420p[vout]"
+                     % (cur, K.escape_filter_path(ap.resolve())))
         vf_cwd = str(ap.parent)
     elif ap is not None:
         # 声明了 subtitle 却找不到文件 = 契约错误，必须 exit 2（与"缺图层 png"同口径）。
@@ -491,7 +548,7 @@ def st_compose(footage, work, out, spec, args):
             # 不钉就会交付"标称 30fps、实际 29.9"的片子。
             "-r", "%g" % fps, "-fps_mode", "cfr",
             "-c:a", "aac", "-b:a", "192k",
-            "-ar", "48000", "-ac", "2", "-t", "%.3f" % ad,
+            "-ar", "48000", "-ac", "2", "-t", "%.3f" % out_dur,
             "-movflags", "+faststart", str(out)]
     out.parent.mkdir(parents=True, exist_ok=True)
     _run(cmd, cwd=vf_cwd)

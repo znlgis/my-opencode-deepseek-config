@@ -135,10 +135,15 @@ def _fingerprint(foot, edl):
     """
     sources = []
     for s in foot.get("sources") or []:
+        # treatment / clean 必须进指纹：它们直接决定 F2/F3 的结论（crop 框、上屏声明）。
+        # 漏掉的话，"给某源加了 crop 把字幕带裁掉"这种改动**不会**让旧签核失效，
+        # F7 仍报"已签核"，等于拿旧片的签核给新画面背书。
         sources.append({"id": s.get("id"),
                         "license_note": s.get("license_note"),
                         "burned_subs": s.get("burned_subs"),
                         "watermark": s.get("watermark"),
+                        "clean": s.get("clean"),
+                        "treatment": s.get("treatment"),
                         "kind": s.get("kind")})
     audio = foot.get("audio") or {}
     payload = {"title": foot.get("title"),
@@ -150,6 +155,9 @@ def _fingerprint(foot, edl):
                          "voice_gain": audio.get("voice_gain"),
                          "env_gain": audio.get("env_gain"),
                          "music_gain": audio.get("music_gain"),
+                         # voice_duck_db 决定"人声处配乐/环境压多少 dB"（mix_tracks 读它）：
+                         # 从 6 改到 12 是听感级改动，不进指纹就等于没改过。
+                         "voice_duck_db": audio.get("voice_duck_db"),
                          "music_file": audio.get("music_file"),
                          "music": audio.get("music")},
                "pacing": foot.get("pacing"),
@@ -206,15 +214,15 @@ def f1_edl(foot, work, out, tl, edl, ctx):
 
 # ---------------------------------------------------------------- F2/F3 共用
 def _parse_crop(treatment):
-    """解析 treatment.crop -> (x, y, w, h)；没写或格式不对返回 None。"""
-    c = str((treatment or {}).get("crop") or "").strip()
-    parts = c.split(":")
-    if len(parts) != 4:
+    """解析 treatment.crop -> (x, y, w, h)；没写或格式不对返回 None。
+
+    解析实现走 footagekit.parse_crop（cut 的几何预检用同一个）：
+    门禁与切镜对 crop 的理解必须一致，各写一份就会"门禁说裁了、成片却没裁"。
+    """
+    box = footagekit.parse_crop(treatment)
+    if not box:
         return None
-    try:
-        w, h, x, y = (int(float(p)) for p in parts)
-    except ValueError:
-        return None
+    w, h, x, y = box
     return x, y, w, h
 
 
@@ -289,18 +297,27 @@ def _load_sources_info(work):
 
 
 def _visible_box_for_source(foot, src, info=None):
-    """单个源的"最终可见区"：有 crop 用 crop；没 crop 就是**整帧**（源自己的宽高）。
+    """单个源的"最终可见区"：有 crop 用 crop；没 crop 就是**整帧**（源自己的显示宽高）。
 
-    原来 F2/F3 在没写 treatment.crop 时整条记 skipped —— 但"没裁过"恰恰是最常见的情况，
-    于是这两条门禁对全幅无裁切的片子永远补不上（实测本会话就是如此）。没裁切时可见区
-    就是源分辨率整幅：只要声明了字幕带/水印框，它们必然可见 => 应判 fail，而不是 skipped。
-    源宽高优先取 probe 记录（work/sources.json），拿不到就退回 crop 框/None（无法判定）。
+    二〇二六-12 修：这里原来只读全片 foot["treatment"]，而切镜用的是
+    footagekit.treatment_for(foot, src)（全片 treatment 深合并 sources[].treatment）。
+    只要某源单独写了 crop，门禁判的可见区和成片实际可见区就是两个矩形：
+      * 源单独裁掉了字幕带 -> 门禁仍按全片 crop 判"相交" -> **假红**；
+      * 全片 crop 被源覆盖成"不裁" -> 门禁以为裁了 -> **假绿**（烧录字幕上屏还记 pass）。
+    现在逐源用同一函数解析 crop，坐标语义与 cut 完全一致。
+
+    没裁切时可见区就是源整幅：只要声明了字幕带/水印框，它们必然可见 => fail，不是 skipped。
+    宽高用**显示**尺寸（probe 的 display_width/height）：竖拍素材容器里是横的，
+    用容器宽高会把 1080x1920 的画面当成 1920x1080，声明带判定整个错位。
     """
-    box = _visible_box(foot)
-    if box is not None:
-        return box
+    tr = footagekit.treatment_for(foot, src)
+    crop = _parse_crop(tr)
+    if crop:
+        x, y, w, h = crop
+        return x, y, x + w, y + h
     rec = (info or {}).get(str(src.get("id"))) or {}
-    w = rec.get("width"); h = rec.get("height")
+    w = rec.get("display_width") or rec.get("width")
+    h = rec.get("display_height") or rec.get("height")
     if not (w and h):                      # 老版 sources.json 没有顶层宽高：退回 video[0]
         v0 = (rec.get("video") or [{}])[0] if rec.get("video") else {}
         w, h = v0.get("w"), v0.get("h")
@@ -309,6 +326,8 @@ def _visible_box_for_source(foot, src, info=None):
     # 最后一条路：直接 ffprobe 这个源文件（sources.json 可能是旧版）
     try:
         pr = footagekit.probe_file(footagekit.source_path(foot, src))
+        if pr.get("display_width") and pr.get("display_height"):
+            return (0, 0, int(pr["display_width"]), int(pr["display_height"]))
         if pr.get("width") and pr.get("height"):
             return (0, 0, int(pr["width"]), int(pr["height"]))
     except Exception:                      # noqa: BLE001 —— 探不到就按"无法判定"处理
@@ -433,9 +452,11 @@ def f2_subtitle_bleed(foot, work, out, tl, edl, ctx):
                            "无法判定是否治理干净。用 --stage probe 的建议值填进 sources[].burned_subs，"
                            "或对确认无字幕的源写 sources[].clean（需带 why）",
                     values={"bright_suspicion": suspicion})
-    if frame_box is None and checked:
+    # 用 last_box（逐源算出来的）而不是 frame_box（全片 treatment）：全片没写 crop、
+    # 但 sources[].treatment.crop 写了的情况，frame_box 是 None 而判定其实已经做过。
+    if last_box is None and checked:
         return dict(gate="F2", status="skipped",
-                    detail="既没有 treatment.crop，work/sources.json 也没有源宽高："
+                    detail="既没有 treatment.crop，work/sources.json 也没有源显示宽高："
                            "无法判定字幕带是否被裁掉。先跑 --stage probe，或补 treatment.crop",
                     values={"bright_suspicion": suspicion})
     if unverified:
@@ -518,7 +539,7 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
                     values={"problems": problems, "visible_box": last_box})
     if last_box is None:
         return dict(gate="F3", status="skipped",
-                    detail="可见区未知（没有 treatment.crop，work/sources.json 里也没有源宽高）："
+                    detail="可见区未知（没有 treatment.crop，work/sources.json 里也没有源显示宽高）："
                            "判定不了水印是否被裁掉。先跑 --stage probe，或补 treatment.crop",
                     values={"visible_box": None})
     if bad_decl:
@@ -526,7 +547,7 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
                     detail="这些源的 watermark 声明无法用于几何判定：%s"
                            "（需要 {x,y,w,h} 且 w,h>0，或 [x,y]）"
                            % "、".join(bad_decl[:4]),
-                    values={"bad_declaration": bad_decl, "visible_box": box})
+                    values={"bad_declaration": bad_decl, "visible_box": last_box})
     if contradict:
         return dict(gate="F3", status="fail",
                     detail="这些源同时声明了 clean.watermark=true 与 watermark 框（%s）："
@@ -537,7 +558,7 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
                     detail="没有源声明 watermark（水印框），也没有源声明 clean.watermark=true；"
                            "无法判定水印是否去掉。用 --stage probe 的建议值填进 "
                            "sources[].watermark，或对确认无水的源写 sources[].clean（需带 why）",
-                    values={"visible_box": box})
+                    values={"visible_box": last_box})
     if unverified:
         # 同 F2：部分声明 = 部分素材根本没查，不能记 pass（skipped ≠ 通过）。
         return dict(gate="F3", status="skipped",
@@ -545,7 +566,7 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
                            "其余 %d 个已声明。补齐后重跑（--stage probe 会给建议值）"
                            % (len(unverified), "、".join(sorted(unverified)[:4]),
                               checked + len(clean_ok)),
-                    values={"visible_box": box, "declared": checked,
+                    values={"visible_box": last_box, "declared": checked,
                             "declared_clean": sorted(clean_ok),
                             "sources": len(srcs), "unverified": sorted(unverified)})
     parts = []
@@ -553,10 +574,12 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
         parts.append("%d 个源声明了水印框，且都在 crop 之外" % checked)
     if clean_ok:
         parts.append("%d 个源声明 clean（无水印）" % len(clean_ok))
+    # 可见区取最后处理的那个源（last_box）：逐源可以用不同 crop，
+    # 写全片唯一矩形只会给出一个"哪个源都不一定对"的数。
     return dict(gate="F3", status="pass",
                 detail="%s（可见区 x=%.0f..%.0f y=%.0f..%.0f）"
-                       % ("；".join(parts), box[0], box[2], box[1], box[3]),
-                values={"visible_box": box, "declared": checked,
+                       % ("；".join(parts), last_box[0], last_box[2], last_box[1], last_box[3]),
+                values={"visible_box": last_box, "declared": checked,
                         "declared_clean": sorted(clean_ok),
                         "clean_why": {sid: _clean_why(srcs[sid]) for sid in clean_ok},
                         "sources": len(srcs)})
@@ -818,7 +841,7 @@ def f7_signoff(foot, work, out, tl, edl, ctx):
 
 # ---------------------------------------------------------------- F9
 def f9_subtitle_fit(foot, work, out, tl, edl, ctx):
-    """字幕排版门禁：每行像素宽不超安全宽、总行数 <= 2、不越底边。
+    """字幕排版门禁：每行像素宽不超安全宽、行数按 Style 卡上限、不越底边。
 
     为什么要它：素材线的字幕走 ASS 烧录（libass），**不是** PIL 的 draw_subtitle，
     所以 filmkit.qa_text_safe 管不到它；而 ASS 头是 WrapStyle:2（不自动折行），
@@ -888,9 +911,14 @@ def f9_subtitle_fit(foot, work, out, tl, edl, ctx):
         txt = parts[9].replace("\\N", "\n").replace("\\n", "\n")
         rows += 1
         segs = [x for x in txt.split("\n") if x.strip()]
-        if len(segs) > 2:
-            bad_rows.append((parts[1], len(segs), txt[:18]))
         _style = (parts[3] or "Main").strip()
+        # 行数上限按 Style 分：Main 2 行、Note（出处卡）3 行。写入端 write_ass 就是
+        # 这么折的（多来源版权说明 ≥164 字必然 3 行），门禁一律按 2 行会把**合法**
+        # 的出处卡判 fail —— 两处共用 footageedit.MAX_LINES_BY_STYLE 这一个常量。
+        _max_lines = footageedit.MAX_LINES_BY_STYLE.get(
+            _style, footageedit.MAX_LINES_BY_STYLE["Main"])
+        if len(segs) > _max_lines:
+            bad_rows.append((parts[1], len(segs), _max_lines, txt[:18]))
         _font = fonts.get(_style) or fonts["Main"]
         for seg in segs:
             wpx = tw(seg, _font)
@@ -911,8 +939,10 @@ def f9_subtitle_fit(foot, work, out, tl, edl, ctx):
                        % (len(bad_w), max(b[1] for b in bad_w), max_w,
                           "；".join("%s %r" % (b[0], b[3]) for b in bad_w[:3])))
         if bad_rows:
-            det.append("%d 条超过 2 行：%s" % (len(bad_rows),
-                                              "；".join("%s=%d行" % (b[0], b[1]) for b in bad_rows[:3])))
+            det.append("%d 条超过上限行数（Main≤%d / Note≤%d）：%s"
+                       % (len(bad_rows), footageedit.MAX_LINES_BY_STYLE["Main"],
+                          footageedit.MAX_LINES_BY_STYLE["Note"],
+                          "；".join("%s=%d行>上限%d" % (b[0], b[1], b[2]) for b in bad_rows[:3])))
         if bad_bottom:
             det.append("%d 条越出底边（MarginV %d + %d 行 x %dpx > 画布 %dpx）：%s"
                        % (len(bad_bottom), bad_bottom[0][1], bad_bottom[0][2],
@@ -923,9 +953,12 @@ def f9_subtitle_fit(foot, work, out, tl, edl, ctx):
                             "too_low": len(bad_bottom), "max_w_px": max_w,
                             "canvas_h": h})
     return dict(gate="F9", status="pass",
-                detail="%d 条字幕：每行 <= %dpx、行数 <= 2、未越底边（写入端 write_ass 全局选字号后折行）"
-                       % (rows, max_w),
-                values={"rows": rows, "max_w_px": max_w, "canvas_h": h})
+                detail="%d 条字幕：每行 <= %dpx、行数 <= Main %d / Note %d、未越底边"
+                       "（写入端 write_ass 全局选字号后折行）"
+                       % (rows, max_w, footageedit.MAX_LINES_BY_STYLE["Main"],
+                          footageedit.MAX_LINES_BY_STYLE["Note"]),
+                values={"rows": rows, "max_w_px": max_w, "canvas_h": h,
+                        "max_lines_by_style": dict(footageedit.MAX_LINES_BY_STYLE)})
 
 
 GATES = [f1_edl, f2_subtitle_bleed, f3_watermark, f4_av_equal,
@@ -1030,6 +1063,22 @@ def write_report(out, results, extra, ctx):
     md.append("**PASS %d / FAIL %d / SKIPPED %d**（skipped 不等于通过）"
               % (n_pass, n_fail, n_skip))
     md.append("")
+    deep = (ctx or {}).get("deep")
+    if isinstance(deep, dict):
+        # 深检结论写进报告：它不参与 F1..F9 的判定（那是内容级硬判据），
+        # 但"闪烁/空窗/同步查了什么、结论如何"必须在交付证据里。
+        md.append("## 帧级深检（qa_frames）")
+        md.append("")
+        md.append("- 结论：**%s**" % ("PASS" if deep.get("ok") else "FAIL"))
+        if deep.get("summary"):
+            md.append("- 摘要：%s" % deep["summary"])
+        if deep.get("error"):
+            md.append("- 错误：%s" % deep["error"])
+        if deep.get("report"):
+            md.append("- 原始报告：%s" % deep["report"])
+        for err in (deep.get("errors") or [])[:5]:
+            md.append("  - %s" % err)
+        md.append("")
     if extra:
         md.append("## 通用质检")
         md.append("")
@@ -1063,8 +1112,14 @@ def write_report(out, results, extra, ctx):
     return str(p)
 
 
-def run_all(foot, work, out, tl, edl, strict=False):
-    """跑 F1..F9 + 通用质检，写 work/footage-gates.json 与 out/QC-REPORT-footage.md。"""
+def run_all(foot, work, out, tl, edl, strict=False, deep=None):
+    """跑 F1..F9 + 通用质检，写 work/footage-gates.json 与 out/QC-REPORT-footage.md。
+
+    deep：帧级深检（qa_frames 的 {ok, summary, errors, report}）。以前 st_qa 是先
+    run_all 落盘、再把 deep 塞进 stderr 的返回值里 —— gates 与报告里永远没有它，
+    --strict-qa 也不判它（深检报 error 仍然 exit 0）。现在深检先算、再随 run_all 一起
+    落盘：报告有结论、gates 有原始数据、strict 有判据。
+    """
     work = Path(work)
     out = Path(out)
     run_id = "f%s" % footagekit._now().replace("-", "").replace(":", "")
@@ -1081,7 +1136,8 @@ def run_all(foot, work, out, tl, edl, strict=False):
     ctx = {"run_id": run_id, "fingerprint": fp, "sample_times": times,
            "contact_sheet": sheet, "snap_fails": snap_fails,
            "sheet_rows_per_page": _LAST_SHEET_ROWS_PER_PAGE,
-           "shots_expected": len((edl or {}).get("shots") or [])}
+           "shots_expected": len((edl or {}).get("shots") or []),
+           "deep": deep}
     results = []
     for fn in GATES:
         gate_id = fn.__name__.split("_")[0].upper()
@@ -1105,16 +1161,27 @@ def run_all(foot, work, out, tl, edl, strict=False):
     except Exception as e:          # noqa: BLE001
         extra["qa_report_error"] = str(e)
     payload = {"schema": 1, "run_id": run_id, "out": str(out), "fingerprint": fp,
-               "gates": results, "general": extra, "contact_sheet": sheet}
+               "gates": results, "general": extra, "contact_sheet": sheet,
+               # deep 一定要进机器可读的 gates：只打 stderr 的结论无法被交付审计引用。
+               "deep": deep}
     (work / "footage-gates.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     rep = write_report(out, results, extra, ctx)
     n_fail = sum(1 for r in results if r["status"] == "fail")
     n_skip = sum(1 for r in results if r["status"] == "skipped")
     log("  QC 报告 -> %s（FAIL %d / SKIPPED %d）" % (rep, n_fail, n_skip))
-    if strict and (n_fail or n_skip):
-        # 与 render.py 的 --strict-gates 对齐：strict 下 skipped 也算失败。
-        # 否则"门禁没跑"在交付前永远拦不住（本会话 F2/F3 就是这样被跳过的）。
-        raise SystemExit("素材线门禁 fail %d 项 / skipped %d 项（--strict-qa：skipped 也算失败）"
-                         % (n_fail, n_skip))
+    # 深检的 ok=False 也要进 strict：深检"跑了但有 error"和"没跑"是两件事，
+    # 以前只把结论打到 stderr，--strict-qa 对深检完全不设防（闪烁/空窗能随成片交付）。
+    deep_bad = isinstance(deep, dict) and not deep.get("ok", True)
+    if strict and (n_fail or n_skip or deep_bad):
+        parts = []
+        if n_fail:
+            parts.append("fail %d 项" % n_fail)
+        if n_skip:
+            parts.append("skipped %d 项" % n_skip)
+        if deep_bad:
+            parts.append("帧级深检未通过（%s）"
+                         % (deep.get("error") or deep.get("summary") or "ok=False")[:120])
+        raise SystemExit("素材线门禁 %s（--strict-qa：skipped 与深检失败也算失败）"
+                         % " / ".join(parts))
     return payload

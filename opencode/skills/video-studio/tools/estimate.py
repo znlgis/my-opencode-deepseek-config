@@ -196,7 +196,7 @@ def load_script(path, as_json=False):
     p = Path(path).expanduser()
     if not p.exists():
         _die("找不到剧本 %s（--script 指向你自己的 film.json；"
-             "技能里只有一个用于测试的样例 skills/video-studio/assets/film.json，"
+             "技能里只有一个用于测试的样例 <SKILL_DIR>/assets/film.json，"
              "它不是要抄的模板）" % p, as_json)
     try:
         raw = p.read_text(encoding="utf-8")

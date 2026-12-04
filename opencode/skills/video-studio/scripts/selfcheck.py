@@ -137,6 +137,14 @@ def run(name, fn):
             RESULTS.append(("SKIP", name, "-"))
             print("  SKIP %s" % name)
         else:
+            # 为什么空 detail 不能记 PASS（与 ci_check.check 同口径）：一个只写了 assert、
+            # 没有 return 证据的用例，只要断言全过就会被记成 PASS；而"断言被删光"的空壳
+            # 用例同样会走到这里——报告里没有一行可复核的证据，等于那一项没查。
+            # 这里按 FAIL 处理（不选 SKIP：SKIP 的语义是"本机缺工具、这次没执行"，
+            # 而空 detail 是代码问题，必须修）。历史用例若因此暴露，逐个补一句证据文案。
+            if not str(detail or "").strip():
+                raise AssertionError(
+                    "本用例没有返回证据（空 detail）：按「没查」处理，请补一句 return 文案")
             RESULTS.append(("PASS", name, detail or ""))
             print("  PASS %s%s" % (name, ("  -> " + str(detail)) if (VERBOSE and detail) else ""))
     except AssertionError as e:
@@ -1797,8 +1805,24 @@ def t_silhouette_gate():
     except json.JSONDecodeError as e:
         return "skip（silhouette_qa JSON 解析失败：%s）" % e
     pairs = d.get("pairs") or []
+    # 为什么空 pairs 必须 FAIL 而不是落到"0 对全部可区分"：下面 failed / skipped 都从 pairs
+    # 推导，pairs=[] 时两者都空，于是直接掉到最后一行并记 PASS——而"0 对"不是"都区分得开"，
+    # 是**没有检查对象**（实测注入 {"pairs": []} 得到"0 对全部可区分"）。工具没渲出帧、
+    # --json 结构变了、输出被截断，都会让这条断言空转。
+    # 这里选 FAIL 而不是 skip：用例开头已经对"缺工具 / 无 JSON / JSON 解析失败"给了 skip，
+    # 能走到这里说明 silhouette_qa 真跑完了；跑完却没有 pair 结论，是它的输出不可信。
+    if not pairs:
+        raise AssertionError("silhouette_qa 的 pairs 为空：没有可区分的对照对象，"
+                             "「0 对全部可区分」不是通过（空扫描即假绿）")
     # 三档语义与工具对齐：status 只有 pass / fail / skip 三种。
     # 只认 returncode 会把"工具没渲出帧"（skip）也记成 PASS —— 那正是本仓库反复踩的坑。
+    # 缺 status / 未知 verdict 同样按"没结论"处理，不能因为既不 fail 也不 skip 就默认放过。
+    no_verdict = [x for x in pairs if str(x.get("status")) not in ("pass", "fail", "skip")]
+    if no_verdict:
+        raise AssertionError("silhouette_qa 有 %d/%d 对没有合法的 status（%r）："
+                             "未知结论不能算可区分" % (
+                                 len(no_verdict), len(pairs),
+                                 [x.get("status") for x in no_verdict[:3]]))
     failed = [x for x in pairs if str(x.get("status")) == "fail"]
     skipped = [x for x in pairs if str(x.get("status")) == "skip"]
     if p.returncode != 0 or failed:
@@ -3612,6 +3636,8 @@ def t_hybrid_default_form3():
     concat_lines = [ln for ln in out.splitlines()
                     if ln.strip().startswith("python") and "concat" in ln]
     assert not concat_lines, "默认形态的下一步命令不该是按段拼接：%r" % (concat_lines,)
+    # 必须显式 return 证据：selfcheck.run() 与 ci_check.check 同口径，空 detail 按「没查」记 FAIL。
+    return "hybrid 默认 = footage -> overlay -> compose；形态 1 显式才提 propose；finalize 打出形态 3"
 
 
 def t_source_budget_and_f8():
@@ -3659,6 +3685,9 @@ def t_source_budget_and_f8():
     fp_src = pathlib.Path(HERE, "footage.py").read_text(encoding="utf-8")
     assert "--allow-sparse-sources" in fp_src, "footage.py 缺 --allow-sparse-sources 逃生口"
     assert "source_budget" in fp_src, "footage.py 没在 EDL 阶段用素材预算"
+    # 同 91：补显式证据（空 detail 会被 run() 记 FAIL）。数字取上面已断言过的预算口径。
+    return ("预算 385s=20/13、329s=17/11、短片下限 3；F8 单源 37 镜 fail、20 源 pass、"
+            "显式豁免 skipped，且已注册进 GATES")
 
 def t_palette_tone_conflict():
     """93 配色锚点与气质互斥：必须在采样前点名，而不是重采样 50 次后报"气质不满足"。"""
@@ -4302,8 +4331,19 @@ def t_beat_motion_refscan():
             assert m["ease"] in DK.EASES, "ease 不在枚举里：%r" % (m["ease"],)
             assert 0.0 <= m["enter"][0] < m["enter"][1] <= 1.0, "enter 必须递增且在 0-1"
             assert m["breathe_hz"] > 0, "breathe_hz 必须为正"
-    # 同一 (energy,tone) 必须同结果；不同 energy 应有差别（口径要跟得上节奏）
-    assert DK.motion_for("calm", "light") == DK.motion_for("calm", "light")
+    # 同一 (energy,tone) 必须同结果；不同 energy 应有差别（口径要跟得上节奏）。
+    # 为什么不能照原样写成 motion_for("calm","light") == motion_for("calm","light")：
+    # 那是同一个表达式算两遍，任何实现都恒真（连"每次返回随机字典"都能过），
+    # 而它自称守的是"同参数同结果"。现在两次独立调用之间插一次**别的参数**调用，
+    # 既验证结果不受调用顺序/全局状态影响，也不会被"内部缓存了一整份返回值"这种写法蒙混。
+    _m_first = DK.motion_for("calm", "light")
+    DK.motion_for("driving", "dark")            # 中间插一次别的参数，打乱可能的调用顺序依赖
+    _m_again = DK.motion_for("calm", "light")
+    assert _m_again == _m_first, ("同参数两次调用结果不同：%r != %r" % (_m_first, _m_again))
+    # 再逐字段核一遍：整字典相等可能被改写成"两个都缺字段"的相等，字段级断言才是确定性口径。
+    for _k in ("ease", "enter", "push", "breathe_hz"):
+        assert _m_again[_k] == _m_first[_k], (
+            "动效预设字段 %s 不确定：%r != %r" % (_k, _m_first[_k], _m_again[_k]))
     assert (DK.motion_for("calm", "bright")["breathe_hz"]
             != DK.motion_for("driving", "bright")["breathe_hz"]), "快慢片的呼吸频率应不同"
     # 采样出的 design 必须仍然过校验（预设换了，schema 不能因此不接受）
@@ -4441,8 +4481,12 @@ def t_cards_handoff():
     assert ok2 is False and msg, "没有 plate 时应降级并给原因"
     # --- 回归：--stage all 的顺序必须真按依赖排（bug：editlist 曾排在 cues 之前）---
     rp_src = open(os.path.join(HERE, "render.py"), encoding="utf-8").read()
-    all_order = re.search(r"_ALL_ORDER = \(([^)]+)\)", rp_src)
-    assert all_order, "render.py 里找不到 _ALL_ORDER"
+    # 顺序表可能叫 _ALL_ORDER，也可能是模块级 ALL_ORDER（多值归一化与 --stage all 共用
+    # 同一份，2026-12 提到模块级后 main 里只剩 _ALL_ORDER = ALL_ORDER 这行别名）。
+    # 这里只认**字面量元组**：别名那行匹配不到顺序，所以两个名字都要试。
+    all_order = (re.search(r"_ALL_ORDER = \(([^)]+)\)", rp_src)
+                 or re.search(r"^ALL_ORDER = \(([^)]+)\)", rp_src, re.M))
+    assert all_order, "render.py 里找不到 _ALL_ORDER / ALL_ORDER 的顺序表"
     order = [x.strip().strip(chr(34) + chr(39)) for x in all_order.group(1).split(",")]
     assert "beats" in order and order.index("beats") < order.index("cues"), \
         "beats 必须排在 cues 前（beat: 锚点要靠网格解析）：%r" % (order,)
@@ -4660,7 +4704,43 @@ def t_make_state_machine():
             os.chdir(cwd)
     assert len(fails) == 2 and "G15" in fails[0], "失败项没保留：%r" % (fails,)
     assert skips and "G16" in skips[0], "skipped 项没保留（skipped 不等于通过）：%r" % (skips,)
-    return "无剧本指 script / 有剧本指 intake / 门禁摘要保留 fail+skipped"
+    # ---- 两条"主路径静默错"的回归（v3.8.0）--------------------------------
+    # ① brief 里写明的时长必须落到 duration 答案上。以前 --defaults 一律补 at_least_3m，
+    #    用户写"30 秒科普"却拿到 180 秒下限，成片 21s -> G15 fail，属于"用户说了、系统没听"。
+    assert mod._brief_duration("AI 大模型的三年，30 秒科普") == "不少于 30 秒", \
+        "brief 里的时长没被识别：%r" % (mod._brief_duration("AI 大模型的三年，30 秒科普"),)
+    assert mod._brief_duration("不少于 3 分钟的城市纪录片") == "不少于 3 分钟", \
+        "下限语义丢了：%r" % (mod._brief_duration("不少于 3 分钟的城市纪录片"),)
+    assert mod._brief_duration("随便讲讲") == "", "认不出时长时必须返回空串（交给 --defaults）"
+    # ② 定稿后显式 --set 必须生效。以前 cmd_auto 只在 st != finalized 时才调 _ensure_intake，
+    #    于是"按 propose 的报错改答案"这条修复路径彻底无效：intake.json 里仍是旧值。
+    src = open(p, encoding="utf-8").read()
+    assert "if st != \"finalized\" or (a.sets or []):" in src, \
+        "定稿后 --set 仍被跳过（改答案会静默无效）"
+    # ③ 问诊定稿后必须**重新**判定产线：本次 auto 才把 mode=footage 写进 intake.json 时，
+    #    问诊前那次读到的还是空串，不重查就会把素材片骗进零素材线。
+    assert src.count("if _forward_side_line(") == 2, \
+        "auto 只在问诊前判了产线，定稿后没重判（素材/hybrid 会被骗进 propose→render）"
+    cwd2 = os.getcwd()
+    with tempfile.TemporaryDirectory() as d2:
+        try:
+            os.chdir(d2)
+            os.makedirs("work", exist_ok=True)
+            with open(os.path.join("work", "intake.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema": 2, "answers": {"topic": "城市街景", "mode": "footage"},
+                           "mode": {"chosen": "footage", "resolved": "footage"},
+                           "status": "complete"}, fh)
+            with open(os.path.join("work", "intake.brief.txt"), "w", encoding="utf-8") as fh:
+                fh.write("城市街景")
+            class _A:                                   # _forward_side_line 只读 a.json
+                json = True
+            assert mod._forward_side_line(_A(), "work", "film.json", "out/film.mp4") is True, \
+                "intake 定稿为 footage 时必须转发到素材线"
+            assert mod._forward_side_line(_A(), "nope", "film.json", "out/film.mp4") is False, \
+                "没有问诊时必须返回 False（继续零素材线）"
+        finally:
+            os.chdir(cwd2)
+    return "无剧本指 script / 有剧本指 intake / 门禁摘要保留 fail+skipped / 定稿后 --set 与产线重判"
 
 
 def t_ffmpeg_priority_order():
@@ -5319,6 +5399,353 @@ def t_make_passthrough_and_seal():
         os.chdir(cwd)
     return "透传白名单 + 路径不吞 + seal 复验/篡改检测"
 
+def t_probe_checked_tristate():
+    """probe() 宽容 / probe_checked() 硬判据：坏文件必须抛，不许退化成 {}.
+
+    这是"没读到 = 没检查"那条假绿的落点：probe() 返回 {} 时若调用方写 pr.get() or 0，
+    门禁就静默通过；probe_checked() 保证要么给真数据要么报错。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        bad = os.path.join(d, "bad.mp4")
+        with open(bad, "wb") as fh:
+            fh.write(b"not a video at all")
+        assert K.probe(bad) == {}, "probe() 对坏文件应返回空 dict（宽容版）"
+        assert K.probe_error(bad), "probe() 失败时必须记下原因（否则诊断无从下手）"
+        raised = False
+        try:
+            K.probe_checked(bad, "坏文件")
+        except RuntimeError as e:
+            raised = "坏文件" in str(e) or "媒体信息读取失败" in str(e)
+        assert raised, "probe_checked() 对坏文件必须抛 RuntimeError（不许返回 {}）"
+        good = os.path.join(d, "good.mp4")
+        p = K._run([K.FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "color=c=black:s=64x64:d=0.3", "-pix_fmt", "yuv420p", good])
+        if getattr(p, "returncode", 1) != 0 or not os.path.exists(good):
+            return "skip（本机 ffmpeg 造不出测试源）"
+        pr = K.probe_checked(good, "好文件")
+        assert (pr.get("streams") or []), "好文件必须解析出 streams"
+        assert not K.probe_error(good), "成功探测不应留下失败原因"
+        return "坏文件抛错 / 好文件解析 / 原因可回读"
+
+
+def t_guard_output_vs_source():
+    """guard_output：输出不许与源文件是同一个文件（换 out 覆盖源的事故回归）。
+
+    同目录同名前缀的产物很多（out/film.mp4 与 work/silent.mp4），一旦 out 等于输入，
+    ffmpeg 先截断再读，成片变 0 字节而返回码仍是 0。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "src.mp4")
+        with open(src, "wb") as fh:
+            fh.write(b"x" * 64)
+        # 1) 同一个路径必须被拒
+        raised = False
+        try:
+            K.guard_output(src, src)
+        except RuntimeError as e:
+            raised = "覆盖源文件" in str(e)
+        assert raised, "out == 源 必须被拒"
+        # 2) 相对路径/大小写差异解析到同一文件也必须被拒
+        #    相对路径这一档真跑一遍：guard_output 要按 realpath 判同一文件，
+        #    只比字符串的实现会在 "src.mp4" 与 "./src.mp4" 之间放行（= 覆盖源文件）。
+        #    必须 chdir 进临时目录再取相对路径：临时目录在系统盘（C:），而仓库在 D:，
+        #    跨盘 relpath 会直接 ValueError（Windows 上 os.path.relpath 的已知限制）。
+        raised = False
+        cwd_here = os.getcwd()
+        try:
+            os.chdir(d)
+            rel = "src.mp4"
+            try:
+                K.guard_output(rel, src)
+            except RuntimeError:
+                raised = True
+        finally:
+            os.chdir(cwd_here)
+        assert raised, "相对路径指向同一文件也必须被拒"
+        raised = False
+        try:
+            K.guard_output(os.path.join(d, ".", "src.mp4"), src)
+        except RuntimeError:
+            raised = True
+        assert raised, "路径写法不同但指向同一文件也必须被拒"
+        # 3) 不同文件放行
+        out = os.path.join(d, "out.mp4")
+        assert K.guard_output(out, src) == out, "不存在的输出应放行（新建语义）"
+        with open(out, "wb") as fh:
+            fh.write(b"y" * 8)
+        assert K.guard_output(out, src) == out, "不同文件必须放行"
+        # 4) 硬链接别名（Windows 上 NTFS 支持，其他文件系统可能不支持）
+        alias = os.path.join(d, "alias.mp4")
+        try:
+            os.link(src, alias)
+        except OSError:
+            hardlink_note = "skip 硬链接（本文件系统不支持）"
+        else:
+            raised = False
+            try:
+                K.guard_output(alias, src)
+            except RuntimeError:
+                raised = True
+            assert raised, "硬链接别名必须被 samefile/inode 判为同一文件"
+            hardlink_note = "硬链接被拒"
+        return "同路径/异写法被拒，不同文件放行，%s" % hardlink_note
+
+
+def t_escape_filter_path():
+    """滤镜路径转义：Windows 盘符冒号与 [ ] , ; 必须被转义（字幕烧录崩的真实原因）。
+
+    以前靠"cd 到字幕目录 + 只写文件名"绕，文件名带这些字符时照样被拆坏。
+    """
+    cases = [
+        ("D:/a/b.ass", "D\\:/a/b.ass"),
+        ("C:/x[y],z;w.ass", "C\\:/x\\[y\\]\\,z\\;w.ass"),
+        ("//server/share/a b.ass", "//server/share/a b.ass"),
+    ]
+    for raw, want in cases:
+        got = K.escape_filter_path(raw)
+        assert got == want, "转义不符：%r -> %r（期望 %r）" % (raw, got, want)
+    quote_name = "D:/a/it's.ass"
+    got = K.escape_filter_path(quote_name)
+    assert "\\'" in got, "单引号必须转义（否则滤镜串提前闭合）：%r" % got
+    # 反斜杠只允许作为转义前缀出现：去掉所有合法转义后不该再有反斜杠。
+    stripped = got
+    for ch in K._FILTER_ESCAPE_CHARS:
+        stripped = stripped.replace("\\" + ch, "")
+    assert "\\" not in stripped, "出现了多余的反斜杠：%r" % got
+    return "%d 组转义 + 单引号" % len(cases)
+
+
+def t_deadline_total():
+    """Deadline：多步共享总时限，耗尽必须抛（"每步都没超时、整条链路超时"回归）。
+
+    _run 的 timeout 是每次调用的上限；Deadline 把一串调用当整体夹住。
+    """
+    import time as _t
+    dl = K.Deadline(0.2, "自检用")
+    assert dl.remaining() > 0, "新建的 Deadline 剩余时间应 > 0"
+    assert not dl.expired(), "新建的 Deadline 不应已耗尽"
+    _t.sleep(0.25)
+    assert dl.expired(), "睡过时限后必须 expired"
+    raised = False
+    try:
+        dl.check()
+    except RuntimeError as e:
+        raised = "总时限" in str(e)
+    assert raised, "check() 在耗尽时必须抛 RuntimeError 且说明总时限"
+    # 正常路径：极短任务不应误伤
+    with K.Deadline(30, "自检正常路径") as dl2:
+        assert not dl2.expired()
+        p = K._run([K.FFMPEG, "-version"])
+        assert getattr(p, "returncode", 1) == 0, "短命令在总时限内应正常执行"
+    assert K._DEADLINE_STACK == [], "退出 with 后栈必须清空（否则会污染后续调用）"
+    return "耗尽抛错 / 正常不误伤 / 退出清栈"
+
+
+def t_negative_paths():
+    """负路径断言：坏输入必须**失败**，不许"看起来跑完了"。
+
+    为什么单独钉：正例全绿最容易掩盖"错误输入也被放行"。本仓库最贵的事故都是
+    "没执行 = 通过"（没有 error 不等于真的查过）。这里覆盖三条最常见的外部失败面：
+      ① 坏 film.json（结构非法）→ filmcheck 必须退 1，不能退 0；
+      ② 缺/坏 ffmpeg + FILMKIT_FFMPEG_STRICT=1 → 必须 fail-closed，不许退化成 "ffmpeg" 继续跑；
+      ③ 探测坏媒体 → probe_checked 必须抛（probe 的宽容版保留给显示用）。
+    """
+    import filmcheck as FC
+    work = tempfile.mkdtemp(prefix="vs-neg-")
+    # ① 结构性坏剧本：lines 不是列表（契约层必须 error）
+    bad = os.path.join(work, "bad.json")
+    with open(bad, "w", encoding="utf-8") as fh:
+        json.dump({"title": "t", "lines": "not-a-list"}, fh, ensure_ascii=False)
+    rc = FC.main([bad, "--json"])
+    assert rc == 1, "坏 film.json 必须退 1（实际 %r）——退 0 等于把坏输入当合法" % rc
+    # ② 坏 ffmpeg + STRICT：必须 fail-closed（SystemExit），不许回落到裸 "ffmpeg" 继续跑。
+    # 端到端只能用"本机确实没有可解析的 ffmpeg"来验；开发机/CI 多数装了 ffmpeg（硬编码候选
+    # 兜底里就有），那时 STRICT 根本不会触发。所以这里先做**源码级**断言（承诺还在），
+    # 再在"确实一个候选都不可用"的环境里真跑一次。
+    src = "".join(open(os.path.join(HERE, "filmkit.py"), encoding="utf-8", errors="replace").readlines())
+    assert "_FFMPEG_STRICT_ENV" in src and "_FFMPEG_STRICT_HINT" in src, \
+        "fail-closed 的 STRICT 语义被删了（_FFMPEG_STRICT_ENV / _FFMPEG_STRICT_HINT 不在源码里）"
+    old_strict = os.environ.get("FILMKIT_FFMPEG_STRICT")
+    try:
+        os.environ["FILMKIT_FFMPEG_STRICT"] = "1"
+        K._FFMPEG_CACHE.clear()
+        K._FFPROBE_CACHE.clear()
+        try:
+            K._resolve_ffmpeg()
+        except SystemExit:
+            strict_note = "本机无可用 ffmpeg：STRICT 已真跑（SystemExit）"
+        else:
+            strict_note = "本机有可用 ffmpeg：STRICT 只做源码级断言"
+    finally:
+        if old_strict is None:
+            os.environ.pop("FILMKIT_FFMPEG_STRICT", None)
+        else:
+            os.environ["FILMKIT_FFMPEG_STRICT"] = old_strict
+        K._FFMPEG_CACHE.clear()
+        K._FFPROBE_CACHE.clear()
+    # ③ 坏媒体：probe_checked 必须抛（与 130 同口径，这里再钉一次"坏文件不静默"）
+    junk = os.path.join(work, "junk.mp4")
+    with open(junk, "wb") as fh:
+        fh.write(b"\x00" * 256)
+    raised = False
+    try:
+        K.probe_checked(junk, "负路径")
+    except RuntimeError:
+        raised = True
+    assert raised, "全零假媒体必须被 probe_checked 判为读取失败"
+    return "坏剧本退 1 / 坏媒体抛错 / " + strict_note
+
+
+def t_platform_spec():
+    """platforms.py：平台规格可复算、未知平台不回落、inferred 不冒充实测。
+
+    为什么钉：发错平台（横屏发抖音 / 竖屏发 B 站）在成片里完全看不出来，
+    只能靠这一层判。静默回落 generic 会让"发错平台"变成"通过了"。
+    """
+    import platforms as P
+    s = P.spec_for("douyin")
+    assert s["size"] == (1080, 1920) and s["aspect"] == "9:16", s
+    x0, y0, x1, y1 = P.safe_rect("douyin", 1080, 1920)
+    assert (x0, x1, y0, y1) == (0, 1080, 288, 1632), (x0, y0, x1, y1)
+    x0, y0, x1, y1 = P.safe_rect("douyin", 720, 1280)
+    assert (y0, y1) == (192, 1088), "安全区必须按画布重算，不能抄 1080p 像素：%r" % ((y0, y1),)
+    assert P.detect_platform("做条抖音竖屏") == "douyin"
+    assert P.detect_platform("随便剪一下") is None
+    raised = False
+    try:
+        P.spec_for("weibo")
+    except ValueError:
+        raised = True
+    assert raised, "未知平台必须抛 ValueError（静默回落 generic = 发错平台也算通过）"
+    bad = P.check_delivery("douyin", width=1920, height=1080, duration_s=30)
+    assert not bad["ok"], "横屏发抖音必须 fail"
+    good = P.check_delivery("douyin", width=1080, height=1920, duration_s=60)
+    assert good["ok"], good
+    lines = P.summary_lines()
+    assert any("inferred" in ln for ln in lines), "inferred 必须在 --list 里被标出来"
+    assert any("⚠️" in ln for ln in lines), "inferred 行必须带 ⚠️（声明与实测分离）"
+    return "规格复算 / 未知抛错 / 画幅判定 / inferred 标注"
+
+
+def t_sublint_readability():
+    """sublint.py：字幕可读性四条阈值 + 拆句不丢字。
+
+    为什么钉：qatext 只查"字压字"，G7 只数条数，"这一条 16 字只有 0.9 秒"
+    两处门禁都查不到，成片里人根本来不及读。
+    """
+    import sublint as S
+    rows = S.lint_cues([dict(index=1, start=0.0, end=0.9, text="一" * 16)])
+    assert any(r["code"] == "cps_too_high" for r in rows), rows
+    rows = S.lint_cues([dict(index=1, start=0.0, end=3.0, text="二" * 20)])
+    assert any(r["code"] == "line_too_long" for r in rows), rows
+    rows = S.lint_cues([dict(index=1, start=0.0, end=0.4, text="短")])
+    assert any(r["code"] == "too_short" for r in rows), rows
+    assert not S.lint_cues([dict(index=1, start=0.0, end=2.0, text="这是一条正常字幕")])
+    long_text = "这是一个比较长的句子，用来验证拆句之后绝对不会丢字。" * 2
+    pieces = S.split_text(long_text, max_chars=10)
+    assert len(pieces) >= 3, pieces
+    assert S._strip_punct("".join(pieces)) == S._strip_punct(long_text), "拆句丢字了"
+    cues = S.parse_srt("1\n00:00:01,000 --> 00:00:03,500\n第一句\n\n2\n00:00:04,000 --> 00:00:06,000\n第二句\n")
+    assert len(cues) == 2 and cues[1]["end"] == 6.0, cues
+    raised = False
+    try:
+        S.parse_srt("1\nnot-a-time\n正文\n")
+    except ValueError as e:
+        raised = "第 1 块" in str(e)
+    assert raised, "坏 SRT 块必须抛错并指出第几块（跳过 = 少一条但没人知道）"
+    got = S.weighted_cues("短句。这是一个明显更长的第二句，字数多很多。", 0.0, 6.0, max_chars=8)
+    assert len(got) >= 2 and abs(got[-1]["end"] - 6.0) < 1e-6, got
+    return "CPS/行宽/时长三条阈值 + 拆句不丢字 + 坏块报错"
+
+
+def t_review_recompute():
+    """reviewscore.py + issueledger.py：评审结论复算、问题不可丢弃。
+
+    为什么钉：R1 独立评审过去是"模型自己给分数/结论就直接当真"。权重与通过线
+    必须由程序复算，自填值与复算值不符就必须报出来。问题级台账则堵"上一轮 CRITICAL
+    这轮没提就消失"的漏洞（闸级签核看得见问题，但看不见问题的生命周期）。
+    """
+    import issueledger as IL
+    import reviewscore as RS
+    dims = dict((d, dict(score=90, evidence="看过了")) for d in RS.DIMENSION_IDS)
+    res = RS.evaluate(dict(dimensions=dims, issues=[],
+                           claimed=dict(weighted_score=90.0, passed=True,
+                                        blocking_issue_count=0, delivery_allowed=True)))
+    assert res["passed"] and res["weighted_score"] == 90.0, res.get("errors") or res
+    # 缺一维：不拉低分母（缺失既不惩罚也不假装评估过）
+    dims2 = dict((d, dict(score=90, evidence="x")) for d in RS.DIMENSION_IDS if d != "subtitle")
+    res2 = RS.evaluate(dict(dimensions=dims2, issues=[], claimed={}))
+    assert res2["weighted_score"] == 90.0, "缺维度不应拉低总分：%r" % (res2["weighted_score"],)
+    # 自填分数与复算不符：必须报 mismatch 且不放行
+    res3 = RS.evaluate(dict(dimensions=dims, issues=[],
+                            claimed=dict(weighted_score=99.0, passed=True,
+                                         blocking_issue_count=0, delivery_allowed=True)))
+    assert "REVIEW_SCORE_MISMATCH" in (res3.get("mismatches") or []), res3.get("mismatches")
+    assert not res3["passed"], "自证不一致的报告不许放行"
+    # 阻断问题未 VERIFIED：不放行
+    res4 = RS.evaluate(dict(dimensions=dims,
+                            issues=[dict(id="X", severity="CRITICAL", status="OPEN",
+                                         dimension="story", evidence="坏了")],
+                            claimed={}))
+    assert not res4["passed"] and res4.get("blocking"), res4
+    # 问题台账：上轮 CRITICAL 本轮没提 -> 违规
+    prev = dict(version=1, issues=[dict(id="C1", severity="CRITICAL", status="OPEN",
+                                       owner_stage="script", revision=1,
+                                       opened_round=1, last_seen_round=1,
+                                       evidence="台词超时", closed_by="")])
+    out = IL.carry_forward(prev, [], 2, {"script": 1})
+    assert not out["ok"], "上轮 CRITICAL 本轮消失必须违规"
+    assert any("UNRESOLVED_ISSUE_OMITTED" in v for v in out["violations"]), out["violations"]
+    return "评分复算 / 自证不一致 / 阻断不放行 / 问题不可丢弃"
+
+
+def t_guards_and_locks():
+    """fsguard / lockfile / jianying_check：输出守卫、跨进程锁、剪映草稿结构。
+
+    为什么钉：这三样都是"出错时不报错、事后才发现"的部位——输出覆盖源文件会让成片变 0 字节
+    但返回码 0；两窗口同跑会互相覆盖分块；剪映草稿结构坏了要到用户双击才暴露。
+    """
+    import fsguard as FG
+    import jianying_check as JC
+    import lockfile as LK
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "src.mp4")
+        open(src, "wb").write(b"x" * 32)
+        raised = False
+        try:
+            FG.guard_output(src, src)
+        except RuntimeError:
+            raised = True
+        assert raised, "输出 == 源 必须被 fsguard 拒绝"
+        out = os.path.join(d, "out.mp4")
+        assert FG.guard_output(out, src) == out
+        work = os.path.join(d, "work")
+        os.makedirs(os.path.join(work, "segments"))
+        inside = os.path.join(work, "segments", "a.mp4")
+        open(inside, "wb").write(b"y")
+        assert FG.guard_remove(inside, roots=[work])["ok"]
+        outside = os.path.join(d, "user.mp4")
+        open(outside, "wb").write(b"z")
+        assert not FG.guard_remove(outside, roots=[work])["ok"], "根目录外必须拒绝删除"
+        assert not FG.guard_remove(work, roots=[work])["ok"], "根目录本身必须拒绝"
+        lock = os.path.join(work, ".lock")
+        tok = LK.acquire(lock)
+        assert tok, "第一次抢锁应成功"
+        assert LK.acquire(lock) is None, "活着的锁必须抢不到"
+        assert not LK.release(lock, "bad"), "token 不符不许删锁"
+        assert LK.release(lock, tok), "自己的锁应能释放"
+        assert not os.path.exists(lock)
+    doc = dict(duration=3_000_000, version=360000, canvas_config={"width": 1080, "height": 1920},
+               materials={"videos": [{"id": "M1", "path": "$MEDIA_DIR/a.mp4"}]},
+               tracks=[{"type": "video", "segments": [
+                   dict(material_id="M1", target_timerange={"start": 0, "duration": 3_000_000})]}])
+    assert JC.check_draft(doc)["ok"], JC.check_draft(doc)["errors"]
+    bad = dict(doc)
+    bad["duration"] = 3.0
+    assert not JC.check_draft(bad)["ok"], "浮点 duration 必须被抓（剪映要整数微秒）"
+    return "输出守卫 / 删除三条件 / 跨进程锁 / 剪映草稿结构"
+
+
 CASES = [
 
     ("1  TTS 缓存校验文本", t_cache_key),
@@ -5450,6 +5877,15 @@ CASES = [
     ("127 precheck.py Tier 0 静态预检（拦错 / 放行 / 没查如实说）", t_precheck_tier0),
     ("128 statement 容量单一真源（scenes ↔ filmcheck ↔ precheck）", t_statement_cap_single_source),
     ("129 make.py 透传白名单（路径不被吞）与 seal.py 冻结复验", t_make_passthrough_and_seal),
+    ("130 probe_checked 三态（坏文件必须抛错）", t_probe_checked_tristate),
+    ("131 输出不许覆盖源文件（guard_output）", t_guard_output_vs_source),
+    ("132 滤镜路径转义（盘符冒号 / 方括号 / 引号）", t_escape_filter_path),
+    ("133 多步共享总时限（Deadline）", t_deadline_total),
+    ("134 负路径必须失败（坏剧本/坏 ffmpeg/坏媒体）", t_negative_paths),
+    ("135 平台交付规格（画幅/安全区/inferred 标注）", t_platform_spec),
+    ("136 字幕可读性（行宽/CPS/时长/拆句不丢字）", t_sublint_readability),
+    ("137 评审复算与问题台账（不许自证通过）", t_review_recompute),
+    ("138 输出守卫 / 跨进程锁 / 剪映草稿结构", t_guards_and_locks),
 ]
 
 

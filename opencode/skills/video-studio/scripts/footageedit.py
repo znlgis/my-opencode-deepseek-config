@@ -31,6 +31,11 @@ SR = 48000
 DEFAULT_LEAD = 0.35
 DEFAULT_TAIL = 0.55
 
+# 每条字幕（按 ASS Style）最多允许几行。写入端 write_ass 折行、门禁 F9 判行数
+# 都必须用这两个数：以前写入端 Note 折 3 行、门禁一律 <=2 行，多来源版权说明
+# （≥164 字）必然折成 3 行，于是**合法的出处卡**每次都被 F9 判 fail（假红）。
+MAX_LINES_BY_STYLE = {"Main": 2, "Note": 3}
+
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
@@ -62,7 +67,11 @@ def build_timeline(footage, tts_rows):
         start = t
         t += dur + hold + tail
         end = start + dur
-        rows.append({"id": lid, "text": str(ln["text"]), "dur": round(dur, 3),
+        # sub（上屏字幕）必须跟着时间轴走：write_ass 只读 timeline 行，行里没有 sub
+        # 就退回 text（整句朗读原文），contract 里写的字幕被静默忽略。
+        rows.append({"id": lid, "text": str(ln["text"]),
+                     "sub": str(ln.get("sub") or ""),
+                     "dur": round(dur, 3),
                      "start": round(start, 3), "end": round(end, 3),
                      "hold": round(hold, 3),
                      "shot_start": round(start - lead, 3),
@@ -220,6 +229,23 @@ def cut_shots(footage, edl, work, *, crf=16, preset="veryfast"):
                                 if streams else True)
         return audio_cache[key]
 
+    src_info = {}
+
+    def _src_info(path):
+        """源体检（只探一次）：旋转角与显示宽高是切镜几何的唯一依据。
+
+        竖拍素材容器里是 1920x1080 + rotation 90，显示是 1080x1920。crop 写在显示空间，
+        与容器宽高比对就会"看着只裁了点边"却让 ffmpeg 直接 rc=-22（Invalid too big）。
+        探测失败不在这里炸：让下面的 ffmpeg 报错，但报错文案会区分几何与素材太短。
+        """
+        key = str(path)
+        if key not in src_info:
+            try:
+                src_info[key] = footagekit.probe_file(path)
+            except SystemExit:
+                src_info[key] = {}
+        return src_info[key]
+
     out = []
     cum = 0.0
     for i, s in enumerate(edl["shots"]):
@@ -235,30 +261,61 @@ def cut_shots(footage, edl, work, *, crf=16, preset="veryfast"):
         n = max(1, f1 - f0)                      # 本镜帧数（累计差，不是单段四舍五入）
         span = n / fps                           # 与画面严格等长的秒数
         still = src.suffix.lower() in footagekit.IMAGE_EXT
-        log("  [cut] %02d %-8s %-24s at=%7.2f len=%.2f (%d 帧)" %
-            (i, s["id"], src.name, s["at"], span, n))
         # 图片源只有一帧：不加 -loop 1 时 -frames:v n 也只输出 1 帧（实测 0.033s），
         # 成片会拼成一堆 1 帧碎片、assemble 的等长校验直接拒片。静帧按 -loop 1 铺满本镜。
         lead = ["-loop", "1"] if still else []
         # 静帧才加运动：视频源自带运动，再叠 zoompan 是画蛇添足且会重采样两遍
         tr = footagekit.treatment_for(footage, srcs[s["source"]])
-        ck = (s["source"], n if still else 0)
+        info = {} if still else _src_info(src)
+        rotation = int(info.get("rotation") or 0) % 360
+        disp_w = int(info.get("display_width") or info.get("width") or 0)
+        disp_h = int(info.get("display_height") or info.get("height") or 0)
+        # 几何预检：crop 是显示空间坐标，尺寸超过帧会让 ffmpeg 在滤镜里 rc=-22。
+        # 判据与 ffmpeg 实测行为对齐（960x412 帧上 crop=960:412:0:44 仍 rc=0、
+        # crop=960:413:0:44 才 rc=-22）：**只有 w/h 超过帧尺寸才算几何错误**，
+        # 偏移越界由 ffmpeg 自己截断，不在这里误杀（基线自检里就有 379px@y=44 这种
+        # "底边溢出但尺寸合法"的 crop）。旧报错写死"素材比镜头短"，把人引到 EDL 的
+        # at/len 上反复调参——这才是这次要分开的两类失败。
+        crop_box = footagekit.parse_crop(tr)
+        if crop_box and disp_w and disp_h:
+            cw, chh, cx, cy = crop_box
+            if cw < 2 or chh < 2 or cw > disp_w or chh > disp_h:
+                raise SystemExit(
+                    "[cut] 第 %02d 镜（%s）crop=%d:%d:%d:%d 的尺寸超出素材显示尺寸 %dx%d —— "
+                    "这是**几何错误**，与素材长短无关。\n"
+                    "  源 %s 旋转=%d°，容器宽高 %sx%s（显示宽高 %sx%s）。"
+                    "crop/字幕带/水印框都按显示空间写：\n"
+                    "  要么把 crop 缩到 %dx%d 以内，要么给该源单独写 sources[].treatment.crop。"
+                    % (i, s["id"], cw, chh, cx, cy, disp_w, disp_h, src.name, rotation,
+                       info.get("width"), info.get("height"), disp_w, disp_h,
+                       disp_w, disp_h))
+        log("  [cut] %02d %-8s %-24s at=%7.2f len=%.2f (%d 帧)%s" %
+            (i, s["id"], src.name, s["at"], span, n,
+             ("  旋转=%d° 显示=%dx%d" % (rotation, disp_w, disp_h)) if rotation else ""))
+        ck = (s["source"], n if still else 0, rotation)
         if ck not in vf_cache:
             vf_cache[ck] = footagekit.build_treatment_filter(
                 tr, video_cfg, motion=tr.get("motion") if still else None,
-                frames=n if still else None)
+                frames=n if still else None, src_rotation=rotation)
         vf = vf_cache[ck]
-        p = _run([filmkit.FFMPEG, "-v", "error", "-y"] + lead + [
+        # -noautorotate 只加给旋转过的视频源：转正改由滤镜链的 transpose 显式完成，
+        # 否则 ffmpeg 自动转一次 + 滤镜再转一次 = 转两遍（180° 素材正好转回原样）。
+        # 静帧不加：图片的 EXIF 旋转靠 ffmpeg 默认行为，关了反而会倒。
+        rot_args = ["-noautorotate"] if (rotation and not still) else []
+        p = _run([filmkit.FFMPEG, "-v", "error", "-y"] + lead + rot_args + [
             "-ss", "%.3f" % s["at"], "-i", str(src), "-frames:v", str(n),
             "-r", "%g" % fps, "-vf", vf, "-an",
             "-c:v", "libx264", "-crf", str(crf), "-preset", preset,
             "-pix_fmt", "yuv420p", str(dst)])
         if p.returncode != 0 or not dst.exists():
-            raise SystemExit("[cut] 第 %02d 镜（%s）切镜失败（ffmpeg exit=%d）：\n%s\n"
-                             "  常见原因：素材比镜头短（at=%.2fs + len=%.2fs 超出源可用画面）"
-                             % (i, s["id"], p.returncode,
-                                (p.stderr or b"").decode("utf-8", "replace").strip()[-600:],
-                                s["at"], span))
+            err_tail = (p.stderr or b"").decode("utf-8", "replace").strip()[-600:]
+            hint = ("  先看 stderr 里的 [Parsed_*] / Invalid 一行：crop/scale 与素材显示尺寸"
+                    "%dx%d 不符属于**几何错误**（改 treatment 或 sources[].treatment）；"
+                    "只有没有任何滤镜报错、仅是帧数不足时，才是素材比镜头短"
+                    "（at=%.2fs + len=%.2fs 超出源可用画面）。"
+                    % (disp_w, disp_h, s["at"], span))
+            raise SystemExit("[cut] 第 %02d 镜（%s）切镜失败（ffmpeg exit=%d）：\n%s\n%s"
+                             % (i, s["id"], p.returncode, err_tail, hint))
         # 源素材比镜头短时 ffmpeg 会"成功"但只给几帧：必须自己量一遍，
         # 否则音画从这一镜起累积错位，最后在 assemble 里被含糊地报成"音视频不一致"。
         try:
@@ -484,7 +541,9 @@ def write_ass(timeline, footage, path):
     三条硬约束（每一条都来自真实返工）：
       1. 换行用单反斜杠 + N（ASS 规范），ASS 头是 WrapStyle:2，不显式断行就会横穿画面；
       2. 每行像素宽必须 <= 安全宽——判据与门禁（F9）用同一把尺子（filmkit.text_w）；
-      3. 每条字幕最多两行；ASS 的 Style 只有一个字号，所以只能**全局选一个字号**，
+      3. 行数按 Style 分：Main 最多 2 行、Note（出处卡）最多 3 行——与 F9 共用
+         MAX_LINES_BY_STYLE 常量（各写一份就会出现"写端 3 行、门禁 2 行"的假红）；
+         ASS 的 Style 只有一个字号，所以只能**全局选一个字号**，
          用该字号把所有句子重新折行，直到全部满足 1/2/3（逐句降字号会让 Style 对不上）。
     """
     video = footage.get("video") or {}
@@ -521,9 +580,16 @@ def write_ass(timeline, footage, path):
         return lines
 
     halfwidth = bool(sub.get("halfwidth_commas", True))
+    # 老 work/timeline.json（本次修复之前生成）没有 sub 键：按 id 回查 footage["lines"]，
+    # 否则"只重跑 assemble"的工程仍会拿整句原文上屏。回查不到才退回朗读文本。
+    lines_by_id = {}
+    for _ln in footage.get("lines") or []:
+        if isinstance(_ln, dict) and _ln.get("id") is not None:
+            lines_by_id[str(_ln.get("id"))] = _ln
     items = []
     for r in timeline["lines"]:
-        text = str(r.get("sub") or r["text"])
+        src_line = lines_by_id.get(str(r.get("id"))) or {}
+        text = str(r.get("sub") or src_line.get("sub") or r["text"])
         if halfwidth:
             text = text.replace(",", "，")
         items.append((r, text))
@@ -536,7 +602,7 @@ def write_ass(timeline, footage, path):
         trial = []
         ok = True
         for _r, text in items:
-            ls = _lines_at(text, gsize, 2)
+            ls = _lines_at(text, gsize, MAX_LINES_BY_STYLE["Main"])
             if ls is None:
                 ok = False
                 break
@@ -576,7 +642,7 @@ def write_ass(timeline, footage, path):
         nsize = int(note_size)
         clines = None
         while nsize >= 14:
-            ls = _lines_at(ct, nsize, 3)
+            ls = _lines_at(ct, nsize, MAX_LINES_BY_STYLE["Note"])
             if ls is not None:
                 clines = ls
                 note_size = nsize
@@ -622,12 +688,14 @@ def write_ass(timeline, footage, path):
     return {"path": str(path), "lines": len(ev)}
 
 def ass_filter(path):
-    """ASS 滤镜参数：用相对文件名（配合 cwd）。
+    """ASS 滤镜参数：转义后的**绝对路径**（不再依赖 cwd）。
 
-    Windows 上写绝对路径会撞盘符冒号：ass=filename='D:/a/b.ass' 直接解析失败
-    （报 No option name near '/a/b.ass'）。所以 assemble 会 cd 到 ass 目录再引用文件名。
+    以前用"cd 到 ass 目录 + 只写文件名"绕 Windows 盘符冒号，但这只在文件名不含
+    [ ] , ; ' 时成立——文件名带这些字符时滤镜串照样被拆坏（素材从网上下载时很常见）。
+    现在统一走 filmkit.escape_filter_path()：反斜杠归一 + 特殊字符前置反斜杠 + 单引号包裹，
+    绝对路径也能安全进滤镜串；assemble 仍保留 cwd（对同名相对资源无害）。
     """
-    return "ass=filename='%s'" % Path(path).name
+    return "ass=filename='%s'" % filmkit.escape_filter_path(Path(path).resolve())
 
 
 # ============================================================================
@@ -692,6 +760,16 @@ def assemble(footage, work, out_path, *, ass_path=None, crf=19, preset="medium")
                          % (vd, ad, abs(vd - ad)))
     out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # 输出不许覆盖源：素材线同样是"同目录同名前缀"的高危区（silent.mp4 / mix.wav / film.mp4）。
+    filmkit.guard_output(str(out_path), str(silent), str(mix))
+    # 整段合成共享一个总时限：两遍 loudnorm + 时长探测 + 编码，每步单看都远小于单步上限。
+    with filmkit.Deadline(filmkit._RUN_TIMEOUT_S, "素材线成片合成（loudnorm + 探测 + 编码）"):
+        return _assemble_encode(footage, silent, mix, out_path, ass_path, vd,
+                                crf=crf, preset=preset)
+
+
+def _assemble_encode(footage, silent, mix, out_path, ass_path, vd, *, crf, preset):
+    """assemble 的编码主体（由 assemble 在 Deadline 内调用）。"""
     af = filmkit.loudnorm_two_pass(str(mix), target_i=-16.0, target_tp=-2.2) or ""
     cmd = [filmkit.FFMPEG, "-v", "error", "-y", "-i", str(silent), "-i", str(mix)]
     if ass_path:
