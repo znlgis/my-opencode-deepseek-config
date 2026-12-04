@@ -20,7 +20,17 @@ codemap can replace dozens of exploratory globs and reads across a session.
 
 ### Step 1: Build the raw tree
 
-Use the appropriate file listing for the platform:
+Use the `glob` tool first — it needs no shell permission, so read-only agents
+(e.g. `explore`) can run it:
+
+- `glob("**/*")` for a full walk, then keep the first three path segments and
+  drop noise (`node_modules`, `.git`, `dist`, `build`, `.next`, `coverage`,
+  `__pycache__`, `.venv`).
+- For a large repo, enumerate depth 2/3 with `glob("*")`, `glob("*/*")`,
+  `glob("*/*/*")` instead of walking everything.
+
+When the active agent's shell allowlist permits it, a depth-limited
+`Get-ChildItem`/`find` produces the same tree more compactly:
 
 ```bash
 # Windows (PowerShell)

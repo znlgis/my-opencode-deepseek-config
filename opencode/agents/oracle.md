@@ -22,7 +22,6 @@ permissions:
   - { action: shell, resource: "gh api*", effect: allow }
   - { action: skill, resource: "*", effect: deny }
   - { action: skill, resource: reflect, effect: allow }
-  - { action: skill, resource: simplify, effect: allow }
   - { action: skill, resource: diagnosing-bugs, effect: allow }
 ---
 

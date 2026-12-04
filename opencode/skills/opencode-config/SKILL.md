@@ -113,7 +113,7 @@ Only these keys are native. **A key outside this list is never itself a fatal st
 | `color` | "#RRGGBB" |
 | `hidden` | optional: hide from @-menu |
 | `disabled` | optional: remove the agent |
-| `permissions` | optional ordered ARRAY `[{action, resource, effect}]`; read-only agents (`oracle`, `reviewer`, `explore`, `librarian`) set `{action: edit, resource: "*", effect: deny}` + a read-only `shell` allowlist. `explore` is the one exception: it additionally allows `edit` on `*.opencode/codemap.md` (the leading `*` also matches the bare `.opencode/codemap.md` at the project root) |
+| `permissions` | optional ordered ARRAY `[{action, resource, effect}]`; read-only agents (`oracle`, `reviewer`, `explore`, `librarian`) set `{action: edit, resource: "*", effect: deny}` + a read-only `shell` allowlist. `explore` is the one exception: it additionally allows `edit` on `.opencode/codemap.md`, its codemap cache (an exact location-relative path; no leading wildcard is needed) |
 | `request` | optional `{headers, body}` overlay — **no `settings`**, so no provider setting can live here |
 | `system` | supported but not used here (the prompt body *is* the system prompt) |
 
@@ -156,7 +156,7 @@ Only these keys are native. **A key outside this list is never itself a fatal st
 ## Permissions (`opencode.jsonc` → `permissions`)
 - Both the root config and agent frontmatter write the native ordered array of `{action, resource, effect}`; they resolve with last-match-wins semantics.
 - Default-ask, not default-allow: `evaluate` is last-match-wins (`findLast`), so the `"*"` `ask` catch-all MUST be the FIRST rule — every later specific rule then overrides it, and any unmatched destructive variant still falls through to a human. `shell` shares that `ask` fallback, so unmatched commands always go to manual approval. Never append a catch-all — a trailing one silently shadows every rule above it.
-- `deny` `.env*` reads (except `.env.example`); deny private keys and credential files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `.npmrc`, `.pypirc`); `ask` on destructive shell (`rm -rf`, `git push -f`, `git reset --hard`, PowerShell/cmd equivalents) and `external_directory`. Cover shell variants (Unix + Windows) so guards can't be bypassed.
+- `deny` `.env*` reads (except `.env.example`); deny private keys and credential files (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_*`, `.ssh/id_*`, `*.npmrc`, `*.pypirc`, `*.git-credentials`, `*.netrc`); `ask` on destructive shell (`rm -rf`, `git push -f`, `git reset --hard`, PowerShell/cmd equivalents) and `external_directory`. Cover shell variants (Unix + Windows) so guards can't be bypassed. `read` rules govern the read tool only — allowed shell commands such as `rg` are a separate action and not a sandbox.
 - v2.4.0's built-in browser tool set (read/drive signed-in pages) is denied globally with `{action: "browser", resource: "*", effect: "deny"}`. The desktop browser pane remains usable manually; add a per-agent allow only for a task that genuinely needs agent browsing, and remember the validator now treats `browser` as an overlap action.
 
 ## Verification (desktop v2)
@@ -174,4 +174,4 @@ Only these keys are native. **A key outside this list is never itself a fatal st
 1. Re-read every changed file end-to-end.
 2. Run `node scripts/validate-jsonc.js`.
 3. Keep `README.md` and `README.en-US.md` in sync — same section order and counts, both CRLF.
-4. Confirm no third model. `validate-jsonc.js` now enforces the key whitelist for both the JSONC config and every `opencode/agents/*.md` frontmatter (unknown, v1 legacy, or convention-only keys fail). Note the lint is deliberately stricter than runtime: at runtime an unknown key in a file that also has a v2-only key is only warning-logged and dropped, while the lint rejects it — do not read a lint pass as proof the file was parsed natively, and do not loosen the lint to match the drop behavior.
+4. Confirm no third model. `validate-jsonc.js` enforces the key whitelist for the JSONC config and every `opencode/agents/*.md` frontmatter, requires every effort variant to restate `body.thinking.type: "enabled"`, resolves agent `model` references and command/`default_agent` agent names, checks skill allows against the local + wired-superpowers roster, and compares README heading levels. Note the lint is deliberately stricter than runtime: at runtime an unknown key in a file that also has a v2-only key is only warning-logged and dropped, while the lint rejects it — do not read a lint pass as proof the file was parsed natively, and do not loosen the lint to match the drop behavior.

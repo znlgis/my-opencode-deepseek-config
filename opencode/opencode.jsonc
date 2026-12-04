@@ -22,10 +22,11 @@
     "lsp": true,
     "formatter": true,
     // Nesting cap = the deepest chain the agent graph actually uses:
-    // orchestrator → light-orchestrator → oracle (2 spawn levels). Every other
-    // subagent is denied `task`, so a third level is dead headroom that only
-    // enables accidental token amplification. `experimental.subagent_depth` is
-    // the v2 key; the v1 top-level spelling is dropped and not written.
+    // orchestrator → light-orchestrator → oracle (2 spawn levels). The other
+    // file-based subagents carry a `subagent:* deny` rule, so a third level is
+    // dead headroom that only enables accidental token amplification.
+    // `experimental.subagent_depth` is the v2 key; the v1 top-level spelling
+    // is dropped and not written.
     "experimental": {
         "subagent_depth": 2
     },
@@ -52,14 +53,23 @@
         { "action": "read", "resource": "*.envrc", "effect": "deny" },
         { "action": "read", "resource": "*.env.example", "effect": "allow" },
         // Private keys and credential files are never needed by an agent; deny
-        // them explicitly instead of relying on the `.env` patterns.
+        // them explicitly instead of relying on the `.env` patterns. `*`
+        // spans `/` here, so the starred names also cover nested copies;
+        // `id_*` / `.ssh/id_*` catch OpenSSH defaults (ed25519, ecdsa), not
+        // just id_rsa.
         { "action": "read", "resource": "*.pem", "effect": "deny" },
         { "action": "read", "resource": "*.key", "effect": "deny" },
         { "action": "read", "resource": "*.p12", "effect": "deny" },
         { "action": "read", "resource": "*.pfx", "effect": "deny" },
-        { "action": "read", "resource": "id_rsa*", "effect": "deny" },
-        { "action": "read", "resource": ".npmrc", "effect": "deny" },
-        { "action": "read", "resource": ".pypirc", "effect": "deny" },
+        { "action": "read", "resource": "id_*", "effect": "deny" },
+        { "action": "read", "resource": ".ssh/id_*", "effect": "deny" },
+        { "action": "read", "resource": "*.npmrc", "effect": "deny" },
+        { "action": "read", "resource": "*.pypirc", "effect": "deny" },
+        { "action": "read", "resource": "*.git-credentials", "effect": "deny" },
+        { "action": "read", "resource": "*.netrc", "effect": "deny" },
+        // These `read` rules govern the read tool. The allowed shell commands
+        // below are a separate action and are not a filesystem sandbox: an
+        // allowed `rg` can still read a file this list denies.
         // `edit` rules here only forbid writing secret files and env
         // templates (`*.env.*` also covers `.env.example`). Do NOT add a
         // global `edit *` allow (or any allow that relaxes a secret path):
@@ -80,9 +90,12 @@
         { "action": "edit", "resource": "*.key", "effect": "deny" },
         { "action": "edit", "resource": "*.p12", "effect": "deny" },
         { "action": "edit", "resource": "*.pfx", "effect": "deny" },
-        { "action": "edit", "resource": "id_rsa*", "effect": "deny" },
-        { "action": "edit", "resource": ".npmrc", "effect": "deny" },
-        { "action": "edit", "resource": ".pypirc", "effect": "deny" },
+        { "action": "edit", "resource": "id_*", "effect": "deny" },
+        { "action": "edit", "resource": ".ssh/id_*", "effect": "deny" },
+        { "action": "edit", "resource": "*.npmrc", "effect": "deny" },
+        { "action": "edit", "resource": "*.pypirc", "effect": "deny" },
+        { "action": "edit", "resource": "*.git-credentials", "effect": "deny" },
+        { "action": "edit", "resource": "*.netrc", "effect": "deny" },
         // `shell` resources are the full command text (shell/parse.ts), matched
         // as wildcard patterns — the trailing `*` in a rule is what makes it a
         // prefix grant (`git status*` covers `git status --short`). Matching is
@@ -101,10 +114,18 @@
         { "action": "shell", "resource": "git add -A*", "effect": "ask" },
         { "action": "shell", "resource": "git add --all*", "effect": "ask" },
         { "action": "shell", "resource": "git add .", "effect": "ask" },
+        // Same bulk form spelled with a path (`./`) or an explicit pathspec
+        // (`-- .`); both fall through `git add *` otherwise.
+        { "action": "shell", "resource": "git add ./", "effect": "ask" },
+        { "action": "shell", "resource": "git add -- .", "effect": "ask" },
+        { "action": "shell", "resource": "git add --update*", "effect": "ask" },
         { "action": "shell", "resource": "git add -u*", "effect": "ask" },
         { "action": "shell", "resource": "git commit*", "effect": "allow" },
         { "action": "shell", "resource": "git commit --amend*", "effect": "ask" },
+        // `-n` is the short `--no-verify`; `-an` is the common combined form.
         { "action": "shell", "resource": "git commit --no-verify*", "effect": "ask" },
+        { "action": "shell", "resource": "git commit -n*", "effect": "ask" },
+        { "action": "shell", "resource": "git commit -an*", "effect": "ask" },
         { "action": "shell", "resource": "node scripts/*", "effect": "allow" },
         { "action": "shell", "resource": "npm run *", "effect": "allow" },
         { "action": "shell", "resource": "npm test*", "effect": "allow" },
@@ -277,13 +298,14 @@
         }
     },
     // Built-in agents (no .md file). `model` here binds only three surfaces
-    // (verified against v2.0.27 + live runs; source re-checked on v2.2.6
-    // 2026-11-09): subagent/child sessions — incl.
-    // `general` (the superpowers Task dispatch target) and `/` commands bound
-    // to subagent-mode agents — the title/summary/compaction one-shots, and
-    // the desktop composer's per-agent default for new sessions (build/plan
-    // -> flash). The main `opencode run` session ignores it: `-m` > stored
-    // session model > root `model` (flash), so pick a tier there with
+    // (re-checked against the v2.4.4 source on 2026-12-04): subagent/child
+    // sessions — incl. `general` (the superpowers subagent dispatch target)
+    // and `/` commands bound to subagent-mode agents — the
+    // title/summary/compaction one-shots, and the desktop composer's per-agent
+    // default for new sessions (build/plan -> flash). The main `opencode run`
+    // session does not use these inline overrides: it resolves `-m` > stored
+    // session model > the selected agent's own `model` (default `orchestrator`
+    // = flash) > root `model` fallback, so pick a tier with
     // `-m deepseek/deepseek-flash#high`. Thinking is controlled at the
     // provider layer (default off, variants on), so no per-agent temperature
     // or variant here. Heavy work escalates to deep-worker (flash#high).
@@ -309,8 +331,8 @@
         // skill roster too: their regular flow needs no skill, and the roster
         // costs per-turn tokens. `plan` keeps its built-in edit sandbox (edit
         // denied except the plan directory), so never add an edit rule for
-        // `plan`. `general` is superpowers' Task dispatch target and must see
-        // the skill roster, so it deliberately carries no `skill:* deny`.
+        // `plan`. `general` is superpowers' subagent dispatch target and must
+        // see the skill roster, so it deliberately carries no `skill:* deny`.
         "build": {
             "model": "deepseek/deepseek-flash",
             "permissions": [{ "action": "skill", "resource": "*", "effect": "deny" }]

@@ -17,7 +17,6 @@ permissions:
   - { action: subagent, resource: light-orchestrator, effect: allow }
   - { action: subagent, resource: vision, effect: allow }
   - { action: skill, resource: "*", effect: deny }
-  - { action: skill, resource: codemap, effect: allow }
   - { action: skill, resource: grilling, effect: allow }
 ---
 
@@ -102,7 +101,6 @@ Expensive paths — oracle deep tracing, full-tree codemap of a large repo — a
 - **Delegation contract.** Every delegation names the verification owner and the allowed write scope. After a subagent rejects, adjust scope or reassign — never retry the identical task on the same agent.
 - **One topic per subagent.** Never ask one subagent to research AND implement.
 - **Subagent results, not raw files.** The subagent's response is the API; consume it directly. Reference paths (`src/app.ts:42`), never paste file contents — subagents read what they need.
-- **Codemap before blind exploration.** Load the `codemap` skill for a structured overview before scattering `glob` calls.
 - **Collect context in a throwaway session, then execute fresh.** For context-heavy tasks, run a gathering session that emits a plan/artifact, then implement in a fresh session that reads only the artifact — small context, saves tokens (pi mode).
 - **Propagate verified ground-truth facts.** When a subagent (e.g. planner) establishes verified external-library semantics, include that verified summary in every subsequent delegation prompt (reviewer, deep-worker, re-reviewer) — prevents 3× redundant re-verification of the same source.
 - **Check implementer summary vs findings before re-review.** Before dispatching a re-review, diff the implementer's summary against each original finding to confirm complete coverage — catches partial fixes cheaply (flash off) and avoids a wasted `#max` re-review round.

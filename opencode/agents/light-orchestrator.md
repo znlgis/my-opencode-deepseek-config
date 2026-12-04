@@ -11,7 +11,6 @@ permissions:
   - { action: skill, resource: "*", effect: deny }
   - { action: skill, resource: handoff, effect: allow }
   - { action: skill, resource: simplify, effect: allow }
-  - { action: skill, resource: spec-workflow, effect: allow }
   - { action: skill, resource: code-review, effect: allow }
   - { action: skill, resource: gh-cli, effect: allow }
   - { action: skill, resource: verification-before-completion, effect: allow }

@@ -22,8 +22,10 @@ Fire independent detectors at once and collect candidates:
 - **Unused exports** — exported symbols never imported elsewhere.
 - **LSP references** — "find all references" returning only the definition.
 
-Delegate broad searches to `explore` subagents in parallel when the codebase is
-large; keep each search scoped to one question.
+When the codebase is large **and your agent can spawn subagents**, delegate
+broad searches to `explore` in parallel; otherwise (e.g. `deep-worker` and
+`solo` deny delegation) run the same searches inline with `glob`/`grep`/LSP.
+Keep each search scoped to one question.
 
 ## Phase 2: Verify each candidate (before deleting)
 

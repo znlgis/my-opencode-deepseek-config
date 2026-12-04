@@ -16,7 +16,8 @@ the stricter instruction. Routing tables and fallback chains live in
 4. **Run independent work in parallel.** Fire multiple independent reads,
    searches, and fetches in a single batch.
 5. **Respect role boundaries.** Read-only agents (`oracle`, `reviewer`,
-   `explore`, `librarian`) never modify files; they report findings as text.
+   `explore`, `librarian`) never modify source files; they report findings as
+   text. `explore` may write only `.opencode/codemap.md`, its codemap cache.
 6. **Don't create files unless asked.** Never proactively create documentation,
    README files, or any new file without explicit user request.
 7. **Right-size the thinking tier to the task.** Thinking off for routing,
@@ -88,8 +89,8 @@ the stricter instruction. Routing tables and fallback chains live in
 - **Size the scope first.** 2+ steps, multi-file, or architectural changes
   require `planner` first — never go straight to implementation.
 - **BACKGROUND FIRST.** Independent subtasks dispatch in parallel, in the
-  background. Since v2.3.0 every `task` delegation runs in the background: the
-  call returns a `sessionID` immediately and the child reports back to the
+  background. Since v2.3.0 every `subagent` delegation runs in the background:
+  the call returns a `sessionID` immediately and the child reports back to the
   parent when it goes idle. `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` is
   obsolete — there is no foreground-only path to fall back to.
 - **Delegate, don't do.** Delegate whenever delegation overhead is smaller than
@@ -231,7 +232,7 @@ Otherwise pick the best default, state the assumption you made, and proceed.
 Ask one question at a time, preferring multiple choice (see the `grilling`
 skill).
 
-If a requested approach will clearly cause problems or contradict established
+If a requested approach will cause problems or contradict established
 patterns, say so before executing:
 
 > I notice [observation]. This may cause [problem] because [reason].

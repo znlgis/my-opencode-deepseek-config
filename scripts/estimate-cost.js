@@ -123,14 +123,36 @@ function stripTrailingCommas(source) {
 
 function parseArgs(argv) {
   const args = { input: 200000, output: 30000, cacheRead: 150000, cacheWrite: 0 };
+  const flags = {
+    '--input': 'input',
+    '--output': 'output',
+    '--cache-read': 'cacheRead',
+    '--cache-write': 'cacheWrite',
+  };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    const val = Number(argv[i + 1]);
-    if (Number.isNaN(val)) continue;
-    if (flag === '--input') args.input = val;
-    else if (flag === '--output') args.output = val;
-    else if (flag === '--cache-read') args.cacheRead = val;
-    else if (flag === '--cache-write') args.cacheWrite = val;
+    // --config is consumed by main() before this parser runs.
+    if (flag === '--config') {
+      i++;
+      continue;
+    }
+    const key = flags[flag];
+    if (key === undefined) {
+      console.error(`Unknown argument: ${flag}`);
+      console.error(
+        'Usage: node estimate-cost.js [--config <path>] [--input N] [--output N] ' +
+        '[--cache-read N] [--cache-write N]'
+      );
+      process.exit(1);
+    }
+    const raw = argv[i + 1];
+    const val = Number(raw);
+    if (raw === undefined || raw === '' || !Number.isFinite(val) || val < 0) {
+      console.error(`Invalid value for ${flag}: ${raw === undefined ? '<missing>' : JSON.stringify(raw)}`);
+      process.exit(1);
+    }
+    args[key] = val;
+    i++;
   }
   return args;
 }

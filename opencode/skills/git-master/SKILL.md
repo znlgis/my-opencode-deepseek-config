@@ -16,6 +16,11 @@ Advanced Git patterns for when the basics aren't enough.
 - Cherry-picking or fixup workflows
 - Managing stacked branches or worktrees
 
+Agent shells are non-interactive: `git add -p` and `git rebase -i` open an
+editor or hunk prompt and hang. Use explicit paths/patch files instead, and
+set `GIT_SEQUENCE_EDITOR=:` (or `true`) when an interactive rebase todo list
+must be accepted as generated.
+
 ## Atomic commits
 
 One logical change per commit. Before committing, review with:

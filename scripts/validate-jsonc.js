@@ -5,16 +5,20 @@
  * Strips comments (preserving // inside strings) and trailing commas,
  * then validates as JSON. Usage: node validate-jsonc.js [files...]
  *
- * Three lint passes always run, even when explicit config paths are passed:
+ * Several lint passes always run, even when explicit config paths are passed:
  * opencode/agents/*.md may only carry v2-native top-level keys (a file with
  * none of the v2-only keys, permissions/request/system/disabled, is decoded as
  * a v1 agent, so a v1 spelling silently changes the parsed shape), agent-level
  * edit/shell/read/external_directory allows must not intersect a global deny
  * (they are appended after the global list and would re-open the denied path),
- * opencode/skills/<name>/SKILL.md must carry a name matching its directory plus
- * a known-key frontmatter block, and both READMEs must be CRLF-only: they are
- * mirrored paragraph-for-paragraph, so one normalized line makes every later
- * diff unreadable.
+ * every agent model reference must resolve to a configured provider/model
+ * (plus an existing variant when one is suffixed), every skill allow must name
+ * a local skill or a wired superpowers skill, commands/default_agent must name
+ * an existing agent, opencode/skills/<name>/SKILL.md must carry a name matching
+ * its directory plus a known-key frontmatter block, and both READMEs must be
+ * CRLF-only with aligned heading levels: they are mirrored
+ * paragraph-for-paragraph, so one normalized line makes every later diff
+ * unreadable.
  *
  * Config files additionally get a model-layer lint: a key under `settings` that
  * the openai-chat protocol does not implement is dropped without a diagnostic,
@@ -107,11 +111,26 @@ const SKILL_FRONTMATTER_KEYS = new Set([
   'name', 'description', 'license', 'allowed-tools', 'metadata',
 ]);
 
+// Built-in agents that exist without an agents/*.md file. Commands and
+// default_agent resolve against these plus the file-based and inline agents.
+const BUILTIN_AGENTS = new Set([
+  'build', 'plan', 'general', 'title', 'summary', 'compaction',
+]);
+
+// The superpowers skills this repo deliberately wires into agent allowlists
+// (AGENTS.md Plugins table). A skill allow outside this set and the local
+// skill directories is a typo or an unwired duplicate, so it fails the lint.
+const SUPERPOWERS_SKILLS = new Set([
+  'brainstorming', 'test-driven-development', 'verification-before-completion',
+  'writing-plans', 'executing-plans',
+]);
+
 // Repo root derived from __dirname, never from cwd: the script must find the
 // agent files no matter which directory it is invoked from.
 const REPO_ROOT = path.resolve(__dirname, '..');
 const AGENTS_DIR = path.join(REPO_ROOT, 'opencode', 'agents');
 const SKILLS_DIR = path.join(REPO_ROOT, 'opencode', 'skills');
+const DEFAULT_CONFIG_PATH = path.join(REPO_ROOT, 'opencode', 'opencode.jsonc');
 
 function stripJsonc(source) {
   const out = [];
@@ -124,21 +143,9 @@ function stripJsonc(source) {
     const ch = source[i];
     const next = source[i + 1];
 
-    if (escape) {
-      out.push(ch);
-      escape = false;
-      i++;
-      continue;
-    }
-
-    if (ch === '\\') {
-      out.push(ch);
-      escape = true;
-      i++;
-      continue;
-    }
-
-    // Block comment: /* ... */
+    // Block comment: /* ... */. Escape tracking applies only inside strings;
+    // a backslash here is plain comment text and must not omit the char after
+    // it from the output.
     if (inBlockComment) {
       if (ch === '*' && next === '/') {
         inBlockComment = false;
@@ -149,10 +156,12 @@ function stripJsonc(source) {
       continue;
     }
 
-    // String: preserve everything inside
+    // String: preserve everything inside, honoring backslash escapes.
     if (inString) {
       out.push(ch);
-      if (ch === '"') inString = false;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
       i++;
       continue;
     }
@@ -390,11 +399,28 @@ function checkModelLayers(parsed) {
       for (const variant of variants) {
         if (!isRecord(variant) || !isRecord(variant.settings)) continue;
         const effort = variant.settings.reasoningEffort;
-        if (effort === undefined || REASONING_EFFORTS.has(effort)) continue;
-        problems.push(
-          `${base}.variants[${typeof variant.id === 'string' ? variant.id : '?'}].settings.reasoningEffort ` +
-          `is ${JSON.stringify(effort)}; expected one of ${[...REASONING_EFFORTS].join('/')}`
-        );
+        if (effort === undefined) continue;
+        const id = typeof variant.id === 'string' ? variant.id : '?';
+        if (!REASONING_EFFORTS.has(effort)) {
+          problems.push(
+            `${base}.variants[${id}].settings.reasoningEffort ` +
+            `is ${JSON.stringify(effort)}; expected one of ${[...REASONING_EFFORTS].join('/')}`
+          );
+        }
+        // An effort variant is a THINKING variant. The model level disables
+        // thinking, and mergeOverlay deep-merges, so a variant that omits the
+        // toggle inherits `disabled` and silently runs the expensive tier
+        // with thinking off. Require the restated toggle.
+        const thinking = isRecord(variant.body) && isRecord(variant.body.thinking)
+          ? variant.body.thinking
+          : {};
+        if (thinking.type !== 'enabled') {
+          problems.push(
+            `${base}.variants[${id}] sets reasoningEffort but body.thinking.type ` +
+            `is ${JSON.stringify(thinking.type)}; an effort variant must set "enabled" ` +
+            '(the model-level "disabled" is inherited otherwise)'
+          );
+        }
       }
     }
   }
@@ -480,9 +506,10 @@ function validate(filePath) {
 }
 
 // Returns the list of problems found in one agent file; empty means valid.
-// globalDenies is required: a caller without it could not run the overlap
-// check, so a default here would let a new call point skip it silently.
-function checkAgentFrontmatter(absPath, globalDenies) {
+// `context` is required: { globalDenies, models, skills }. A caller without it
+// could not run the deny-overlap, model-reference, or skill-allow checks, so a
+// default here would let a new call point skip them silently.
+function checkAgentFrontmatter(absPath, context) {
   const blocks = fs.readFileSync(absPath, 'utf-8').replace(/^\uFEFF/, '').split(/\r?\n/);
 
   if (blocks[0].trim() !== '---') {
@@ -502,6 +529,8 @@ function checkAgentFrontmatter(absPath, globalDenies) {
 
   const problems = [];
   const allowed = [...AGENT_FRONTMATTER_KEYS].join(', ');
+  const agentID = path.basename(absPath).replace(/\.md$/, '');
+  let modelRef;
   for (let i = 1; i < end; i++) {
     const line = blocks[i];
 
@@ -528,12 +557,22 @@ function checkAgentFrontmatter(absPath, globalDenies) {
     // edit/shell/read/external_directory allow that can reach a globally
     // denied resource.
     if (rule && rule.effect === 'allow' && OVERLAP_ACTIONS.has(rule.action)) {
-      const deny = findDenyOverlap(rule.action, rule.resource, globalDenies);
+      const deny = findDenyOverlap(rule.action, rule.resource, context.globalDenies);
       if (deny) {
-        const id = path.basename(absPath).replace(/\.md$/, '');
         problems.push(
-          `agent ${id}:${i + 1}: allow ${rule.action} "${rule.resource}" ` +
+          `agent ${agentID}:${i + 1}: allow ${rule.action} "${rule.resource}" ` +
           `overlaps global deny "${deny.resource}"`
+        );
+      }
+    }
+
+    // A skill allow names a roster entry; an unknown id removes nothing and
+    // silently leaves the agent without the workflow it was meant to load.
+    if (rule && rule.effect === 'allow' && rule.action === 'skill' && rule.resource !== '*') {
+      if (!context.skills.has(rule.resource)) {
+        problems.push(
+          `agent ${agentID}:${i + 1}: skill "${rule.resource}" is not a local skill ` +
+          'or a wired superpowers skill'
         );
       }
     }
@@ -544,6 +583,9 @@ function checkAgentFrontmatter(absPath, globalDenies) {
     if (!match) continue;
 
     const key = match[1];
+    if (key === 'model') {
+      modelRef = line.replace(/^model:\s*/, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+    }
     if (AGENT_FRONTMATTER_KEYS.has(key)) continue;
 
     const convention = CONVENTION_AGENT_KEYS.get(key);
@@ -558,6 +600,13 @@ function checkAgentFrontmatter(absPath, globalDenies) {
         : `frontmatter key "${key}" at line ${i + 1} is not a v2-native agent key (v1 spelling or unknown); allowed keys: ${allowed}`
     );
   }
+
+  if (modelRef !== undefined && !context.models.has(modelRef)) {
+    problems.push(
+      `agent ${agentID}: model "${modelRef}" does not resolve to a configured ` +
+      'provider/model#variant'
+    );
+  }
   return problems;
 }
 
@@ -565,20 +614,68 @@ function checkAgentFrontmatter(absPath, globalDenies) {
 // when the caller validated some other path. Returns null when that config
 // cannot be read: an empty deny set would let every overlap check pass
 // vacuously, which reads as "All checks passed" without checking anything.
-function loadGlobalDenies() {
-  const configPath = path.join(REPO_ROOT, 'opencode', 'opencode.jsonc');
-  if (!fs.existsSync(configPath)) {
-    console.error(`  FAIL: default config not found: ${configPath}`);
+function loadDefaultConfig() {
+  if (!fs.existsSync(DEFAULT_CONFIG_PATH)) {
+    console.error(`  FAIL: default config not found: ${DEFAULT_CONFIG_PATH}`);
     return null;
   }
   try {
-    const raw = fs.readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '');
-    return collectGlobalDenies(JSON.parse(stripJsonc(raw)));
+    const raw = fs.readFileSync(DEFAULT_CONFIG_PATH, 'utf-8').replace(/^\uFEFF/, '');
+    return JSON.parse(stripJsonc(raw));
   } catch (e) {
-    console.error(`  FAIL: cannot parse default config: ${configPath}`);
+    console.error(`  FAIL: cannot parse default config: ${DEFAULT_CONFIG_PATH}`);
     console.error(`    ${e.message}`);
     return null;
   }
+}
+
+// provider/model plus every variant suffix the model declares. An agent model
+// reference outside this set silently falls back or fails at runtime; the lint
+// must catch the typo before it ships.
+function collectModelRefs(parsed) {
+  const refs = new Set();
+  const providers = isRecord(parsed.providers) ? parsed.providers : {};
+  for (const [providerID, provider] of Object.entries(providers)) {
+    if (!isRecord(provider) || !isRecord(provider.models)) continue;
+    for (const [modelID, model] of Object.entries(provider.models)) {
+      if (!isRecord(model)) continue;
+      refs.add(`${providerID}/${modelID}`);
+      const variants = Array.isArray(model.variants) ? model.variants : [];
+      for (const variant of variants) {
+        if (isRecord(variant) && typeof variant.id === 'string') {
+          refs.add(`${providerID}/${modelID}#${variant.id}`);
+        }
+      }
+    }
+  }
+  return refs;
+}
+
+// Local skill IDs plus the superpowers skills this repo deliberately wires.
+// A skill allow must name one of them; a typo silently removes the skill from
+// that agent's roster.
+function collectSkillIDs() {
+  const ids = new Set(SUPERPOWERS_SKILLS);
+  if (fs.existsSync(SKILLS_DIR)) {
+    for (const entry of fs.readdirSync(SKILLS_DIR, { withFileTypes: true })) {
+      if (entry.isDirectory()) ids.add(entry.name);
+    }
+  }
+  return ids;
+}
+
+// Built-in agents + inline agents + agents/*.md files. Commands and
+// default_agent resolve against this set.
+function collectAgentIDs(parsed) {
+  const ids = new Set(BUILTIN_AGENTS);
+  const agents = isRecord(parsed.agents) ? parsed.agents : {};
+  for (const id of Object.keys(agents)) ids.add(id);
+  if (fs.existsSync(AGENTS_DIR)) {
+    for (const name of fs.readdirSync(AGENTS_DIR)) {
+      if (name.endsWith('.md')) ids.add(name.replace(/\.md$/, ''));
+    }
+  }
+  return ids;
 }
 
 function lintAgentFrontmatter() {
@@ -593,15 +690,20 @@ function lintAgentFrontmatter() {
     return false;
   }
 
-  const globalDenies = loadGlobalDenies();
-  if (globalDenies === null) {
-    console.error('  FAIL: deny-overlap check skipped: no readable default config');
+  const parsed = loadDefaultConfig();
+  if (parsed === null) {
+    console.error('  FAIL: agent reference checks skipped: no readable default config');
     return false;
   }
+  const context = {
+    globalDenies: collectGlobalDenies(parsed),
+    models: collectModelRefs(parsed),
+    skills: collectSkillIDs(),
+  };
   let ok = true;
   for (const name of files) {
     const absPath = path.join(AGENTS_DIR, name);
-    const problems = checkAgentFrontmatter(absPath, globalDenies);
+    const problems = checkAgentFrontmatter(absPath, context);
     if (problems.length === 0) {
       console.log(`  OK: ${absPath}`);
       continue;
@@ -611,6 +713,53 @@ function lintAgentFrontmatter() {
     ok = false;
   }
   return ok;
+}
+
+// The config side of the same reference graph: the top-level model,
+// default_agent, every inline agent model, and every command's agent must
+// resolve. These typos are silent at runtime (a dead command, a missing agent,
+// or a fallback model), so they fail here instead.
+function lintConfigReferences() {
+  const parsed = loadDefaultConfig();
+  if (parsed === null) {
+    console.error('  FAIL: config reference check skipped: no readable default config');
+    return false;
+  }
+
+  const models = collectModelRefs(parsed);
+  const agentIDs = collectAgentIDs(parsed);
+  const problems = [];
+
+  if (typeof parsed.model === 'string' && !models.has(parsed.model)) {
+    problems.push(`model "${parsed.model}" does not resolve to a configured provider/model#variant`);
+  }
+  if (typeof parsed.default_agent === 'string' && !agentIDs.has(parsed.default_agent)) {
+    problems.push(`default_agent "${parsed.default_agent}" is not a known agent`);
+  }
+
+  const agents = isRecord(parsed.agents) ? parsed.agents : {};
+  for (const [name, agent] of Object.entries(agents)) {
+    if (!isRecord(agent) || typeof agent.model !== 'string') continue;
+    if (!models.has(agent.model)) {
+      problems.push(`agents.${name}.model "${agent.model}" does not resolve to a configured provider/model#variant`);
+    }
+  }
+
+  const commands = isRecord(parsed.commands) ? parsed.commands : {};
+  for (const [name, command] of Object.entries(commands)) {
+    if (!isRecord(command) || typeof command.agent !== 'string') continue;
+    if (!agentIDs.has(command.agent)) {
+      problems.push(`commands.${name}.agent "${command.agent}" is not a known agent`);
+    }
+  }
+
+  if (problems.length > 0) {
+    console.error(`  FAIL: ${DEFAULT_CONFIG_PATH}`);
+    for (const problem of problems) console.error(`    ${problem}`);
+    return false;
+  }
+  console.log('  OK: config model/agent references');
+  return true;
 }
 
 // Returns the list of problems found in one skill file; empty means valid. The
@@ -748,6 +897,58 @@ function lintReadmeLineEndings() {
   return ok;
 }
 
+// The two READMEs are mirrored by section: the text differs by language, so
+// compare the heading level at each position, not the words. `#` lines inside
+// fenced code blocks are comments, not headings, so skip the fences.
+function readmeHeadingLevels(fileName) {
+  const absPath = path.join(REPO_ROOT, fileName);
+  if (!fs.existsSync(absPath)) return null;
+  const lines = fs.readFileSync(absPath, 'utf-8').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const levels = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^(#{1,6})\s+\S/.exec(line);
+    if (match) levels.push(match[1].length);
+  }
+  return { levels, inFence };
+}
+
+function lintReadmeHeadings() {
+  const zh = readmeHeadingLevels(README_FILES[0]);
+  const en = readmeHeadingLevels(README_FILES[1]);
+  if (zh === null || en === null) {
+    console.error('  FAIL: README heading check skipped: missing README');
+    return false;
+  }
+  if (zh.inFence || en.inFence) {
+    console.error('  FAIL: unterminated code fence in a README; heading structure cannot be compared');
+    return false;
+  }
+  if (zh.levels.length !== en.levels.length) {
+    console.error(
+      `  FAIL: heading count differs: ${README_FILES[0]} has ${zh.levels.length}, ` +
+      `${README_FILES[1]} has ${en.levels.length}`
+    );
+    return false;
+  }
+  for (let i = 0; i < zh.levels.length; i++) {
+    if (zh.levels[i] !== en.levels[i]) {
+      console.error(
+        `  FAIL: heading ${i + 1} level differs: ` +
+        `${README_FILES[0]} h${zh.levels[i]}, ${README_FILES[1]} h${en.levels[i]}`
+      );
+      return false;
+    }
+  }
+  console.log(`  OK: README heading structure (${zh.levels.length} headings, levels aligned)`);
+  return true;
+}
+
 const targets = process.argv.slice(2).length > 0
   ? process.argv.slice(2)
   : [path.join(REPO_ROOT, 'opencode', 'opencode.jsonc')];
@@ -764,11 +965,17 @@ for (const target of targets) {
 console.log('\nLinting agent frontmatter...\n');
 if (!lintAgentFrontmatter()) allValid = false;
 
+console.log('\nLinting config model/agent references...\n');
+if (!lintConfigReferences()) allValid = false;
+
 console.log('\nLinting skill frontmatter...\n');
 if (!lintSkillFrontmatter()) allValid = false;
 
 console.log('\nLinting README line endings...\n');
 if (!lintReadmeLineEndings()) allValid = false;
+
+console.log('\nLinting README headings...\n');
+if (!lintReadmeHeadings()) allValid = false;
 
 console.log(allValid ? '\nAll checks passed.' : '\nSome checks failed.');
 process.exit(allValid ? 0 : 1);

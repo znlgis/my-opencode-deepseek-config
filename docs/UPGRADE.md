@@ -13,7 +13,7 @@
 3. **只写 v2 原生键**：v2 的配置正常化器会把 v1 键逐项迁移后与原生键合并，`logLevel`/`server`/`layout`/顶层 `subagent_depth` 则丢弃并记诊断——不报错，但实际生效的配置与本文描述不一致。
 4. **`$schema` 固定为** `https://opencode.ai/config.json`。
 5. **插件固定 pin**（当前 `#v7.0.2`），不跟 `latest`。
-6. **零额外依赖**：能力只来自 `opencode.jsonc` + `agents/*.md` + `skills/*/SKILL.md` + `AGENTS.md`；压缩只用内置 compaction。唯一例外是 `video-studio` 技能自带 Python 脚本（不引入 npm 依赖；运行时另需 ffmpeg + numpy/Pillow/edge-tts，见 README「技能」）。
+6. **零 npm 依赖**：能力只来自 `opencode.jsonc` + `agents/*.md` + `skills/*/SKILL.md` + `AGENTS.md`；压缩只用内置 compaction。三个技能自带 Python 脚本，运行期依赖 Python 包（不引入 npm 依赖）：`video-studio`（ffmpeg + numpy/Pillow/edge-tts）、`office-docs`（python-docx/openpyxl）、`vision-prep`（PyMuPDF/Pillow）。
 7. **README 不当变更记录**：历史在 `git log`，理由在 commit message。
 8. **agent 级 permissions 不得放宽全局 deny**：`agents/*.md` frontmatter 与 `opencode.jsonc` 内 inline agent 的 `edit`/`shell`/`read`/`external_directory` allow 规则，不得命中全局 `permissions` 的 deny 模式；由 `scripts/validate-jsonc.js` 静态检查。
 
@@ -96,7 +96,7 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 & .\opencode.exe --standalone debug agents         # 12 个 Agent + 权限展开
 ```
 
-再确认没有 v1 触发键——清单以 `packages/core/src/config/normalize.ts` 的 `unsupportedTopLevel` 与 legacy 键分支为准（`scripts/validate-jsonc.js` 的 `V1_TOP_LEVEL_KEYS` 只是手工镜像，以 `normalize.ts` 为准），尤其是顶层别出现 `provider` / `agent` / `command` / `plugin` / `permission` / `tools` / `attachment`。`validate-jsonc.js` 现在还会拒绝**未知顶层键**（loader 会静默丢弃），所以 `automation` / `permission` 这类拼写错误会直接变红，而不是看起来生效。
+再确认没有 v1 触发键——清单以 `packages/core/src/config/normalize.ts` 的 `unsupportedTopLevel` 与 legacy 键分支为准（`scripts/validate-jsonc.js` 的 `V1_TOP_LEVEL_KEYS` 只是手工镜像，以 `normalize.ts` 为准），尤其是顶层别出现 `provider` / `agent` / `command` / `plugin` / `permission` / `tools` / `attachment`。`validate-jsonc.js` 现在还会拒绝**未知顶层键**（loader 会静默丢弃），并检查 variant 的 thinking toggle、agent 的 `model` 引用、command/`default_agent` 的 agent 名、skill allow 是否存在，以及两份 README 的标题层级；所以 `automation` / `permission` 这类拼写错误会直接变红，而不是看起来生效。
 
 ### 3.4 同步与重载
 
@@ -149,12 +149,13 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 23. **v2.4.0 Code Mode session 工具路径改变** —— `tools.opencode.session_rename` / `session_move` → `tools.opencode.session.rename` / `.move`；直接工具名与权限动作不变。仓库内没有硬编码这些路径。
 24. **`name` / `variant` 不是 `ConfigAgent.Info` 字段，但都有特判** —— 2.4.3 起 `plugin/agent.ts` 把顶层 `name` 当作 agent ID 覆盖键（不再触发 v1 迁移）；`joinLegacyVariant` 把顶层 `variant` 拼进 `model` 后缀。本仓库仍以文件名为 ID、用 `#low`/`#high`/`#max` 后缀表达档位，所以 `agents/*.md` 不写这两个键；`validate-jsonc.js` 按约定拒绝它们。
 25. **v2.4.0 配置重载范围收窄** —— 只有喂给配置的文件变化才触发重载；改 `skills/` 下的文件不再触发整份配置重载。改完仍按 3.4 跑 `sync-config.ps1` + `reload`，强制重启用 `service restart`。
+26. **`opencode run` 的模型解析优先用所选 agent 的 `model`** —— 没有 `-m`/已存模型时，主会话按 `session.model → agent.model → 全局 fallback` 解析（v2.4.4 `packages/core/src/session/runner/model.ts` 的 `select()`；CLI 无 `-m` 时 `session.model` 为空，见 `packages/cli/src/session-target.ts`）。默认 agent `orchestrator` 恰好是 flash，所以旧文档「主会话只读全局 model」在默认路径上看起来成立；换 `--agent` 或改 default agent 后会暴露（2026-12-04 复核）。
 
 ## 5. 验收清单
 
 全部勾上方可宣告升级完成：
 
-- [ ] `node scripts/validate-jsonc.js` 退出码 0（配置 + 12 个 agent frontmatter + 24 个 skill frontmatter + 权限放宽检查均无报错）
+- [ ] `node scripts/validate-jsonc.js` 退出码 0（配置 + 12 个 agent frontmatter + 24 个 skill frontmatter + 权限放宽 + 模型/命令/技能引用 + README 标题层级均无报错）
 - [ ] `node scripts/estimate-cost.js` 退出码 0，且输出成本估算（默认参数应约 $0.026）
 - [ ] `& $cli --version` 是目标版本（当前 2.4.4）
 - [ ] `& $cli debug config` 输出中没有 unsupported / conflict 诊断；模型只有 `deepseek-flash` 四档（默认 / `#low` / `#high` / `#max`）
