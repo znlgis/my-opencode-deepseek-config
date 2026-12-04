@@ -295,13 +295,14 @@ every other agent uses the local equivalent.
   off by not listing it (the `"*"` deny above the allowlist does the work).
 - **Frontmatter is v2-native everywhere.** Agent files carry only `model`,
   `request`, `system`, `description`, `mode`, `hidden`, `color`, `steps`,
-  `disabled`, `permissions`. The v1 spellings (`name`, `options`,
-  `permission`, top-level `temperature`) are never written: any one of them
-  flips that agent onto v2's V1→V2 migration path. `permissions` is an array of
+  `disabled`, `permissions`. The v1 spellings (`options`, `permission`,
+  top-level `temperature`) are never written: any one of them flips that agent
+  onto v2's V1→V2 migration path. `permissions` is an array of
   `{action, resource, effect}` in evaluation order, and the v2 action names are
-  `shell`/`subagent`/`edit` (not `bash`/`task`/`write`). `variant` is not an
-  agent key — select a thinking tier with the model suffix
-  (`deepseek/deepseek-flash#high`).
+  `shell`/`subagent`/`edit` (not `bash`/`task`/`write`). 2.4.3+ also accepts
+  `name` as an agent-ID override; `variant` is folded into the model suffix.
+  This repo keeps the ID in the filename and the thinking tier in the suffix
+  (`deepseek/deepseek-flash#high`), so neither is written.
 
 ## Self-Verification
 

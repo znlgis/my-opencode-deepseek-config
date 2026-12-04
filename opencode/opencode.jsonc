@@ -150,7 +150,7 @@
     //   #max        thinking ON, effort `max`       — escalation-only,
     //                                                 read-only agents.
     // Upstream default is thinking ON at effort `high` (DeepSeek thinking-mode
-    // guide, re-checked 2026-11-18). So only the no-suffix tier actually saves
+    // guide, re-checked 2026-12-04). So only the no-suffix tier actually saves
     // reasoning tokens — it must send `disabled` explicitly; `#high` merely
     // restates the default, `#low` sits one rung below it, and `#max` is the
     // top rung reserved for escalation.
@@ -236,7 +236,7 @@
                         }
                     ],
                     // `cost` is USD per 1M tokens — official off-peak rates,
-                    // re-verified against the pricing page 2026-11-18. Peak
+                    // re-verified against the pricing page 2026-12-04. Peak
                     // hours (UTC 01-04 & 06-10 Mon-Fri, excluding Chinese
                     // public holidays = Beijing 09-12 & 14-18) charge double,
                     // so this table under-reports peak-time spend by ~2x; it

@@ -38,7 +38,7 @@ const path = require('path');
 // a diagnostic, so the config that runs is not the config that was written.
 // Hand-maintained mirror of unsupportedTopLevel plus the legacy branches in
 // packages/core/src/config/normalize.ts (migrate.ts holds the converters);
-// re-checked 2026-11-29.
+// re-checked 2026-12-04.
 const V1_TOP_LEVEL_KEYS = new Set([
   'logLevel', 'server', 'command', 'reference', 'snapshot', 'plugin',
   'autoupdate', 'autoshare', 'disabled_providers', 'enabled_providers',
@@ -46,8 +46,10 @@ const V1_TOP_LEVEL_KEYS = new Set([
   'attachment', 'layout', 'subagent_depth',
 ]);
 
-// Top-level keys v2.4.2 decodes natively (packages/schema/src/config.ts;
-// byte-identical to 2.4.0, checked 2026-11-29).
+// Top-level keys v2.4.4 decodes natively (packages/schema/src/config.ts).
+// 2.4.3/2.4.4 added no static top-level key: the only config.ts change was the
+// API-side Config.Patch shape (`agents.title.model`), not a file key. Checked
+// 2026-12-04 against the v2.4.4 tag.
 // The loader drops an unknown key silently, so a typo such as `automation`
 // would look valid while doing nothing. Fail the lint instead of trusting it.
 // Re-check this list when the target CLI changes.
@@ -60,19 +62,26 @@ const NATIVE_TOP_LEVEL_KEYS = new Set([
 ]);
 
 // Top-level keys a v2-native agent file may declare. Anything else either
-// belongs to the v1 agent dialect (name, options, permission, temperature,
-// tools, reasoningEffort) or does not exist at all; both flip the file onto
-// the migration path or get silently dropped, so both fail the lint.
+// belongs to the v1 agent dialect (options, permission, temperature, tools,
+// reasoningEffort) or does not exist at all; both flip the file onto the
+// migration path or get silently dropped, so both fail the lint.
 const AGENT_FRONTMATTER_KEYS = new Set([
   'model', 'request', 'system', 'description', 'mode', 'hidden', 'color',
   'steps', 'disabled', 'permissions',
 ]);
-// `variant` is a command field, not an agent field: the agent schema has no
-// `variant` in v2.3.2 or v2.4.0. Select a model variant with the model suffix
-// (`model: deepseek/deepseek-flash#high`); a frontmatter `variant` is dropped.
+
+// Keys the runtime knows but this repo does not use. `name` is a 2.4.3+ agent-ID
+// override (the plugin special-cases it before decode; it is not a
+// ConfigAgent.Info field); `variant` is folded into the model suffix by
+// joinLegacyVariant. This repo derives the ID from the filename and writes the
+// tier as `#low`/`#high`/`#max`, so the lint rejects both by convention.
+const CONVENTION_AGENT_KEYS = new Map([
+  ['name', 'accepted since 2.4.3 as an agent-ID override; this repo derives the ID from the filename, so omit it'],
+  ['variant', 'folded into the model suffix by joinLegacyVariant; this repo writes the suffix directly, so omit it'],
+]);
 
 const LEGACY_AGENT_KEYS = new Set([
-  'name', 'options', 'permission', 'temperature', 'top_p', 'prompt', 'tools',
+  'options', 'permission', 'temperature', 'top_p', 'prompt', 'tools',
   'disable', 'maxSteps', 'reasoningEffort',
 ]);
 
@@ -536,6 +545,12 @@ function checkAgentFrontmatter(absPath, globalDenies) {
 
     const key = match[1];
     if (AGENT_FRONTMATTER_KEYS.has(key)) continue;
+
+    const convention = CONVENTION_AGENT_KEYS.get(key);
+    if (convention !== undefined) {
+      problems.push(`frontmatter key "${key}" at line ${i + 1}: ${convention}`);
+      continue;
+    }
 
     problems.push(
       LEGACY_AGENT_KEYS.has(key)
