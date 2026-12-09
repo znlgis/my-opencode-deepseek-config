@@ -21,12 +21,12 @@ paid for.
 
 ## Hard constraints
 - Only the natively multimodal `deepseek/deepseek-flash`, with its thinking variants `#low` / `#high` / `#max`. Never another model; the one model handles both text and visual input. A **variant** (`deepseek/deepseek-flash#low`) is a thinking mode of the allowed model, not another model.
-- **v2-only, native keys.** This repo targets OpenCode v2 (the desktop app's bundled `opencode-cli.exe`, desktop **2.4.4** measured on 2026-12-04). OpenCode 1.18.x is not supported. Write the v2-native spellings — `plugins`, `providers`, `agents`, `commands`, `permissions`, `media` — never the v1 spellings (`plugin`, `provider`, `agent`, `command`, `permission`, `attachment`, `small_model`, `autoupdate`, top-level `subagent_depth`).
-- **The `opencode` on `PATH` is the wrong binary.** Measured 2026-10-16, re-measured 2026-12-04: WinGet ships **1.18.4** there, while the runtime in use is the desktop app's **2.4.4** (2026-12-04). Always invoke `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe"`; `opencode --version` → `1.18.4` means you are about to test the wrong thing.
+- **v2-only, native keys.** This repo targets OpenCode v2 (the desktop app's bundled `opencode-cli.exe`, desktop **2.5.0** measured on 2026-12-09). OpenCode 1.18.x is not supported. Write the v2-native spellings — `plugins`, `providers`, `agents`, `commands`, `permissions`, `media` — never the v1 spellings (`plugin`, `provider`, `agent`, `command`, `permission`, `attachment`, `small_model`, `autoupdate`, top-level `subagent_depth`).
+- **The `opencode` on `PATH` is the wrong binary.** Measured 2026-10-16, re-measured 2026-12-09: WinGet ships **1.18.4** there, while the runtime in use is the desktop app's **2.5.0** (2026-12-09). Always invoke `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe"`; `opencode --version` → `1.18.4` means you are about to test the wrong thing.
 
-## Target runtime: desktop v2 (CLI 2.4.4)
+## Target runtime: desktop v2 (CLI 2.5.0)
 
-2.4.3/2.4.4 added no static config keys: `permission.ts` is unchanged; `config.ts` only gained `Config.Patch`'s `agents.title.model` (a patch API shape, not a config key); `normalize.ts` refactored formatter/lsp normalization and added the MCP OAuth camelCase migration, with `unsupportedTopLevel` and the legacy branches unchanged. `provider.ts` raised the DeepSeek/Gemini default `headerTimeout` to 10 minutes; `variant.ts`/`aisdk.ts`/`openai-chat.ts` are stream/protocol refactors and still carry `settings.reasoningEffort` → `reasoning_effort` and `body.thinking`. 2.4.3 added optional agent `name` (ID override); 2.4.4 added the `experimental.tool.auto` / `experimental.permission.save` policy actions (not used here) and removed the `recommended_api` flag. (Compared tag-by-tag on 2026-12-04.)
+2.4.5–2.5.0 added no static top-level config keys: `permission.ts`, `normalize.ts`, and `plugin/agent.ts` are unchanged; `config.ts` only gained `Config.Patch`'s `agents.title.model` (2.4.3) and `experimental.mcp_apps` (2.5.0), both patch API shapes, not file keys. `provider.ts` adds speech/transcription/decision package entrypoints; `variant.ts` changes the SAP package map; `aisdk.ts`/`openai-chat.ts` are stream/protocol refactors that still carry `settings.reasoningEffort` → `reasoning_effort` and `body.thinking`. 2.4.5 adds provider `compatibility.requireSignature` (Anthropic-compatible thinking signatures; this repo uses OpenAI-compatible DeepSeek) and the session-last-run model fallback (`agent.model → SessionStore.lastModel → global fallback`); 2.4.6 adds the `experimental.server.pair` managed policy action (remote access; not used here); 2.5.0 tightens `plugin.use` (exact source for Git/URL plugins, wildcard allows no longer match, unparseable specs blocked whenever any `plugin.use` deny exists) — this repo has no `plugin.use` rules, so the pinned plugin still loads. (Compared tag-by-tag on 2026-12-09.)
 
 v2 loads `opencode.json`/`opencode.jsonc` through `packages/core/src/config/normalize.ts`: native keys decode directly, legacy keys (`command`, `agent`, `provider`, `permission`, `tools`, `plugin`, `attachment`, `reference`, `snapshot`, `autoupdate`, `autoshare`, `small_model`, `mode`, `disabled_providers`, `enabled_providers`) are migrated per key and merged with the native keys, and `logLevel`/`server`/`layout`/`subagent_depth` are dropped with a diagnostic.
 This repo standardizes on the native path: keep every v1 key out of the file, so nothing is silently migrated or dropped.
@@ -94,6 +94,12 @@ URL even though the published schema only documents the v1 keys (observed
    long chunk timeout because it can stream nothing for minutes while
    reasoning), `compaction`, `encoding`, plus provider-specific options.
    Anything else you put there is dropped by the protocol layer.
+8. **`plugin.use` is exact-source for Git/URL plugins (v2.5.0).** A Git or URL
+   plugin needs an allow rule for its exact source (`github:acme/plugin`,
+   `git+https://…`); a wildcard allow no longer matches Git/URL sources, and an
+   unparseable spec is blocked whenever any `plugin.use` deny exists. This repo
+   pins `superpowers@git+…#v7.0.2` and sets no `plugin.use` rules; after adding
+   any plugin policy, run `plugin list` to confirm it still loads.
 
 ## Config key shapes (authoritative)
 - **references** — alias → `{"repository" | "path", "branch"?, "description"?}`. `repository` takes a Git URL / host-path / `owner/repo` (+ `branch` to pin a ref); `path` takes relative / absolute / `~/`; `description` tells agents *when* to use it.
@@ -164,9 +170,9 @@ Only these keys are native. **A key outside this list is never itself a fatal st
 - `debug config` prints an **array of entries** — `{type: "document", path, info}` per config file plus `{type: "directory", path}` markers. Read `info` of the document entry; `debug agents` prints the fully merged, permission-expanded agent list (that is the honest evidence, since unknown keys are dropped silently).
 - Capture both as UTF-8 or the multi-byte content corrupts the JSON:
   `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` before the call, `| Set-Content -Encoding utf8 <file>` after it.
-- `reload` is present on **2.4.4** (`opencode-cli.exe --help` lists it; absent in 2.0.27, restored in 2.1.0; re-checked 2026-12-04). v2.4.4 reloads config only when a file that feeds it changes — editing a skill does not trigger a full config reload; run `reload` after `sync-config.ps1`, and use `service restart` when a forced restart is needed.
+- `reload` is present on **2.5.0** (`opencode-cli.exe --help` lists it; absent in 2.0.27, restored in 2.1.0; re-checked 2026-12-09). v2.4.4+ reloads config only when a file that feeds it changes — editing a skill does not trigger a full config reload; run `reload` after `sync-config.ps1`, and use `service restart` when a forced restart is needed.
 - Edit loop: change files → `node scripts/validate-jsonc.js` → `.\scripts\sync-config.ps1` → re-run `debug config`/`debug agents` and compare.
-- **When the desktop app lags the release**, validate the same config with the standalone CLI from the GitHub release: `opencode.exe --standalone debug config` / `--standalone debug agents`. This reads the same `~/.config/opencode` and reports the config the 2.4.4 loader sees, without touching the running desktop service (the service remains service-bound).
+- **When the desktop app lags the release**, validate the same config with the standalone CLI from the GitHub release: `opencode.exe --standalone debug config` / `--standalone debug agents`. This reads the same `~/.config/opencode` and reports the config the 2.5.0 loader sees, without touching the running desktop service (the service remains service-bound).
 - `plugin check` / `plugin update` inspect and move package plugins; the repo keeps an explicit tag pin instead, so treat those as diagnostics only. v2.4.0 auto-updates only floating refs (`@latest`, ranges, branches, `semver:`); an exact tag or commit — this repo's pin — still updates only by hand.
 - The 1.18.x line is out of scope; do not verify against it.
 
@@ -175,3 +181,4 @@ Only these keys are native. **A key outside this list is never itself a fatal st
 2. Run `node scripts/validate-jsonc.js`.
 3. Keep `README.md` and `README.en-US.md` in sync — same section order and counts, both CRLF.
 4. Confirm no third model. `validate-jsonc.js` enforces the key whitelist for the JSONC config and every `opencode/agents/*.md` frontmatter, requires every effort variant to restate `body.thinking.type: "enabled"`, resolves agent `model` references and command/`default_agent` agent names, checks skill allows against the local + wired-superpowers roster, and compares README heading levels. Note the lint is deliberately stricter than runtime: at runtime an unknown key in a file that also has a v2-only key is only warning-logged and dropped, while the lint rejects it — do not read a lint pass as proof the file was parsed natively, and do not loosen the lint to match the drop behavior.
+5. After changing a plugin or a `plugin.use` policy, run `& $cli plugin list` and confirm `superpowers` still loads at the pinned tag (v2.5.0's exact-source rule).

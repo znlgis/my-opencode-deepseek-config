@@ -36,13 +36,13 @@
 const fs = require('fs');
 const path = require('path');
 
-// Top-level keys that only exist in the v1 dialect. v2.4.x normalizes most of
+// Top-level keys that only exist in the v1 dialect. v2.x normalizes most of
 // them (migrated per key, then merged with the native keys) and drops the
 // four in unsupportedTopLevel (logLevel, server, layout, subagent_depth) with
 // a diagnostic, so the config that runs is not the config that was written.
 // Hand-maintained mirror of unsupportedTopLevel plus the legacy branches in
 // packages/core/src/config/normalize.ts (migrate.ts holds the converters);
-// re-checked 2026-12-04.
+// re-checked 2026-12-09.
 const V1_TOP_LEVEL_KEYS = new Set([
   'logLevel', 'server', 'command', 'reference', 'snapshot', 'plugin',
   'autoupdate', 'autoshare', 'disabled_providers', 'enabled_providers',
@@ -50,10 +50,11 @@ const V1_TOP_LEVEL_KEYS = new Set([
   'attachment', 'layout', 'subagent_depth',
 ]);
 
-// Top-level keys v2.4.4 decodes natively (packages/schema/src/config.ts).
-// 2.4.3/2.4.4 added no static top-level key: the only config.ts change was the
-// API-side Config.Patch shape (`agents.title.model`), not a file key. Checked
-// 2026-12-04 against the v2.4.4 tag.
+// Top-level keys v2.5.0 decodes natively (packages/schema/src/config.ts).
+// 2.4.3–2.5.0 added no static top-level key: the only config.ts changes were
+// the API-side Config.Patch shapes (`agents.title.model` in 2.4.3,
+// `experimental.mcp_apps` in 2.5.0), not file keys. Checked 2026-12-09
+// against the v2.5.0 tag.
 // The loader drops an unknown key silently, so a typo such as `automation`
 // would look valid while doing nothing. Fail the lint instead of trusting it.
 // Re-check this list when the target CLI changes.

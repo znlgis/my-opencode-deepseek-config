@@ -154,7 +154,10 @@
     // materially (BOOTSTRAP_MARKER, a startsWith guard matching the bootstrap
     // first line, V2 hooks widened from context to context/compaction/generate,
     // bare skill ids in the bootstrap text) — confirm those changes are wanted
-    // before bumping.
+    // before bumping. v2.5.0 tightens `plugin.use` to exact sources for Git/URL
+    // plugins; this repo sets no plugin.use rules, so the pinned Git spec still
+    // loads (confirmed with `plugin list`). If one is ever added, allow this
+    // exact spec — wildcards no longer match Git/URL sources.
     "plugins": [
         "superpowers@git+https://github.com/obra/superpowers.git#v7.0.2"
     ],
@@ -171,7 +174,7 @@
     //   #max        thinking ON, effort `max`       — escalation-only,
     //                                                 read-only agents.
     // Upstream default is thinking ON at effort `high` (DeepSeek thinking-mode
-    // guide, re-checked 2026-12-04). So only the no-suffix tier actually saves
+    // guide, re-checked 2026-12-09). So only the no-suffix tier actually saves
     // reasoning tokens — it must send `disabled` explicitly; `#high` merely
     // restates the default, `#low` sits one rung below it, and `#max` is the
     // top rung reserved for escalation.
@@ -257,7 +260,7 @@
                         }
                     ],
                     // `cost` is USD per 1M tokens — official off-peak rates,
-                    // re-verified against the pricing page 2026-12-04. Peak
+                    // re-verified against the pricing page 2026-12-09. Peak
                     // hours (UTC 01-04 & 06-10 Mon-Fri, excluding Chinese
                     // public holidays = Beijing 09-12 & 14-18) charge double,
                     // so this table under-reports peak-time spend by ~2x; it
@@ -298,14 +301,15 @@
         }
     },
     // Built-in agents (no .md file). `model` here binds only three surfaces
-    // (re-checked against the v2.4.4 source on 2026-12-04): subagent/child
+    // (re-checked against the v2.5.0 source on 2026-12-09): subagent/child
     // sessions — incl. `general` (the superpowers subagent dispatch target)
     // and `/` commands bound to subagent-mode agents — the
     // title/summary/compaction one-shots, and the desktop composer's per-agent
     // default for new sessions (build/plan -> flash). The main `opencode run`
     // session does not use these inline overrides: it resolves `-m` > stored
     // session model > the selected agent's own `model` (default `orchestrator`
-    // = flash) > root `model` fallback, so pick a tier with
+    // = flash) > the session's last-run model (v2.4.5+) > root `model`
+    // fallback, so pick a tier with
     // `-m deepseek/deepseek-flash#high`. Thinking is controlled at the
     // provider layer (default off, variants on), so no per-agent temperature
     // or variant here. Heavy work escalates to deep-worker (flash#high).
