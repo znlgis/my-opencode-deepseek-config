@@ -71,6 +71,9 @@ WEIGHT_MAX = round(sum(d[2] for d in DIMENSIONS), 2)
 BLOCKING_SEVERITIES = ("CRITICAL", "MAJOR")
 SEVERITIES = ("CRITICAL", "MAJOR", "MINOR")
 PASS_SCORE = 80.0
+# 核心维度阈值：权重达到它的维度必须真给分（见 evaluate 里的 REVIEW_CORE_DIMENSION_UNSCORED）。
+# 当前表里 story / visual 各 2.0，其余 0.5~1.0，所以这条正好圈住"叙事 + 画面"。
+CORE_WEIGHT = 2.0
 
 ISSUE_STATUSES = ("OPEN", "IN_PROGRESS", "RESOLVED", "VERIFIED", "WONT_FIX")
 ANSWER_STATUSES = ("ACCEPTED_WITH_REASON", "REVISED")
@@ -238,6 +241,21 @@ def evaluate(payload):
                                    "维度 %s(%s) 打了 %g 分但 evidence 为空：这一分无法复核"
                                    "（填时间点/镜头号/原文摘录）" % (dim_id, dim_name, score)))
         rows.append(row)
+
+    # 核心维度（权重 >= 2.0：叙事 / 画面）不许"没评也算通过"。
+    # 以前 null 维度只进 skipped_dimensions、不进分母，于是 story+visual 全写 null、
+    # 其余六维各 90 分就能得到 passed=True / 90 分——8 个维度里最贵的两个整块没评，
+    # 报告却写"复算通过"。这正是本仓库反复盯的"没查 = 通过"，只不过发生在人工闸上。
+    # 口径：缺**非核心**维度仍不拉低分母（评审可以少评一项）；缺核心维度则整份评审不成立。
+    _core_skipped = [d for d, _n, w in DIMENSIONS
+                     if w >= CORE_WEIGHT and d in res["skipped_dimensions"]]
+    if _core_skipped:
+        res["core_skipped"] = _core_skipped
+        errors.append(_finding(
+            "REVIEW_CORE_DIMENSION_UNSCORED",
+            "核心维度没有评分：%s。权重 %.1f 的维度是这份评审的主要依据，"
+            "缺了就不能算通过（可以给低分，但不能不评）"
+            % ("、".join(_core_skipped), CORE_WEIGHT)))
 
     if weight_sum > 0.0:
         weighted = round(weighted_sum / weight_sum, 2)

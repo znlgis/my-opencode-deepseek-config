@@ -16,9 +16,11 @@
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -675,6 +677,345 @@ def build_treatment_filter(treatment, video, motion=None, frames=None, src_rotat
 # 4. fetch：下载/落地
 # ============================================================================
 
+# ---- 4.1 素材缓存（检索结果 / 下载产物）----
+#
+# 三件套（参考 MoneyPrinterTurbo 的做法，按本仓库的边界收紧）：
+#   * SHA-256 key —— 同一次检索 / 同一个 URL 在多次运行之间落到同一个条目；
+#   * TTL（默认 24h）—— 素材站直链会过期、编码也会换，缓存不能当永久档案；
+#   * 临时文件 + os.replace 原子发布 —— 中断/失败绝不留下"看着像缓存"的半截文件；
+#   * 同 key 并发按 key 分片加锁合并 —— 两个进程同时要同一个素材时只下一次。
+#
+# 边界（写死在这里，免得后来人顺手扩）：
+#   * 只缓存**检索结果**与**下载到本地的素材文件**；
+#   * **不缓存转写结果** —— transcribe 有自己的内容指纹缓存（_cache_key），
+#     两套缓存混在一起，会让"换模型不重转"那类事故重新长出来；
+#   * 缓存只决定"要不要真的联网"，不改变产物内容：命中与未命中落地的文件字节相同，
+#     EDL / 时间轴 / 门禁结论因此都不变。
+CACHE_DIR_ENV = "VIDEO_STUDIO_FOOTAGE_CACHE"
+CACHE_TTL_ENV = "VIDEO_STUDIO_FOOTAGE_CACHE_TTL"
+CACHE_OFF_ENV = "VIDEO_STUDIO_FOOTAGE_CACHE_OFF"
+DEFAULT_CACHE_TTL_S = 24 * 3600
+# 同 key 并发合并：等锁上限。超时**不报错**，退回自己下载——缓存是省时间的手段，
+# 不能变成出片的新单点（宁可多下一次，不要卡住整条线）。
+CACHE_LOCK_TIMEOUT_S = 120.0
+# 陈旧判定比等待上限长得多：真在下载时可能几分钟不碰锁文件，判早了会把活锁收尸，
+# 两个进程于是同时下同一个 key——那正是合并机制要防的事。
+CACHE_LOCK_STALE_S = 900.0
+
+
+def _env_flag(name):
+    """环境变量是否显式打开（1/true/yes/on）。缺省或其它值都算没开。"""
+    return str(os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def cache_enabled():
+    """缓存总开关（默认开）。VIDEO_STUDIO_FOOTAGE_CACHE_OFF=1 关闭。"""
+    return not _env_flag(CACHE_OFF_ENV)
+
+
+def cache_ttl_s():
+    """缓存 TTL（秒，默认 24h）；<=0 表示不过期。
+
+    非法值退回默认并在 stderr 告警：静默取一个数字会让人以为 TTL 生效了。
+    """
+    raw = str(os.environ.get(CACHE_TTL_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_CACHE_TTL_S
+    try:
+        return float(raw)
+    except ValueError:
+        log("  [WARN] %s=%r 不是数字，按默认 %d 秒"
+            % (CACHE_TTL_ENV, raw, DEFAULT_CACHE_TTL_S))
+        return float(DEFAULT_CACHE_TTL_S)
+
+
+def cache_root(work=None, root=None, enabled=None):
+    """缓存根目录；返回 None = 本次不读写缓存。
+
+    默认 <cwd>/work/.cache/footage（与 footage.py 的 --work 缺省一致）：缓存属于
+    "一次出片的工作区"，放 work 里就跟着工程走、删 work 即清干净；放系统临时目录
+    会被跨次清理打掉（缓存就失去意义），放用户 HOME 又越界写盘。
+    覆盖顺序：root 参数 > VIDEO_STUDIO_FOOTAGE_CACHE > work 参数 > 缺省。
+    """
+    if enabled is False or not cache_enabled():
+        return None
+    if root is not None:
+        return Path(root)
+    env = str(os.environ.get(CACHE_DIR_ENV) or "").strip()
+    if env:
+        return Path(env)
+    if work is not None:
+        return Path(work) / ".cache" / "footage"
+    return Path.cwd() / "work" / ".cache" / "footage"
+
+
+def cache_key(namespace, payload):
+    """缓存键 = SHA-256(命名空间 + 规范化 JSON 载荷)。
+
+    为什么不用内置 hash()：它按进程随机化（PYTHONHASHSEED），跨进程的磁盘缓存会全废。
+    为什么用 SHA-256 而不是转写缓存那种 sha1 短键：两套缓存要能一眼区分；这里的键是
+    "内容地址"，也不该留前缀碰撞的余量。sort_keys=True 让字段顺序不影响键。
+    """
+    blob = json.dumps({"ns": namespace, "payload": payload},
+                      ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _cache_entry(root, key, ext=".bin"):
+    """缓存条目路径：(实体, 元数据)。<root>/<key 前两位>/<key><ext> 与 <key>.json。
+
+    分片是为了别把几百个素材平铺在一个目录里（Windows 上目录遍历和删除都会明显变慢）；
+    元数据单独一份，命中时读一个小 json 就能判 TTL，不必 stat 大文件。
+    """
+    root = Path(root)
+    ext = str(ext or "").strip() or ".bin"
+    if not ext.startswith("."):
+        ext = "." + ext
+    shard = root / key[:2]
+    # 元数据必须用**独立后缀**：ext 取 ".json" 时（检索结果缓存）
+    # key.json 同时是实体和元数据的话，写元数据会把检索结果本体覆盖掉，
+    # 命中读回来的就是元数据而不是结果——一次真实踩过的坑（selftest 第 8 条现在守着它）。
+    return shard / (key + ext), shard / (key + ".meta.json")
+
+
+def _tmp_sibling(dst):
+    """同目录的唯一临时名：os.replace 只在**同一文件系统**内是原子的，跨盘会退化成拷贝。"""
+    dst = Path(dst)
+    return dst.parent / (".%s.tmp.%d.%d" % (dst.name, os.getpid(), time.time_ns()))
+
+
+def _publish_file(dst, write_fn):
+    """原子发布：write_fn(句柄) 写完 -> fsync -> os.replace 到 dst。
+
+    任何异常（包括 Ctrl-C 的 KeyboardInterrupt）都先删临时文件再抛出：
+    失败绝不留下"看着像缓存"的半截文件，这是缓存能被信任的前提。
+    """
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_sibling(dst)
+    try:
+        with open(str(tmp), "wb") as fh:
+            write_fn(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(dst))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def _write_meta(meta_path, doc):
+    body = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
+    _publish_file(meta_path, lambda fh: fh.write(body))
+
+
+def _file_sha256(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(str(path), "rb") as fh:
+        while True:
+            buf = fh.read(chunk)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def cache_store(root, key, src, *, ext=".bin", meta=None):
+    """把**已经完整落地**的 src 发布成缓存条目，返回 {path, bytes, sha256}。
+
+    只在"下载成功且产物通过校验"之后才调用：失败路径根本走不到这里，
+    所以缓存里不会出现半截文件（原子发布再保证一次）。
+    """
+    if root is None:
+        return None
+    src = Path(src)
+    digest = _file_sha256(src)
+    size = int(src.stat().st_size)
+    data_path, meta_path = _cache_entry(root, key, ext)
+
+    def _copy(fh):
+        with open(str(src), "rb") as rf:
+            shutil.copyfileobj(rf, fh, 1024 * 1024)
+
+    _publish_file(data_path, _copy)
+    doc = {"key": key, "bytes": size, "sha256": digest,
+           "created": time.time(), "created_at": _now(),
+           "source": str(src), "entry": str(data_path)}
+    doc.update(meta or {})
+    _write_meta(meta_path, doc)
+    return {"path": str(data_path), "bytes": size, "sha256": digest}
+
+
+def cache_lookup(root, key, ext=".bin", *, ttl=None, now=None):
+    """查缓存：有效返回实体路径，未命中/过期返回 None（过期条目顺手回收）。
+
+    判定顺序：实体存在且非空 -> 元数据可读（拿 created）-> TTL 未过。
+    过期直接删而不是留着：素材几十上百 MB，过期不删等于把磁盘当无限。
+    """
+    if root is None:
+        return None
+    data_path, meta_path = _cache_entry(root, key, ext)
+    try:
+        if not data_path.is_file() or data_path.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    created = None
+    try:
+        doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        created = float((doc or {}).get("created"))
+    except (OSError, ValueError, TypeError):
+        created = None
+    if created is None:
+        # 没有元数据的老条目：退回实体 mtime 判 TTL（不能直接当永不过期）。
+        try:
+            created = data_path.stat().st_mtime
+        except OSError:
+            return None
+    if ttl is None:
+        ttl = cache_ttl_s()
+    if ttl and ttl > 0:
+        cur = time.time() if now is None else float(now)
+        if cur - created > float(ttl):
+            cache_drop(root, key, ext)
+            return None
+    return data_path
+
+
+def cache_drop(root, key, ext=".bin"):
+    """删掉一条缓存。删失败不算错（别的进程可能正在读同一份）。"""
+    if root is None:
+        return False
+    data_path, meta_path = _cache_entry(root, key, ext)
+    gone = False
+    for p in (data_path, meta_path):
+        try:
+            p.unlink()
+            gone = True
+        except OSError:
+            pass
+    return gone
+
+
+def cache_serve(hit, dst):
+    """把命中条目原子复制到 dst（命中时要的正是"文件出现在 dl/ 下"）。
+
+    为什么拷贝而不是硬链接：dl/ 下的文件随后会被 ffmpeg 读、也可能被 --force 重下覆盖，
+    硬链接会让"重下换了内容、缓存条目跟着变"，两边共用一个 inode 的隐性耦合不值得省。
+    """
+    if hit is None:
+        return None
+    dst = Path(dst)
+
+    def _copy(fh):
+        with open(str(hit), "rb") as rf:
+            shutil.copyfileobj(rf, fh, 1024 * 1024)
+
+    return _publish_file(dst, _copy)
+
+
+def cache_json(root, key, producer, *, ext=".json", ttl=None, extra=None):
+    """检索结果缓存：命中直接返回解析后的 JSON，未命中调用 producer() 再落缓存。
+
+    只给**检索结果**这类"可重算但不该重复联网"的中间结果用（比如按关键词搜素材站
+    返回的候选清单）。producer 抛异常时**不写缓存**：把失败结果缓存下来比没有缓存更坏，
+    下一次会拿一份"上次失败"的记录当检索结果。
+    """
+    hit = cache_lookup(root, key, ext, ttl=ttl)
+    if hit is not None:
+        try:
+            return json.loads(Path(hit).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log("  [WARN] 检索结果缓存读不出来，按未命中重算：%s（%s）" % (hit, exc))
+            cache_drop(root, key, ext)
+    data = producer()
+    if root is not None:
+        try:
+            data_path, meta_path = _cache_entry(root, key, ext)
+            body = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+            _publish_file(data_path, lambda fh: fh.write(body))
+            doc = {"key": key, "bytes": len(body),
+                   "sha256": hashlib.sha256(body).hexdigest(),
+                   "created": time.time(), "created_at": _now(), "kind": "json"}
+            doc.update(extra or {})
+            _write_meta(meta_path, doc)
+        except OSError as exc:
+            log("  [WARN] 检索结果缓存写入失败（不影响本次）：%s" % exc)
+    return data
+
+
+def _cache_lock_path(root, key):
+    """同 key 的锁文件：<root>/.locks/<key 前两位>/<key>.lock。
+
+    按 key 前两位分片：不同 key 落在不同子目录，互不争抢；同 key 的并发请求
+    必然落在同一个文件上，才能合并成"只下一次"。
+    """
+    return Path(root) / ".locks" / key[:2] / (key + ".lock")
+
+
+def _acquire_cache_lock(path, *, timeout=CACHE_LOCK_TIMEOUT_S,
+                        stale_s=CACHE_LOCK_STALE_S, poll=0.05):
+    """抢同 key 的锁：抢到返回锁文件路径，等超时返回 None（调用方退回自己下载）。
+
+    用 os.open(O_CREAT|O_EXCL) 建锁，与 lockfile.py 同口径；区别是这里**愿意等**
+    （等别人下完就能直接命中），而 work 级锁是"抢不到就停手"。
+    """
+    p = str(path)
+    parent = os.path.dirname(os.path.abspath(p))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    deadline = time.time() + max(0.0, float(timeout))
+    while True:
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - os.path.getmtime(p)
+            except OSError:
+                age = 0.0
+            if age > float(stale_s):
+                # 持锁进程崩了（或被 kill -9）：收尸后重试。收尸失败也无所谓，
+                # 下一轮会再判一次，最坏是等满 timeout 后自己下。
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+                continue
+            if time.time() >= deadline:
+                return None
+            time.sleep(poll)
+        except OSError:
+            return None
+        else:
+            try:
+                os.write(fd, ("pid=%d %s" % (os.getpid(), _now())).encode("utf-8"))
+            finally:
+                os.close(fd)
+            return p
+
+
+def _release_cache_lock(path):
+    """只删自己持有的锁（内容里的 pid 对不上就不动）。"""
+    if not path:
+        return False
+    try:
+        with open(str(path), "rb") as fh:
+            body = fh.read(200).decode("utf-8", "replace")
+    except OSError:
+        return False
+    if ("pid=%d " % os.getpid()) not in body:
+        return False
+    try:
+        os.remove(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def have_ytdlp():
     """检测 yt-dlp（外部命令）。返回可用的调用前缀，或 None。
 
@@ -723,8 +1064,11 @@ def _http_download(url, dst, *, referer=None, user_agent=None, timeout=180):
     return dst
 
 
-def download(footage, src, *, force=False, format_sel=None):
+def _fetch_uncached(footage, src, *, force=False, format_sel=None):
     """把一个素材源落地成本地文件，返回 {path, skipped, bytes}（path 是**真实**路径）。
+
+    本函数只管"真的去拿文件"；缓存（命中 / 合并 / 原子发布）在外面的 download() 里。
+    拆开是为了缓存能单独测（--selftest 全程不联网），下载逻辑不必为测试改成可注入。
 
     三条路径（按可复现性排序）：
       1. 本地 path —— 直接可用，离线可复现（推荐用于回归样例）
@@ -770,7 +1114,9 @@ def download(footage, src, *, force=False, format_sel=None):
         args += ["--download-sections", "*%ss-%ss" % (a, b)]
     fs = format_sel or src.get("format_sel")
     if not fs:
-        fs = "ba" if kind == "audio" else "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/bv*+ba"
+        # 默认串只留一份（_DEFAULT_FORMAT_SEL）：它同时进缓存键（_fetch_spec），
+        # 两处各写一份的话，改了下载器的默认值而缓存键没跟，就会拿旧清晰度的缓存当新结果。
+        fs = "ba" if kind == "audio" else _DEFAULT_FORMAT_SEL
     args += ["-f", fs]
     if headers.get("Referer"):
         args += ["--referer", headers["Referer"]]
@@ -797,6 +1143,113 @@ def download(footage, src, *, force=False, format_sel=None):
     best = max(cand, key=lambda q: q.stat().st_size)
     remember_fetch(footage, src, best)
     return {"path": str(best), "skipped": False, "bytes": best.stat().st_size}
+
+
+_DEFAULT_FORMAT_SEL = "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/bv*+ba"
+
+
+def _fetch_spec(src, url, format_sel=None):
+    """整理一次下载"影响结果的全部输入"，缓存键与下载器共用同一份口径。
+
+    缓存键漏参数是缓存类事故的常见来源（改参数不生效，或两个不同请求共用一份结果）。
+    把"算键用的字段"和"真正下发的参数"绑在同一个 dict 上，新增参数时只改一处。
+    direct 的判定必须与 _fetch_uncached 里那条 if 完全同式：两处判得不一样，
+    yt-dlp 专用参数就会漏进直链分支的键里（或反之），造成缓存误共用。
+    """
+    headers = src.get("headers") or {}
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    kind = str(src.get("kind") or "").lower()
+    sections = list(src.get("sections") or [])
+    direct = bool(ext in (VIDEO_EXT + AUDIO_EXT + IMAGE_EXT) and not sections)
+    fmt = format_sel or src.get("format_sel")
+    if not fmt:
+        fmt = "ba" if kind == "audio" else _DEFAULT_FORMAT_SEL
+    return {"url": url, "headers": headers, "ext": ext or ".bin", "kind": kind,
+            "sections": sections, "direct": direct, "fmt": fmt,
+            "referer": headers.get("Referer"),
+            "user_agent": headers.get("User-Agent"),
+            "key": {"url": url, "kind": kind, "sections": sections,
+                    # 直链分支不用 format_sel：不放进键，否则同一个直链会因调用方
+                    # 顺手传的 format_sel 不同而命中不了自己的缓存。
+                    "format_sel": None if direct else fmt,
+                    "referer": headers.get("Referer"),
+                    "user_agent": headers.get("User-Agent")}}
+
+
+def download(footage, src, *, force=False, format_sel=None, work=None, use_cache=None):
+    """把一个素材源落地成本地文件，返回 {path, skipped, bytes[, cached]}。
+
+    在 _fetch_uncached 外面套一层素材缓存（SHA-256 键 + TTL + 原子发布 + 同 key 锁合并）。
+    开关与目录见 4.1 的 CACHE_* 常量：
+      * work 缺省时缓存放 <cwd>/work/.cache/footage；
+      * use_cache=False 或 VIDEO_STUDIO_FOOTAGE_CACHE_OFF=1 时完全不碰缓存，
+        行为与加缓存之前一致（返回 dict 也不多任何键）。
+    """
+    dst = source_path(footage, src)
+    root = cache_root(work=work, enabled=use_cache)
+    url = str(src.get("url") or "")
+    # 缓存关闭 / 本地文件源 / 没有 url：原样走老路径（失败也由老路径报它自己的错）。
+    if root is None or src.get("path") or not url:
+        return _fetch_uncached(footage, src, force=force, format_sel=format_sel)
+    # dl 下已经是完整文件：老逻辑会打 [skip]，这时再打一行 cache 只会让状态含混。
+    if dst.exists() and dst.stat().st_size > 1024 and not force:
+        return _fetch_uncached(footage, src, force=force, format_sel=format_sel)
+
+    spec = _fetch_spec(src, url, format_sel)
+    key = cache_key("fetch", spec["key"])
+
+    def _hit_result():
+        return {"path": str(dst), "skipped": False,
+                "bytes": dst.stat().st_size, "cached": True}
+
+    def _serve(hit, tag):
+        """命中 -> 原子复制到 dl/。复制失败（目标被占用等）退回真实下载，不中断出片。"""
+        try:
+            cache_serve(hit, dst)
+        except OSError as exc:
+            log("  [WARN] 素材缓存命中但落地失败（%s），退回真实下载：%s" % (tag, exc))
+            return False
+        log("  [cache] HIT  %s <- %s（%.1f MB，key=%s）"
+            % (dst.name, hit, hit.stat().st_size / 1048576.0, key[:12]))
+        remember_fetch(footage, src, dst)
+        return True
+
+    def _store(got):
+        try:
+            info = cache_store(root, key, got, ext=spec["ext"],
+                               meta={"url": spec["url"], "kind": spec["kind"],
+                                     "sections": spec["sections"],
+                                     "format_sel": spec["fmt"]})
+            log("  [cache] STORE %s（%.1f MB，sha256=%s…，key=%s）"
+                % (got.name, info["bytes"] / 1048576.0, info["sha256"][:12], key[:12]))
+        except OSError as exc:
+            log("  [WARN] 素材缓存写入失败（不影响本次出片）：%s" % exc)
+
+    if force:
+        # --force = "别信任何已有结果"：连缓存一起忽略，重下完后把缓存刷新成最新。
+        res = _fetch_uncached(footage, src, force=True, format_sel=format_sel)
+        _store(Path(res["path"]))
+        res["cached"] = False
+        return res
+
+    hit = cache_lookup(root, key, spec["ext"])
+    if hit is not None and _serve(hit, "直查"):
+        return _hit_result()
+    lock = _acquire_cache_lock(_cache_lock_path(root, key))
+    try:
+        # 等锁期间别人可能已经下完并写好缓存：二次检查才能真的"只下一次"。
+        hit = cache_lookup(root, key, spec["ext"])
+        if hit is not None and _serve(hit, "等锁后"):
+            return _hit_result()
+        log("  [cache] MISS %s（key=%s）" % (dst.name, key[:12]))
+        if lock is None:
+            log("  [cache] 等同 key 的下载超时，本次自己下（不阻塞出片）")
+        res = _fetch_uncached(footage, src, force=force, format_sel=format_sel)
+        _store(Path(res["path"]))
+        res["cached"] = False
+        return res
+    finally:
+        _release_cache_lock(lock)
 
 
 
@@ -866,11 +1319,16 @@ def source_usage(edl):
             "per_source": per_src, "max_consecutive": max_run,
             "duplicate_windows": dupes}
 
-def fetch_all(footage, *, force=False):
+def fetch_all(footage, *, force=False, work=None, use_cache=None):
+    """批量落地所有素材源；work/use_cache 透传给 download 的素材缓存。
+
+    带默认值是为了不改调用方（footage.py 现在只传 force）：缺省时缓存落在
+    <cwd>/work/.cache/footage，想跟 --work 对齐的调用方再显式传 work。
+    """
     out = {}
     for sid, src in source_map(footage).items():
         log("== fetch %s" % sid)
-        out[sid] = download(footage, src, force=force)
+        out[sid] = download(footage, src, force=force, work=work, use_cache=use_cache)
     return out
 
 
@@ -1019,3 +1477,223 @@ def locate_report(hits, keywords=None):
     for h in hits:
         lines.append("%8.2f-%8.2f  score=%d  %s" % (h["a"], h["b"], h["score"], h["text"][:60]))
     return "\n".join(lines)
+
+
+# ============================================================================
+# 7. selftest：素材缓存三件套的回归（--selftest 用）
+# ============================================================================
+
+def _selftest():
+    """内置回归：命中复用 / TTL 过期 / 原子发布 / 关闭开关 / 同 key 锁合并 / 失败不缓存。
+
+    纯标准库、不联网、不碰真实 work（全程临时目录），秒级返回。
+    只测缓存层，不测下载：下载要联网，而缓存的价值恰恰是"命中时不用联网"，
+    所以把缓存和下载拆成两层（download / _fetch_uncached）正是为了让这里能离线跑。
+    """
+    import tempfile
+
+    # 被管道/文件重定向时切 UTF-8：用例名是中文，Windows 控制台默认 cp936 会直接抛编码错。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    total = [0, 0]
+
+    def check(name, ok, detail=""):
+        total[0] += 1
+        if not ok:
+            total[1] += 1
+        print("  %s %s%s" % ("PASS" if ok else "FAIL", name,
+                            ("  -> " + str(detail)) if detail else ""))
+
+    # 自检必须在受控环境里跑：外部若设了 CACHE_* 变量，测出来的就不是默认行为。
+    saved_env = {k: os.environ.get(k) for k in (CACHE_DIR_ENV, CACHE_TTL_ENV, CACHE_OFF_ENV)}
+    for k in saved_env:
+        os.environ.pop(k, None)
+    try:
+        payload = {"url": "https://example.invalid/a.mp4", "kind": "video"}
+        k1 = cache_key("fetch", payload)
+        k2 = cache_key("fetch", {"kind": "video", "url": "https://example.invalid/a.mp4"})
+        k3 = cache_key("fetch", {"url": "https://example.invalid/b.mp4", "kind": "video"})
+        check("cache_key 是 64 位 SHA-256 十六进制",
+              len(k1) == 64 and all(c in "0123456789abcdef" for c in k1), k1[:16])
+        check("cache_key 对字段顺序不敏感", k1 == k2, "%s vs %s" % (k1[:12], k2[:12]))
+        check("cache_key 随输入变化", k1 != k3, k1[:12])
+
+        with tempfile.TemporaryDirectory(prefix="footagekit-cache-") as tmp:
+            root = Path(tmp)
+            origin = root / "origin.bin"
+            origin.write_bytes(b"frame" * 1024)
+
+            # 1) 写入 -> 命中 -> 复制到目标：命中路径字节必须与写入时一致
+            info = cache_store(root, k1, origin, ext=".mp4", meta={"url": payload["url"]})
+            hit = cache_lookup(root, k1, ".mp4")
+            check("写入后可命中且字节一致",
+                  hit is not None and Path(str(hit)).read_bytes() == origin.read_bytes(),
+                  info["sha256"][:12] if info else None)
+            out = root / "dl" / "a.mp4"
+            cache_serve(hit, out)
+            check("命中复制到 dl/ 且字节一致",
+                  out.is_file() and out.read_bytes() == origin.read_bytes(), out)
+
+            # 2) TTL：未过 -> 命中；过期 -> 未命中且条目被回收
+            check("TTL 内命中", cache_lookup(root, k1, ".mp4", ttl=3600) is not None)
+            check("TTL 过期判未命中",
+                  cache_lookup(root, k1, ".mp4", ttl=60, now=time.time() + 3600) is None)
+            data_path, meta_path = _cache_entry(root, k1, ".mp4")
+            check("过期条目被回收（实体与元数据都删）",
+                  not data_path.exists() and not meta_path.exists(),
+                  "%s / %s" % (data_path.name, meta_path.name))
+
+            # 3) TTL<=0 = 不过期（长期归档用）
+            cache_store(root, k1, origin, ext=".mp4")
+            check("ttl<=0 不过期",
+                  cache_lookup(root, k1, ".mp4", ttl=0,
+                               now=time.time() + 10 ** 9) is not None)
+            cache_drop(root, k1, ".mp4")
+
+            # 4) 原子性：写到一半抛异常 -> 目标不出现、临时文件不残留
+            target = root / "atomic" / "payload.bin"
+
+            def _half(fh):
+                fh.write(b"half")
+                raise RuntimeError("模拟下载中断")
+
+            raised = False
+            try:
+                _publish_file(target, _half)
+            except RuntimeError:
+                raised = True
+            leftovers = [p.name for p in target.parent.iterdir()] if target.parent.exists() else []
+            check("写一半失败 -> 目标不存在", raised and not target.exists(), leftovers)
+            check("写一半失败 -> 不留临时文件", not leftovers, leftovers)
+
+            # 5) Ctrl-C 走 BaseException，同样必须清理
+            def _abort(fh):
+                fh.write(b"half")
+                raise KeyboardInterrupt
+
+            raised = False
+            try:
+                _publish_file(target, _abort)
+            except KeyboardInterrupt:
+                raised = True
+            leftovers = [p.name for p in target.parent.iterdir()]
+            check("中断（BaseException）也不留半截",
+                  raised and not target.exists() and not leftovers, leftovers)
+
+            # 6) 失败不污染已有缓存：第二次 store 失败后，旧条目仍完整可命中
+            cache_store(root, k1, origin, ext=".mp4")
+            before = cache_lookup(root, k1, ".mp4")
+            try:
+                cache_store(root, k1, root / "missing.bin", ext=".mp4")
+            except OSError:
+                pass
+            after = cache_lookup(root, k1, ".mp4")
+            check("store 失败不影响已有条目",
+                  before is not None and after is not None
+                  and Path(str(before)).read_bytes() == Path(str(after)).read_bytes())
+            cache_drop(root, k1, ".mp4")
+
+            # 7) 同 key 并发合并：锁被占时第二个请求等到超时返回 None（不抛、不卡死）
+            lock_path = _cache_lock_path(root, k1)
+            held = _acquire_cache_lock(lock_path, timeout=0.0)
+            check("抢锁成功", held is not None, lock_path)
+            if held is not None:
+                check("同 key 第二个请求等不到就放弃（返回 None 而非抛错）",
+                      _acquire_cache_lock(lock_path, timeout=0.0) is None)
+                check("不同 key 落在不同锁路径",
+                      _cache_lock_path(root, k3) != lock_path, _cache_lock_path(root, k3))
+                check("释放只删自己持有的锁",
+                      _release_cache_lock(held) and not lock_path.exists())
+                again = _acquire_cache_lock(lock_path, timeout=0.0)
+                check("锁释放后可重新抢到", again is not None)
+                _release_cache_lock(again)
+
+                # 持锁进程被 kill -9 的场景：mtime 超过陈旧阈值后可以被收尸
+                stale = _acquire_cache_lock(lock_path, timeout=0.0)
+                if stale is not None:
+                    old = time.time() - (CACHE_LOCK_STALE_S + 60)
+                    os.utime(str(lock_path), (old, old))
+                    reclaimed = _acquire_cache_lock(lock_path, timeout=0.0)
+                    check("陈旧锁可被收尸后重抢", reclaimed is not None)
+                    _release_cache_lock(reclaimed)
+                else:
+                    check("陈旧锁用例准备", False, "抢不到锁")
+
+            # 8) 检索结果缓存：命中不重复调用 producer；producer 失败绝不落缓存
+            jkey = cache_key("search", {"q": "茅台 素材"})
+            calls = [0]
+
+            def _producer():
+                calls[0] += 1
+                return {"hits": [{"url": "https://example.invalid/1.mp4"}]}
+
+            first = cache_json(root, jkey, _producer)
+            second = cache_json(root, jkey, _producer)
+            check("检索结果命中不重复调用 producer",
+                  first == second and calls[0] == 1, "calls=%d" % calls[0])
+
+            bad_key = cache_key("search", {"q": "这次失败了"})
+
+            def _bad():
+                raise RuntimeError("检索失败")
+
+            raised = False
+            try:
+                cache_json(root, bad_key, _bad)
+            except RuntimeError:
+                raised = True
+            check("producer 失败不写缓存",
+                  raised and cache_lookup(root, bad_key, ".json") is None)
+
+        # 9) 开关与覆盖：关闭后完全不碰缓存；env 覆盖目录 / TTL
+        check("未设 env 时默认开启", cache_enabled())
+        os.environ[CACHE_OFF_ENV] = "1"
+        check("VIDEO_STUDIO_FOOTAGE_CACHE_OFF=1 -> cache_root 返回 None",
+              cache_root(work="work") is None and cache_enabled() is False)
+        os.environ.pop(CACHE_OFF_ENV, None)
+        check("显式 enabled=False 同样不写缓存", cache_root(work="work", enabled=False) is None)
+        check("缺省目录在 work 体系内",
+              cache_root() == Path.cwd() / "work" / ".cache" / "footage", cache_root())
+        check("work 参数改变缺省目录",
+              cache_root(work=Path("tmp-x")) == Path("tmp-x") / ".cache" / "footage")
+        custom = os.path.join("D:", "cache-root")
+        os.environ[CACHE_DIR_ENV] = custom
+        check("env 目录覆盖", cache_root(work=Path("tmp-x")) == Path(custom))
+        os.environ.pop(CACHE_DIR_ENV, None)
+        os.environ[CACHE_TTL_ENV] = "123"
+        check("env TTL 覆盖", cache_ttl_s() == 123.0, cache_ttl_s())
+        os.environ[CACHE_TTL_ENV] = "abc"
+        check("非法 TTL 退回默认（并告警）", cache_ttl_s() == float(DEFAULT_CACHE_TTL_S),
+              cache_ttl_s())
+        os.environ.pop(CACHE_TTL_ENV, None)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    print("  %d 条用例：PASS %d / FAIL %d"
+          % (total[0], total[0] - total[1], total[1]))
+    return 0 if total[1] == 0 else 1
+
+
+def main(argv=None):
+    """本模块是库，CLI 只提供 --selftest（正式入口是 python footage.py）。"""
+    ap = argparse.ArgumentParser(
+        description="素材取材层：契约 / probe / 治理 / fetch / 转写 / 定位")
+    ap.add_argument("--selftest", action="store_true",
+                    help="跑内置用例（纯标准库、不联网、<3 秒）")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        return _selftest()
+    ap.error("要么 --selftest —— 本模块是库，正式入口是 python footage.py")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -437,8 +437,13 @@ def signoff_state(work, current_hash):
 def append_cost(work, stage, wall_s, **extra):
     """work/cost.jsonl —— 每 stage 一行实测（排期公式从没被验证过，这是它的对照）。"""
     os.makedirs(str(work), exist_ok=True)
+    # 调用方传 run_id（Python 命名习惯），落盘统一成 camelCase 的 runId：
+    # read_cost / render_report 按 "runId" 过滤，两边拼写不一致的话过滤永远读不到（实测踩过）。
+    rid = extra.pop("run_id", extra.pop("runId", None))
     row = dict(at=time.time(), atText=time.strftime("%Y-%m-%d %H:%M:%S"),
                stage=str(stage), wall_s=round(float(wall_s), 3))
+    if rid:
+        row["runId"] = str(rid)
     for k, v in extra.items():
         if v is not None:
             row[k] = v
@@ -450,7 +455,17 @@ def append_cost(work, stage, wall_s, **extra):
     return p
 
 
-def read_cost(work):
+def read_cost(work, run_id=""):
+    """读 work/cost.jsonl；给了 run_id 就只回**这一轮**的行。
+
+    为什么要过滤：cost.jsonl 是跨运行追加的（--resume / 改一句重渲 / 反复迭代都
+    往同一个 work/ 写）。报告里的「三、耗时台账」若把历史全部加起来，一个迭代了
+    十几次的工程会得到一张「合计 8 分钟」的账单，而本次运行实际只有 40 秒——
+    数字看着精确、含义却是错的（实测同一 work 连跑三次：合计 47.4s，本次约 24s）。
+
+    旧台账没有 runId 字段（升级前写的）：这时**不过滤**，由调用方在报告里注明
+    「含历史运行」，而不是假装干净地算出一个小数字。
+    """
     p = os.path.join(str(work), "cost.jsonl")
     rows = []
     try:
@@ -465,7 +480,27 @@ def read_cost(work):
                     continue
     except OSError:
         return []
-    return rows
+    want = str(run_id or "").strip()
+    if not want or not rows:
+        return rows
+    # 有 runId 的行才算"可归因"。全是旧格式（没有 runId）时不过滤，
+    # 由调用方在报告里注明"含历史运行"——那比假装算出一个干净的小数字诚实。
+    if not any(isinstance(r, dict) and r.get("runId") for r in rows):
+        return rows
+    return [r for r in rows
+            if isinstance(r, dict) and str(r.get("runId") or "").strip() == want]
+
+
+def _cost_run_ids(rows):
+    """台账里出现过的 runId（按首次出现顺序）。给报告判断「这一轮有没有信息」。"""
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rid = str(r.get("runId") or "").strip()
+        if rid and rid not in out:
+            out.append(rid)
+    return out
 
 
 # ---------------------------------------------------------------- 报告
@@ -634,8 +669,21 @@ def render_report(work, out=None):
     L.append("")
     L.append("## 三、耗时台账（`work/cost.jsonl` 实测，非估算）")
     L.append("")
-    rows = read_cost(work)
+    _all_cost = read_cost(work)
+    rows = read_cost(work, g.get("runId") or "")
+    _stale_rows = not any(isinstance(r, dict) and r.get("runId") for r in rows)
+    # 作用域外还有几次运行，也在报告里点名：让读报告的人知道"小数字不是漏统计"。
+    _other_runs = [r for r in _cost_run_ids(_all_cost)
+                   if r != str(g.get("runId") or "")]
     if rows:
+        if not _stale_rows and _other_runs:
+            L.append("> 注：work/cost.jsonl 里还有 %d 次历史运行（%s），下表只统计本次运行 %s。"
+                     % (len(_other_runs), "、".join("`%s`" % x for x in _other_runs[:4]),
+                        "`%s`" % (g.get("runId") or "-")))
+            L.append("")
+        if _stale_rows:
+            L.append("> 注：这批记录里没有 runId 字段（升级前的旧台账），下表是**全部历史运行**的合计，不等于本次运行耗时。")
+            L.append("")
         L.append("| stage | 墙钟 | 备注 |")
         L.append("|---|---|---|")
         total = 0.0

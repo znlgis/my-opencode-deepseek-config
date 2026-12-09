@@ -15,7 +15,14 @@ PIL 路线的十种构图各自摆绝对坐标（kicker/title/sub/panel），一
 每画一行就记一条最终落笔矩形（align/tracking/视差/入场偏移都已算进去）。
 
 判定（按场景，取段内若干关键帧）：
+  * 采样点必须覆盖**逐字显现期**：语句/引文在 min(1.6, dur*0.45) 秒内逐字显现，
+    旧版只取 0.35/0.55/0.8，对 5.5 s 的段而言 0.35 已经落在显现结束之后——
+    实测一个 56 px 的字形重叠连续躲过三轮全量 QA。现在前置 0.05/0.10/0.18。
   * 两个不同文本的框**相交面积** >= 较小框面积的 18% -> error；
+  * 同一帧里两处画了**归一化后相同**的文字（去标点/空白）-> warning：
+    典型成因是中部标签缺省回退 sub，同一句在中部与底部各画一遍（"信息说两遍"，
+    不是几何压盖，旧判据一条都不报）。不升级为 error：老剧本没有 midcap 时
+    这是既有行为，按"只加不改"的兼容口径先告警。
   * 框越出 SAFE 安全区（上下左右各 2px 容差）-> error；
   * 框落进字幕带 SUB_BAND -> warning（字幕带由 frame 层叠在画面上，正文不该压进去）；
   * 角色为 hud / number / decor 的框不参与两两相交判定（设计允许它们与正文重叠）；
@@ -86,10 +93,44 @@ def find_conflicts(boxes, safe=None, sub_band=None):
                 errs.append("文字压盖 %.0f%%：%r 与 %r（框 %s / %s）"
                             % (frac * 100, str(a[0])[:16], str(b[0])[:16],
                                [int(x) for x in a[1:5]], [int(x) for x in b[1:5]]))
+    # 同帧重复文字（归一化后相同）：不是压盖，是"同一句话在屏幕上出现两遍"。
+    # 旧判据只算几何相交，于是"中部标签回退 sub"这种重复一条都不报——
+    # 实测独立评审为此连开 7 轮。这里只记 warning：老剧本没有 midcap 是既有行为。
+    seen = {}
+    for b in body:
+        key = _norm_text(b[0])
+        if len(key) < 2:
+            continue
+        first = seen.get(key)
+        if first is None:
+            seen[key] = b
+            continue
+        warns.append("同帧重复文字 %r：两处都画了同一句（y=%.0f 与 y=%.0f）"
+                     % (str(b[0])[:18], first[2], b[2]))
     return errs, warns
 
 
-def _scene_frames(scene, fracs=(0.35, 0.55, 0.8)):
+def _norm_text(text):
+    """归一化：去掉空白与标点，只留可判"是不是同一句话"的字符。"""
+    out = []
+    for ch in str(text or ""):
+        if ch.isspace():
+            continue
+        if ch.isalnum() or "\u4e00" <= ch <= "\u9fff":
+            out.append(ch)
+    return "".join(out)
+
+
+# 采样点：前三帧专门覆盖逐字显现期（语句/引文在 min(1.6, dur*0.45) 秒内显完），
+# 后三帧看落定后的版式。只取后三帧会让"显现期字形重叠"结构性逃检——实测连续三轮
+# 全量 QA 都没看见 56 px 的重叠，根因就在这里。
+REVEAL_FRACS = (0.05, 0.10, 0.18)
+_SETTLED_FRACS = (0.35, 0.55, 0.8)
+
+
+def _scene_frames(scene, fracs=None):
+    if fracs is None:
+        fracs = REVEAL_FRACS + _SETTLED_FRACS
     dur = float(scene.get("dur") or 0.0)
     return [max(0.0, min(dur - 1e-3, dur * float(f))) for f in fracs]
 

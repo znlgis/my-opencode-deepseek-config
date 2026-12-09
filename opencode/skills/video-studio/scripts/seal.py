@@ -186,12 +186,12 @@ def _load_json(path, default=None):
         return default
 
 
-def _run_id(work):
-    """运行编号取 gates.json 的 runId（那是这一版的门禁账本标签）；没有就留空。"""
+def _run_meta(work):
+    """(运行编号, 渲染内容指纹)：都取 gates.json（那是这一版的门禁账本）；没有就留空。"""
     g = _load_json(os.path.join(work, "gates.json"), default=None)
     if isinstance(g, dict):
-        return str(g.get("runId") or "")
-    return ""
+        return str(g.get("runId") or ""), str(g.get("contentHash") or "")
+    return "", ""
 
 
 def _missing_required(work, out_dir, script, facts):
@@ -343,10 +343,15 @@ def cmd_seal(a):
                          "dst": dst_rel, "bytes": int(st.st_size),
                          "sha256": _sha256_file(dst), "mtime": round(float(st.st_mtime), 3)})
             total += int(st.st_size)
+        run_id, src_hash = _run_meta(work)
         manifest = {"schema": SCHEMA,
                     "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "contentHashAlgo": HASH_ALGO,
-                    "runId": _run_id(work),
+                    "runId": run_id,
+                    # 封存时的**渲染内容指纹**（gates.json 的 contentHash）：只用于
+                    # --verify 判断"这份快照还是不是当前这一版"，不参与包指纹计算
+                    # （不塞进 _meta_payload：那会改掉所有既有 schema=2 快照的复算口径）。
+                    "sourceContentHash": src_hash,
                     "fileCount": len(rows),
                     "bytesTotal": total,
                     "dest": dest,
@@ -373,6 +378,43 @@ def cmd_seal(a):
     print("  复核：python <SKILL_DIR>/scripts/seal.py --work %s --out %s --dest %s --verify"
           % (work, a.out, a.dest))
     return 0
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _stale_reason(manifest, work, out_dir):
+    """快照与当前交付是否对得上：对不上返回原因串，对得上返回 ""。
+
+    与 contentHash 的区别（别混）：
+      * MANIFEST.contentHash = **包指纹**（包内文件 + 清单元数据），回答"包有没有被动过"；
+      * work/gates.json 的 contentHash = **本次渲染的内容指纹**，回答"这是哪一版素材渲的"。
+    两者同名不同义，所以这里读 gates.json 的 runId / contentHash 做对照，
+    而不是拿 MANIFEST 的 contentHash 去跟 QC 报告比——那会得出"永远不一致"的假告警。
+    """
+    gates = _read_json(os.path.join(work, "gates.json"))
+    if not isinstance(gates, dict):
+        return ""
+    want_run = str(gates.get("runId") or "")
+    got_run = str(manifest.get("runId") or "")
+    # 两边都非空才比：空串是"这份快照/这份账本没有该字段"，不是"值不同"。
+    # 真值是"一边有一边没有"这种半残状态也要报——那说明封存与账本不是同一次运行。
+    if bool(want_run) != bool(got_run):
+        return "runId 一边有一边没有（封存=%r，账本=%r）：不是同一次运行" % (got_run, want_run)
+    if want_run and got_run and want_run != got_run:
+        return "封存时 runId=%s，当前 work/gates.json 是 %s" % (got_run, want_run)
+    want_hash = str(gates.get("contentHash") or "")
+    got_hash = str(manifest.get("sourceContentHash") or "")
+    if bool(want_hash) != bool(got_hash) and want_hash:
+        return "封存时没有 contentHash，当前账本是 %s：快照早于本次出片" % want_hash
+    if want_hash and got_hash and want_hash != got_hash:
+        return "封存时内容指纹=%s，当前是 %s" % (got_hash, want_hash)
+    return ""
 
 
 def cmd_verify(a):
@@ -446,9 +488,18 @@ def cmd_verify(a):
               "（MANIFEST.json 被编辑过？）")
         return 1
     print("SEAL OK %d files" % len(manifest["files"]))
-    print("  contentHash=%s  runId=%s  封装于 %s"
+    print("  包指纹 packageHash=%s  runId=%s  封装于 %s"
           % (manifest.get("contentHash"), manifest.get("runId") or "-",
              manifest.get("createdAt") or "-"))
+    # ---- 快照是否仍对应当前交付（与"包有没有被动过"是两件事）----
+    # 事故（2026-12-08 会话）：重新出片后旧封存包仍打印 SEAL OK，因为 verify 只验包内
+    # 一致性；交付时必须人工比对 runId 才发现包里是上一版成片。这里读 work/gates.json
+    # 对照，过期只**告警**不改判定（旧包本身没坏），但绝不再让"OK"被当成"可交付"。
+    stale = _stale_reason(manifest, a.work, a.out)
+    if stale:
+        print("  [WARN] 快照已过期：%s" % stale)
+        print("         重新封装：seal.py --work %s --out %s --dest %s --force"
+              % (a.work, a.out, a.dest))
     if legacy:
         # 旧快照不判失败（向后兼容），但必须把"没验什么"说清楚，否则又是一次假绿。
         print("  注意：这是 schema<2 的旧快照（无 contentHashAlgo）：contentHash 只覆盖文件，"

@@ -54,6 +54,10 @@ RENDER_ARG_ALLOW = frozenset((
     "--strict-stale", "--allow-stale", "--no-gate", "--require-proposal",
     "--llm-routing", "--llm-cache-min", "--llm-output-budget", "--no-cost",
     "--qa-quick", "--no-asr", "--vmaf", "--no-preflight", "--deterministic", "--run-id",
+    # 选择性重渲（v3.8.1）：段号 1-based + 只渲过时段。两个都必须进白名单——
+    # 批量/一条命令路径下父进程解析完就丢，用户写 --render-arg=--segments 3 会被静默忽略，
+    # 于是"我只动了第 3 段"变成整片重渲（这正是白名单存在的原因）。
+    "--segments", "--only-stale",
 ))
 
 # render.py 认识、但 make 不许透传的选项。
@@ -346,12 +350,12 @@ def _state(film="film.json", work="work", out=""):
         first = _proposal_candidates(work)[0]
         return dict(step="confirm", why=pdetail,
                     cmd="python <SKILL_DIR>/scripts/make.py auto --candidate %s" % first,
-                    detail="先看 work/proposals/rev1/_compare.png；换一个就改 --candidate（候选：%s）"
+                    detail="先看 " + _compare_hint(work) + "；换一个就改 --candidate（候选：%s）"
                            % " / ".join(_proposal_candidates(work)[:6]))
     if pst in ("absent", "draft", "broken", "stale"):
         return dict(step="propose", why=pdetail,
                     cmd='python <SKILL_DIR>/scripts/make.py auto --brief "%s"' % (idesc or "题材")[:80],
-                    detail="出候选后亲眼看 work/proposals/rev1/_compare.png，再 --candidate <id> 确认")
+                    detail="出候选后亲眼看并排对比图（propose 结束时会打印 _compare.png 的实际路径），再 --candidate <id> 确认")
     out_path = out or os.path.join("out", "film.mp4")
     qc = os.path.join(os.path.dirname(out_path), "QC-REPORT.md")
     # 先看**成片**，再看 timeline：成片在而 work/ 被清掉是常见情形（换机、清理磁盘），
@@ -523,8 +527,23 @@ def _note(a, msg):
         print(msg)
 
 
-def _fail(step, rc, tail, log_name):
-    print("[%s] 失败（退出码 %d）。日志：work/logs/%s.log" % (step, rc, log_name))
+def _fail(step, rc, tail, log_name, a=None, work=
+          "work"):
+    """失败回报。给了 a 且 a.json 时，stdout 只放一条 JSON，人读文本走 stderr。
+
+    为什么必须分开：`auto --json` 存在的唯一目的就是让编排方 json.loads(stdout)，
+    省掉解析人读日志。以前失败分支无条件 print 到 stdout，于是最常见的两个停点
+    （缺必答题、--set 写错题 id）都吐人读文本——编排方要么崩、要么回退去啃日志，
+    正是这个开关要消灭的东西。成功路径早就走 _note 了，失败路径是漏网。
+    """
+    log_path = os.path.join(str(work), "logs", log_name + ".log")
+    msg = "[%s] 失败（退出码 %d）。日志：%s" % (step, rc, log_path)
+    if a is not None and getattr(a, "json", False):
+        print(json.dumps(dict(ok=False, need="fail", step=step, rc=int(rc),
+                              log=log_path, why=tail), ensure_ascii=False))
+        sys.stderr.write(msg + "\n" + str(tail) + "\n")
+        return 1
+    print(msg)
     print(tail)
     return 1
 
@@ -599,7 +618,7 @@ def _ensure_intake(a, brief):
             print("[intake] 还没问答完，但题目解析失败（intake.py 的输出格式变了？）。"
                   "先跑：python <SKILL_DIR>/scripts/intake.py --work %s --questions" % a.work)
             return 2, ""
-        return _fail("intake --questions", rc, tail, "intake-questions"), ""
+        return _fail("intake --questions", rc, tail, "intake-questions", a, a.work), ""
     if not any(str(s).startswith("topic:") for s in sets) and brief:
         sets = ["topic:" + brief] + list(sets)
     # brief 里写明的时长必须落到 duration 答案上：只给 --brief "30 秒科普" 时，
@@ -617,22 +636,57 @@ def _ensure_intake(a, brief):
     args.append("--defaults")
     rc, tail, out = _run("intake.py", args, "intake", work=a.work)
     if rc != 0:
-        return _fail("intake --set", rc, tail, "intake"), ""
+        return _fail("intake --set", rc, tail, "intake", a, a.work), ""
     rc, tail, out = _run("intake.py", ["--work", a.work, "--finalize"], "intake-finalize", work=a.work)
     if rc == 2:
         # 还缺必答题：把缺的题名点出来（这是"要用户回答"，不是错误）
-        m = re.search(r"还没答完（\d+）：([^\n]+)", out)
-        print("[intake] 还缺必答题：%s" % (m.group(1) if m else "见日志"))
-        print('  python <SKILL_DIR>/scripts/make.py auto --brief "<一句话>" '
-              '--set topic:<答案> [--set duration:30s ...]')
+        m = re.search(r"还没答完（\\d+）：([^\\n]+)", out)
+        _missing_hint = m.group(1) if m else "见日志"
+        _next = ('python <SKILL_DIR>/scripts/make.py auto --brief "<一句话>" '
+                 '--set topic:<答案> [--set duration:30s ...]')
+        # --json 下 stdout 只留 JSON（缺必答题是最常见的停点，编排方要能直接解析）。
+        if getattr(a, "json", False):
+            print(json.dumps(dict(ok=False, need="intake", why="还缺必答题",
+                                  missing=_missing_hint, cmd=_next), ensure_ascii=False))
+            sys.stderr.write("[intake] 还缺必答题：%s\n  %s\n" % (_missing_hint, _next))
+        else:
+            print("[intake] 还缺必答题：%s" % _missing_hint)
+            print('  ' + _next)
         return 2, ""
     if rc != 0:
-        return _fail("intake --finalize", rc, tail, "intake-finalize"), ""
+        return _fail("intake --finalize", rc, tail, "intake-finalize", a, a.work), ""
     st, detail = _intake_state(a.work)
     if st != "finalized":
         print("[intake] 还没答完：%s" % detail)
         return 2, ""
     return 0, detail
+
+
+def _compare_hint(work):
+    """当前这一版候选的并排对比图路径（work/proposals/revN/_compare.png）。
+
+    为什么不能写死 rev1：propose.py 收到改稿反馈时是**追加** rev2 而不是覆盖 rev1
+    （历史必须留着，见 _next_rev 的说明），于是"改过一次再提案"的工程里 rev1 是上一版。
+    写死 rev1 会让提示指向旧截图——用户照着旧图挑候选，看到的根本不是这次的三个方案；
+    work 被清过而只剩 rev2 时，指向的还是个不存在的文件（实测两种都复现）。
+    """
+    rev = 0
+    d = _json(os.path.join(str(work), "proposal.json"))
+    if isinstance(d, dict):
+        try:
+            rev = int(d.get("rev") or 0)
+        except (TypeError, ValueError):
+            rev = 0
+    if rev <= 0:
+        base = os.path.join(str(work), "proposals")
+        try:
+            names = os.listdir(base)
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith("rev") and name[3:].isdigit():
+                rev = max(rev, int(name[3:]))
+    return os.path.join(str(work), "proposals", "rev%d" % (rev or 1), "_compare.png")
 
 
 def _proposal_candidates(work):
@@ -659,7 +713,7 @@ def _ensure_proposal(a, brief):
                                       cmd="make.py auto --candidate " + first),
                                  ensure_ascii=False))
                 return 2
-            print("[propose] %s。挑一个（看完 work/proposals/rev1/_compare.png）：" % pdetail)
+            print("[propose] %s。挑一个（看完 %s）：" % (pdetail, _compare_hint(a.work)))
             print("  python <SKILL_DIR>/scripts/make.py auto --candidate " + first)
             if ids:
                 print("  候选：" + " / ".join(ids[:6]))
@@ -670,7 +724,7 @@ def _ensure_proposal(a, brief):
                                             "--confirm", "--candidate", a.candidate],
                              "propose-confirm", work=a.work)
         if rc != 0:
-            return _fail("propose --confirm", rc, tail, "propose-confirm")
+            return _fail("propose --confirm", rc, tail, "propose-confirm", a, a.work)
         # --json 的契约是 stdout 只有 JSON：进度类提示走 stderr。
         _note(a, "[propose] 已确认候选 %s，设计冻结到 work/design.json" % a.candidate)
         return 0
@@ -682,16 +736,16 @@ def _ensure_proposal(a, brief):
         args += ["--seed", str(a.seed)]
     rc, tail, out = _run("propose.py", args, "propose", work=a.work)
     if rc != 0:
-        return _fail("propose", rc, tail, "propose")
+        return _fail("propose", rc, tail, "propose", a, a.work)
     ids = _proposal_candidates(a.work)
     first = ids[0] if ids else "A"
     if a.json:
         print(json.dumps(dict(ok=False, need="confirm", candidates=ids[:6],
                               cmd="make.py auto --candidate " + first,
-                              compare="work/proposals/rev1/_compare.png"),
+                              compare=_compare_hint(a.work)),
                          ensure_ascii=False))
         return 2
-    print("[propose] 候选已出（work/proposals/rev1/_compare.png）。挑一个再确认：")
+    print("[propose] 候选已出（%s）。挑一个再确认：" % _compare_hint(a.work))
     print("  python <SKILL_DIR>/scripts/make.py auto --candidate " + first)
     return 2
 
@@ -745,6 +799,15 @@ def cmd_auto(a):
     st, b = _intake_state(work)
     if st == "finalized" and not brief:
         brief = b
+    if st == "finalized" and brief and b and brief.strip() != b.strip():
+        # 已定稿后又给了**不同的** --brief：propose 以 intake 答案合成的 brief 为准
+        # （_intake_gate 把两者合并、问诊优先），这句 --brief 只被当"额外补充"拼进去，
+        # 于是改了题材也换不掉旧答案——实测"换一句 brief 重跑"仍按旧主题提案，
+        # 且报的错还是上一轮那句（用户以为改的没生效）。
+        # --brief 的文档语义是"问诊没答完时用"，所以这里**不改变行为**，只把这件事说出来，
+        # 并给出真正能改答案的命令（与 3.8.0 修 --set 静默失效同一处置口径：不许静默）。
+        _note(a, "[intake] 问诊已定稿，本次 --brief 只作补充；主题仍按 work/intake.json 的答案"
+                 "「%s」走。要换主题：--set topic:...（或删掉 work/intake.json 重新问诊）" % b[:40])
     # 已定稿时**显式 --set 也要重新落盘**（否则用户按 propose 的报错改答案会静默无效，
     # 见 _ensure_intake 里的说明）。没有 --set 就完全不动问诊，维持"已定稿不再跑 intake"的语义。
     if st != "finalized" or (a.sets or []):
@@ -832,7 +895,7 @@ def cmd_verify(a):
         rc, tail, text = _run("render.py", ["--script", film, "--work", work,
                                            "--out", out, "--stage", "review"], "review")
         if rc != 0:
-            return _fail("review", rc, tail, "review")
+            return _fail("review", rc, tail, "review", a, a.work)
         print("[review] 评审包已出：work/review/PACKET.md（派干净上下文评审者，15 分钟内给结论）")
         n, gates = _signoff_summary(work)
         missing = [g for g in gates if g not in _signed_ids(work)]
@@ -880,10 +943,13 @@ def cmd_fix(a):
     if not _has(work):
         print("还没有 work/：先出片（make.py auto）")
         return 2
+    # fix 是**只读**命令（SKILL.md 与 --help 都这么承诺：next / fix / report 绝不写盘）。
+    # 两处原来都错了：write_log 默认 True 于是在 cwd 里建出 work/logs/explain.log；
+    # 而且没传 work=，--work mywork 时日志落在 ./work/logs（不属于本工程）。
     rc, tail, text = _run("render.py", ["--script", film, "--work", work, "--stage", "explain"],
-                          "explain")
+                          "explain", work=work, write_log=False)
     if rc != 0:
-        return _fail("explain", rc, tail, "explain")
+        return _fail("explain", rc, tail, "explain", a, work)
     bad = [ln for ln in text.splitlines() if ln.startswith("!!")]
     if not bad:
         print("[fix] 没有过时的阶段（work/manifest.json 判定）。")

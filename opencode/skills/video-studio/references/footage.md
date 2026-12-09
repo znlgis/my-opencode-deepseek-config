@@ -87,7 +87,7 @@
    --stage probe 会打印建议值，直接粘进 sources[]。
 4. **license_note 与 credit.text 是交付条件**（F5），缺了直接 fail。
 
-## 2. 十二个 stage（`--stage all` 只跑出片必需的 7 个：probe→tts→edl→cut→mix→assemble→qa；素材不在本地时加 fetch。transcribe / locate 是**定位镜头的准备阶段**，accept / explain 是**人工闸与诊断**，都必须单跑）
+## 2. 十二个 stage（`--stage all` 只跑出片必需的 7 个：**fetch**→probe→tts→edl→cut→mix→assemble→qa——`fetch` 只在有源还没落地时才真跑，素材都在本地时自动跳过。**fetch 排在最前是硬依赖**：probe 要量本地文件，纯 `url` 素材没落地时 probe 会把全部源判成缺失并中止，于是"网上下载素材"的首跑连 fetch 都轮不到。transcribe / locate 是**定位镜头的准备阶段**，accept / explain 是**人工闸与诊断**，都必须单跑）
 
 `--stage` 接受三种写法：`all`、单个名字、或逗号分隔的多个名前缀（`--stage cut,mix,assemble`，
 按依赖顺序归一，不按书写顺序）。改了一镜素材时用 `--stage cut,mix,assemble,qa`，
@@ -100,7 +100,7 @@ python <SKILL_DIR>/scripts/footage.py --footage footage.json --work work --out o
 | stage | 做什么 | 落盘 |
 |---|---|---|
 | probe | 素材体检（时长/分辨率/有无音轨），给治理建议与声明值 | work/sources.json |
-| fetch | 下载/落地素材（直链走 urllib，页面走 yt-dlp；sections 只下时间窗） | sources[].path / dl/ |
+| fetch | 下载/落地素材（直链走 urllib，页面走 yt-dlp；sections 只下时间窗）；**带素材缓存**（见 2.2） | sources[].path / dl/ |
 | transcribe | faster-whisper 转写（喂 float32 PCM，绕开 PyAV 版本坑） | work/transcripts/*.json |
 | locate | 关键词定位镜头（**中文关键词不要走 shell 参数**） | work/locate.json |
 | tts | 逐句旁白 + 实测时长（复用 filmkit.tts_batch） | work/tts/、work/tts.json |
@@ -114,6 +114,24 @@ python <SKILL_DIR>/scripts/footage.py --footage footage.json --work work --out o
 
 --stage all 只跑出片必需阶段；素材都在本地时自动跳过 fetch，
 transcribe / locate 是**定位镜头**用的准备阶段，单独跑。
+
+## 2.2 素材缓存（同一素材不重复下载）
+
+`fetch` 与检索结果走磁盘缓存，键是 **SHA-256(命名空间 + 规范化 JSON 载荷)**，不写 `dl/` 就命中：
+
+| 机制 | 做法 | 为什么 |
+|---|---|---|
+| 键 | `cache_key(ns, payload)` → `hashlib.sha256` 全 64 位，JSON `sort_keys=True` | 内置 `hash()` 按进程随机化，跨进程缓存会全废；字段顺序不该影响键 |
+| TTL | 默认 **24h**（`VIDEO_STUDIO_FOOTAGE_CACHE_TTL` 可改） | 素材几十上百 MB，过期不删等于把磁盘当无限 |
+| 原子发布 | 同目录唯一临时文件 → `flush`+`fsync` → `os.replace`；异常先删临时文件 | 中断/失败绝不留下"看着像缓存"的半截文件，这是缓存能被信任的前提 |
+| 并发合并 | `dl/.locks/<key 前两位>/<key>.lock`（`O_CREAT|O_EXCL`），同 key 后来者等锁；等不到（120s）就自己下载 | 同一素材被并行任务同时拉一遍是纯浪费；但**不能因为等不到锁就卡住出片** |
+| 关闭 | `VIDEO_STUDIO_FOOTAGE_CACHE_OFF=1` / `use_cache=False` | CI 与回归要能拿到"每次都真下"的行为 |
+
+默认目录 `<work>/.cache/footage`（删 `work` 即清干净）；`VIDEO_STUDIO_FOOTAGE_CACHE` 覆盖目录。
+命中/未命中都打一行 `[cache] HIT/MISS/STORE <key 前 12 位>` 便于核对；`--force` 跳过读缓存但重下后仍刷新缓存。
+
+> 只缓存**下载产物与检索结果**，不缓存转写结果（转写有自己的键与校验）。
+> 自测：`python <SKILL_DIR>/scripts/footagekit.py --selftest`（29 条，覆盖命中/过期/原子性/并发合并/关闭开关）。
 
 ## 2.1 素材预算：至少要有几个独立来源（F8 的量化口径）
 

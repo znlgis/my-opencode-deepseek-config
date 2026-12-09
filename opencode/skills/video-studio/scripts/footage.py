@@ -452,7 +452,14 @@ STAGES = {
     "tts": st_tts, "edl": st_edl, "cut": st_cut, "mix": st_mix,
     "assemble": st_assemble, "qa": st_qa,
 }
-ORDER = ["probe", "fetch", "transcribe", "tts", "edl", "cut", "mix", "assemble", "qa"]
+# 顺序即依赖：**fetch 必须在 probe 之前**。
+# probe 要靠本地文件才能量出 dur/宽高；纯 url 素材在首跑时还没落地，probe 会把全部源判成
+# missing 并 SystemExit（"体检没有执行"）——fetch 根本没机会跑，文档主打的"网上下载素材 +
+# --stage all" 首跑必失败。混合源时更隐蔽：probe 先把远程源写成 missing（没有 dur），
+# fetch 之后不刷新 sources.json，于是 EDL 不判越界、F1 在 qa 里永远 skipped。
+# 反过来 fetch 不读 sources.json（它只按 path/url 落地），所以先 fetch 后 probe 没有副作用，
+# 而且 probe 量到的就是落地后的真实文件。
+ORDER = ["fetch", "probe", "transcribe", "tts", "edl", "cut", "mix", "assemble", "qa"]
 # 不参与线性链路、必须单独调用的阶段（accept 是人工闸，explain 只读不跑）
 SIDE_STAGES = ["accept", "explain"]
 

@@ -24,6 +24,21 @@
      * recall_warn <= recall < recall_pass（默认 0.85）-> pass + warning（别装没事）；
      * recall >= recall_pass -> pass。
 
+5. 可信度（1.2.0 起新增，**只读附加字段，不改召回判据**）：
+     * coverage：有可信实测时长的旁白行占比。时长来源按权威性排：timeline 的
+       voice_start/voice_end（build_timeline 用 TTS 实测时长 ln.dur 算出来，句子时长的
+       权威值）> scenes[].words_abs（TTS 词级时间戳的首末词跨度）> ASR 词级时间戳在
+       成片音轨上的跨度（实测，但依赖 ASR 质量）。三档都拿不到就记 None，并在
+       timing.duration_degraded / gate detail 里写清原因——**绝不给 0 时长**：
+       0 的语义是"这行只有 0 秒"，会把"没测到"冒充成"测出来是 0"。
+     * confidence：从 ASR 段/词时间戳推导的对齐可信度（0–1），公式写死为
+       段级时间戳可用率 × (0.5 + 0.5 × 词级首字覆盖率)，分子分母一起进报告；
+       一个可用时间戳都没有时记 None（不是 0）——"推不出"和"推出来是 0"是两件事。
+     * whisperX 已知局限：词典外字符（数字 / 外币 / 缩写）在强制对齐里经常拿不到可靠
+       词级时间戳（或拿到零长区间）。检测到这种情况时显式降级：该行的 ASR 时长不采信
+       （记 None + reason），并把它列进 timing.oov_degraded 与 gate detail；这些行也
+       不计入 confidence 的"词级首字覆盖率"。绝不静默按 0 秒算进 coverage。
+
 为什么召回率用字符级多重集：本项目旁白是中文，whisper 的错字通常是同音字（"逐句"→"逐取"），
 一字之差不该让整句判死；而"整句丢了"会直接让召回率掉一大截。字符级对中文天然合适。
 
@@ -66,7 +81,7 @@ tiny 只适合快速冒烟（错字多、时间戳只到整秒）。默认 model
 """
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import argparse
 import json
@@ -114,6 +129,17 @@ MISS_LINE_RECALL = 0.60
 # 引擎名（进报告，别在别处硬编码字符串）
 ENGINE_FW = "faster-whisper"
 ENGINE_FF = "ffmpeg-whisper"
+# 词典外字符（ASR 强制对齐拿不到可靠时间戳的高危 token）：数字串 / 货币符号与百分号 /
+# 拉丁字母缩写或专名（"4K" / "H.264" / "DeepSeek"）。只用于**降级判断**，不参与召回率。
+# 为什么盯着这几类：whisperX 的对齐模型是英文音素级的，数字/外币/缩写经常被并进相邻词，
+# 或得到 end == start 的零长区间；把它们当成"有时间戳"会让时长与置信度一起虚高。
+_OOV_TOKEN_RE = re.compile(
+    r"[0-9]+(?:[.,:][0-9]+)*"             # 2024 / 4.1 / 3:2
+    r"|[A-Za-z]+(?:[.\-][A-Za-z0-9]+)*"  # 4K / H.264 / DeepSeek
+    r"|[$€£¥￥%]")                         # 外币符号 / 百分号
+# 单句旁白不可能超过 120 s；ASR 词级跨度超过它说明时间戳串了。宁可降级成 None，
+# 也不把这个假数写进 coverage（"显式降级"优于"看起来精确的错数"）。
+ASR_DURATION_MAX_S = 120.0
 # 常用繁体 -> 简体（whisper 中文输出常夹繁体，实测 tiny 输出"視頻創作/從寫導到配音"）。
 # 为什么仍是常用字表而不是全量 OpenCC：判据是**字符召回率**，表外的生僻写法差异会被召回率吸收；
 # 而表越大维护成本越高——每个字对都要人工确认是不是一对一、有没有歧义（乾 / 著 / 瞭 / 幹 这类
@@ -322,6 +348,29 @@ def _norm_text(text) -> str:
     return s
 
 
+def _oov_tokens(text) -> list:
+    """列出文本里"ASR 强制对齐容易拿不到可靠时间戳"的词典外 token（数字/外币/缩写）。
+
+    只用于**显式降级**（见 _timing_metrics）：命中不代表剧本有问题，只代表这一行如果
+    只能靠 ASR 词级时间戳推时长，就必须先确认词级时间戳是完整的；不完整就宁可记 None。
+    返回去重后的 token（保持原顺序，最多 8 个）——报告 detail 里只列前几个，够定位。
+    """
+    out, seen = [], set()
+    for m in _OOV_TOKEN_RE.finditer(unicodedata.normalize("NFKC", str(text or ""))):
+        tok = m.group(0)
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _has_oov_token(text) -> bool:
+    """文本里是否有词典外 token（词级统计用；只要布尔，不建列表）。"""
+    return _OOV_TOKEN_RE.search(unicodedata.normalize("NFKC", str(text or ""))) is not None
+
+
 def _char_recall(ref_norm: str, hyp_norm: str) -> float:
     """字符级多重集召回：|ref ∩ hyp| / |ref|（Counter 计数交集，重复字按出现次数算）。
 
@@ -399,6 +448,7 @@ def _scenes_of(tl, script=None) -> list:
                # 不搬运它的话，QA 就只能拿 voice_start 当唯一真值，误报会一直存在。
                "words_abs": s.get("words_abs")}
         # voice_start 是"旁白开口"的时刻；偏移判据以它为期望起点（见模块 docstring）
+        explicit = {"voice_start": False, "voice_end": False}
         for key in ("voice_start", "voice_end"):
             try:
                 v = float(s.get(key))
@@ -406,6 +456,14 @@ def _scenes_of(tl, script=None) -> list:
                 v = None
             if v is not None and math.isfinite(v):
                 row[key] = v
+                explicit[key] = True
+        # coverage 只认**实测**旁白时长：voice_start/voice_end 由 build_timeline 用 TTS
+        # 实测时长（ln.dur）算出，两个都在且区间为正才算"实测"；缺一个就退回字幕段
+        # start/end（含 lead/tail，是版面时间不是旁白时长）。来源必须标记，否则 _judge
+        # 会把缺省填充的 start/end 当成实测，coverage 永远虚高到 1.0。
+        row["voice_span_source"] = (
+            "explicit" if (explicit["voice_start"] and explicit["voice_end"]
+                           and row["voice_end"] > row["voice_start"]) else "layout")
         if row["voice_start"] is None:
             row["voice_start"] = row["start"]
         if row["voice_end"] is None:
@@ -592,12 +650,38 @@ def _asr_faster_whisper(wav, *, model_size="small", lang="zh", vad=False, log=pr
         except Exception:                           # noqa: BLE001
             words = []
         if words:
-            try:
-                w0 = float(getattr(words[0], "start", float("nan")))
-                if math.isfinite(w0):
-                    seg["first_word_t"] = round(w0, 3)
-            except (TypeError, ValueError):
-                pass
+            # 词级统计是 coverage/confidence 的事实依据（见模块 docstring 第 5 点）：
+            #   words_n / words_timed  词对象数 / 真有有限 start+end 的词数；
+            #   words_zero             零长（end == start）的词数——whisperX 对词典外
+            #                          字符（数字/外币/缩写）拿不到可靠时间戳时最常见；
+            #   words_oov              文本命中 _OOV_TOKEN_RE 的词数（只作降级线索）。
+            # 只存整数统计而不是整份词表：报告里可能有几千段，存词表会让 asr.json 膨胀
+            # 一个数量级，而判据只用得到这几个计数。
+            timed = zero = oov = 0
+            first_t = last_t = None
+            for w in words:
+                try:
+                    wa = float(getattr(w, "start", float("nan")))
+                    wb = float(getattr(w, "end", float("nan")))
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(wa) and math.isfinite(wb)):
+                    continue
+                timed += 1
+                if wb - wa <= 1e-6:
+                    zero += 1
+                if _has_oov_token(str(getattr(w, "word", "") or "")):
+                    oov += 1
+                if first_t is None:
+                    first_t = wa
+                last_t = wb
+            seg["words_n"] = len(words)
+            seg["words_timed"] = timed
+            seg["words_zero"] = zero
+            seg["words_oov"] = oov
+            if first_t is not None and last_t is not None:
+                seg["first_word_t"] = round(first_t, 3)
+                seg["last_word_t"] = round(last_t, 3)
         segs.append(seg)
     asr_s = time.time() - t1
     return {"engine": ENGINE_FW, "model": str(model_size), "segments": segs,
@@ -765,9 +849,18 @@ def _assign_text(scenes, segments) -> list:
       召回率对少量边界错配不敏感（丢一个字 = 掉 1/n），而偏移另由 first_t 单独估。
     first_t 是该段 ASR 首字的估算时刻（窗口起点 + 该字在窗口内的偏移）。
     anchor 记录来源片段下标（-1 = 没有重叠片段）。
+
+    1.2.0 起额外记录（coverage/confidence 用，见模块 docstring 第 5 点）：
+      first_ts_source        first_t 来自真实词级时间戳（"word"）还是按比例估的（"estimated"）；
+      asr_start/asr_end      本段文本在 ASR 时间轴上的起止，配合 *_exact 标记边界是否
+                             落在真实词时刻；timeline 没有实测时长时靠它从成片音轨**实测**补；
+      has_word_stats/words_* 各贡献片段的词级统计（词典外字符降级判断用）。
     """
     n = len(scenes)
-    acc = [{"text": "", "first_t": None, "anchor": -1, "seg_start": None}
+    acc = [{"text": "", "first_t": None, "anchor": -1, "seg_start": None,
+            "first_ts_source": None, "asr_start": None, "asr_start_exact": False,
+            "asr_end": None, "asr_end_exact": False, "has_word_stats": False,
+            "words_n": 0, "words_timed": 0, "words_zero": 0, "words_oov": 0}
            for _ in range(n)]
     if not segments:
         return acc
@@ -782,13 +875,31 @@ def _assign_text(scenes, segments) -> list:
         chars = [ch for ch in str(seg.get("text") or "") if not ch.isspace()]
         if not chars:
             continue
-        # 词级首字时刻（faster-whisper 给），没有就退回按比例估（ffmpeg whisper 没有词级）
-        try:
-            first_word_t = float(seg.get("first_word_t"))
-            if not math.isfinite(first_word_t):
-                first_word_t = None
-        except (TypeError, ValueError):
-            first_word_t = None
+        # 词级首/末字时刻（faster-whisper 给），没有就退回按比例估（ffmpeg whisper 没有词级）
+        # 把当轮的 seg 绑成默认参数：闭包直接引用循环变量会让每一轮定义的函数
+        # 都指向**最后一次**循环的 seg（ruff B023）。这里每轮都立即调用，实际不会错，
+        # 但这类"靠调用时机侥幸正确"的写法一旦有人把 _ft 存起来延后调用就会静默取错段。
+        def _ft(name, _seg=seg):
+            try:
+                v = float(_seg.get(name))
+            except (TypeError, ValueError):
+                return None
+            return v if math.isfinite(v) else None
+
+        first_word_t, last_word_t = _ft("first_word_t"), _ft("last_word_t")
+        # 词级统计只统计模型给了 words 的段（words_n 键存在才算"有词级事实"）。
+        # 没有这份事实（老报告回放 / ffmpeg whisper 引擎）时，含词典外字符的行一律
+        # 按"拿不到可靠时间戳"降级（见 _timing_metrics），不能假装有。
+        w_n = w_timed = w_zero = w_oov = 0
+        has_stats = isinstance(seg.get("words_n"), int)
+        if has_stats:
+            try:
+                w_n = max(0, int(seg.get("words_n") or 0))
+                w_timed = max(0, int(seg.get("words_timed") or 0))
+                w_zero = max(0, int(seg.get("words_zero") or 0))
+                w_oov = max(0, int(seg.get("words_oov") or 0))
+            except (TypeError, ValueError):
+                has_stats = False
         overlaps = []
         for i, (wa, wb) in enumerate(wins):
             lo, hi = max(a, wa), min(b, wb)
@@ -811,6 +922,30 @@ def _assign_text(scenes, segments) -> list:
             if not piece:
                 continue
             acc[i]["text"] += piece
+            if has_stats:
+                acc[i]["has_word_stats"] = True
+                acc[i]["words_n"] += w_n
+                acc[i]["words_timed"] += w_timed
+                acc[i]["words_zero"] += w_zero
+                acc[i]["words_oov"] += w_oov
+            # 这一小段文本在 ASR 时间轴上的起止：边界正好落在片段首/尾、且有词级
+            # 时间戳时用真实词时刻（exact），否则按字符比例在片段区间里估（estimated）。
+            # 估算值只用于"这段有没有被测到"的粗判，不参与偏移判据（偏移仍用 first_t）。
+            if c0 == 0 and first_word_t is not None:
+                p_start, start_exact = first_word_t, True
+            else:
+                p_start, start_exact = a + (c0 / float(cnt)) * (b - a), False
+            if c1 == cnt and last_word_t is not None:
+                p_end, end_exact = last_word_t, True
+            else:
+                p_end, end_exact = a + (c1 / float(cnt)) * (b - a), False
+            if p_end > p_start:
+                if acc[i]["asr_start"] is None or p_start < acc[i]["asr_start"]:
+                    acc[i]["asr_start"] = p_start
+                    acc[i]["asr_start_exact"] = start_exact
+                if acc[i]["asr_end"] is None or p_end > acc[i]["asr_end"]:
+                    acc[i]["asr_end"] = p_end
+                    acc[i]["asr_end_exact"] = end_exact
             if acc[i]["anchor"] >= 0:
                 continue
             # 首字时刻：优先用词级时间戳（真实对齐）；没有就按"字在窗口内匀速"估
@@ -818,11 +953,13 @@ def _assign_text(scenes, segments) -> list:
             off = max(0.0, min(float(dur), off))
             if first_word_t is not None and c0 == 0:
                 acc[i]["first_t"] = first_word_t
+                acc[i]["first_ts_source"] = "word"
                 # 片段起点就是本段首字：把片段起点一并记下来（判偏移时要区分
                 # 「whisper 把上一句尾音并进本片段」与「真的音画不同步」）。
                 acc[i]["seg_start"] = a
             else:
                 acc[i]["first_t"] = lo + off
+                acc[i]["first_ts_source"] = "estimated"
                 acc[i]["seg_start"] = None
             acc[i]["anchor"] = si
     return acc
@@ -872,6 +1009,204 @@ def _load_words_abs(words_json=None):
         except (TypeError, ValueError):
             continue
     return out
+
+def _has_explicit_voice(sc) -> bool:
+    """段落有没有可用的 voice_start..voice_end 实测区间（直接传 dict 时的判断）。
+
+    _scenes_of 产出的段落带 voice_span_source 标记，优先用标记；这里只服务
+    --selftest / 外部直接调 _judge 的裸 dict：两个字段都在且区间为正才算实测。
+    """
+    try:
+        vs, ve = sc.get("voice_start"), sc.get("voice_end")
+        if vs is None or ve is None:
+            return False
+        vs_f, ve_f = float(vs), float(ve)
+    except (TypeError, ValueError):
+        return False
+    return bool(math.isfinite(vs_f) and math.isfinite(ve_f) and ve_f > vs_f)
+
+
+def _span_of_words(words):
+    """words_abs 这类词表的最小 start 到最大 end 跨度；时间戳不全就返回 None。"""
+    starts, ends = [], []
+    for w in words:
+        if isinstance(w, dict):
+            a, b = w.get("start"), w.get("end")
+        else:
+            a = b = w
+        try:
+            a_f, b_f = float(a), float(b)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(a_f) and math.isfinite(b_f):
+            starts.append(a_f)
+            ends.append(b_f)
+    if not starts:
+        return None
+    span = max(ends) - min(starts)
+    return span if span > 1e-9 else None
+
+
+def _duration_of_line(sc, got) -> dict:
+    """单行旁白的"实测时长"：返回 {"s": 秒|None, "source": 来源|None, "reason": 原因}。
+
+    只认**实测**来源，按权威性从高到低：
+      1. voice_span：timeline 的 voice_start/voice_end（build_timeline 用 TTS 实测时长
+         ln.dur 算出，是句子时长的权威值）；
+      2. words_abs：TTS 词级时间戳的首词 start 到末词 end 跨度（也是实测，缺 voice 时的后备）；
+      3. asr_words：ASR 词级时间戳在成片音轨上的跨度（实测，但依赖 ASR 质量）。
+    三档都拿不到就返回 None + reason —— **绝不返回 0**：0 的语义是"这行只有 0 秒"，
+    把"没测到"写成"测出来是 0"比缺字段更误导（见模块 docstring 第 5 点）。
+    """
+    explicit = sc.get("voice_span_source")
+    if explicit == "explicit" or (explicit is None and _has_explicit_voice(sc)):
+        try:
+            vs_f, ve_f = float(sc.get("voice_start")), float(sc.get("voice_end"))
+        except (TypeError, ValueError):
+            vs_f = ve_f = None
+        if vs_f is not None and ve_f is not None and ve_f > vs_f \
+                and math.isfinite(vs_f) and math.isfinite(ve_f):
+            return {"s": round(ve_f - vs_f, 3), "source": "voice_span",
+                    "reason": "timeline 的 voice_start..voice_end（TTS 实测时长）"}
+    ws = sc.get("words_abs")
+    words_why = None
+    if isinstance(ws, (list, tuple)) and len(ws) >= 2:
+        span = _span_of_words(ws)
+        if span is not None:
+            return {"s": round(span, 3), "source": "words_abs",
+                    "reason": "timeline 的 words_abs 首末词跨度（TTS 词级时间戳）"}
+        words_why = "timeline 的 words_abs 时间戳不完整（推不出时长）"
+    elif ws:
+        words_why = "timeline 的 words_abs 不足两个词（推不出时长，不猜）"
+    try:
+        s_f, e_f = float(got.get("asr_start")), float(got.get("asr_end"))
+    except (TypeError, ValueError):
+        s_f = e_f = None
+    if s_f is not None and e_f is not None and math.isfinite(s_f) and math.isfinite(e_f):
+        span = e_f - s_f
+        reliable = bool(got.get("asr_start_exact")) and bool(got.get("asr_end_exact"))
+        if reliable and 0.05 < span <= ASR_DURATION_MAX_S:
+            return {"s": round(span, 3), "source": "asr_words",
+                    "reason": "成片音轨 ASR 词级时间戳跨度（实测；依赖 ASR 质量）"}
+        if span <= 0:
+            why = "ASR 词级时间戳跨度退化（%+.3fs，接近 0 时长）" % span
+        elif span > ASR_DURATION_MAX_S:
+            why = "ASR 词级时间戳跨度 %.1fs 超过单句上限 %.0fs（时间戳串了）" % (
+                span, ASR_DURATION_MAX_S)
+        else:
+            why = "ASR 词级时间戳边界不完整（首/尾不是真实词时刻）"
+        return {"s": None, "source": None, "reason": why}
+    if words_why:
+        return {"s": None, "source": None, "reason": words_why}
+    return {"s": None, "source": None,
+            "reason": "timeline 没有实测 voice_span/words_abs，ASR 也没有可用的词级时间戳"}
+
+
+def _timing_metrics(scenes, segments, assigned, per_line) -> dict:
+    """coverage / confidence 与逐行降级明细（纯函数，不读文件、不联网）。
+
+    定义与为什么这么定见模块 docstring 第 5 点。这里只做事实汇总：
+      * narration_lines：有原稿文字（归一化后非空）的旁白行数——分母；
+      * duration_measured：_duration_of_line 给出非 None 实测时长的行数——分子；
+      * confidence = 段级时间戳可用率 ×（0.5 + 0.5 × 词级首字覆盖率），
+        没有可用段时间戳时是 None（不是 0）。
+    词典外字符的显式降级：行里有数字/外币/缩写、而贡献片段的词级时间戳不完整
+    （有词缺戳 / 零长）时，不进词级分子、ASR 时长不采信，明细进 oov_degraded。
+    """
+    seg_total, seg_timed = 0, 0
+    for sg in segments or ():
+        if not isinstance(sg, dict):
+            continue
+        seg_total += 1
+        try:
+            a, b = float(sg.get("start")), float(sg.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(a) and math.isfinite(b) and b > a:
+            seg_timed += 1
+    narration = measured = matched = word_lines = 0
+    sources = {"voice_span": 0, "words_abs": 0, "asr_words": 0}
+    duration_degraded, oov_degraded = [], []
+    for sc, got, pl in zip(scenes, assigned, per_line):
+        if int((pl or {}).get("ref_chars") or 0) <= 0:
+            continue
+        narration += 1
+        tokens = _oov_tokens(sc.get("text"))
+        oov_unreliable = False
+        if tokens:
+            # 词典外字符要"可靠词级时间戳"才能信 ASR 时长：要么模型根本没给词级事实，
+            # 要么给了但不完整（有词没时间戳 / 零长），都算不可靠 —— 显式降级，不装没事。
+            wn = int(got.get("words_n") or 0)
+            wt = int(got.get("words_timed") or 0)
+            wz = int(got.get("words_zero") or 0)
+            oov_unreliable = (not got.get("has_word_stats")) or (wt < wn) or (wz > 0)
+            if oov_unreliable:
+                oov_degraded.append({
+                    "id": sc.get("id"), "tokens": tokens,
+                    "reason": "词典外字符（%s）没有可靠词级时间戳（词 %d/%d 有戳，零长 %d）"
+                              "：ASR 时长不采信，显式降级为 None" % (
+                                  "/".join(tokens), wt, wn, wz)})
+        dur = _duration_of_line(sc, got)
+        if dur["source"] == "asr_words" and oov_unreliable:
+            # 词典外字符的词级时间戳不可靠时，即使首/尾边界恰好落在"真实词时刻"，
+            # 这一段跨度也不可信（零长/缺戳的字可能夹在中间）。显式降级，不用它凑数。
+            dur = {"s": None, "source": None,
+                   "reason": "词典外字符（%s）的词级时间戳不可靠：ASR 时长不采信，"
+                             "显式降级为 None" % "/".join(tokens)}
+        if dur["s"] is not None:
+            measured += 1
+            if dur["source"] in sources:
+                sources[dur["source"]] += 1
+        else:
+            duration_degraded.append({"id": sc.get("id"), "reason": dur["reason"]})
+        if got.get("first_t") is None:
+            continue
+        matched += 1
+        if got.get("first_ts_source") == "word" and not oov_unreliable:
+            word_lines += 1
+    coverage = round(measured / float(narration), 4) if narration else None
+    if seg_total <= 0 or seg_timed <= 0:
+        confidence = None
+        conf_note = "不可判定（ASR 没有可用段/词时间戳）——记 None 而不是 0"
+    else:
+        seg_frac = seg_timed / float(seg_total)
+        word_frac = (word_lines / float(matched)) if matched else 0.0
+        confidence = round(max(0.0, min(1.0, seg_frac * (0.5 + 0.5 * word_frac))), 4)
+        conf_note = "%.2f（段时间戳 %d/%d，词级首字 %d/%d 行）" % (
+            confidence, seg_timed, seg_total, word_lines, matched)
+    detail = []
+    if narration:
+        detail.append("时长覆盖 %d/%d 行（%s）：voice_span %d / words_abs %d / asr_words %d" % (
+            measured, narration,
+            ("%.2f" % coverage) if coverage is not None else "-",
+            sources["voice_span"], sources["words_abs"], sources["asr_words"]))
+    else:
+        detail.append("时长覆盖不可判定（没有旁白行）")
+    detail.append("时间戳置信度 %s" % conf_note)
+    if duration_degraded:
+        detail.append("%d 行没有可信实测时长（已显式降级为 None，不给 0；前几行：%s）" % (
+            len(duration_degraded),
+            "；".join("%s(%s)" % (d.get("id"), d.get("reason"))
+                     for d in duration_degraded[:3])))
+    if oov_degraded:
+        detail.append("%d 行含词典外字符但拿不到可靠词级时间戳（whisperX 已知局限，"
+                      "已显式降级）：%s" % (
+                          len(oov_degraded),
+                          "、".join("%s(%s)" % (d["id"], "/".join(d["tokens"]))
+                                   for d in oov_degraded[:4])))
+    return {
+        "coverage": coverage, "confidence": confidence,
+        "narration_lines": narration, "duration_measured": measured,
+        "duration_sources": sources,
+        "duration_degraded": duration_degraded,
+        "oov_degraded": oov_degraded,
+        "segments": {"total": seg_total, "timed": seg_timed},
+        "word_timing": {"matched_lines": matched, "word_ts_lines": word_lines},
+        "formula": "confidence = 段级时间戳可用率 ×（0.5 + 0.5 × 词级首字覆盖率）；"
+                   "coverage = 有实测时长（voice_span/words_abs/asr_words）的旁白行 / 旁白行",
+        "detail": "；".join(detail),
+    }
+
 
 def _judge(scenes, segments, *, words_abs=None, recall_pass=QA_RECALL_PASS,
            recall_warn=QA_RECALL_WARN,
@@ -995,8 +1330,24 @@ def _judge(scenes, segments, *, words_abs=None, recall_pass=QA_RECALL_PASS,
                 sc["id"],
                 "voice_start" if vs is not None and abs(float(vs) - float(sc["start"])) > 1e-9
                 else "start"))
+    # coverage/confidence 的**事实**汇总。纯信息，不参与下面的三档判定——
+    # 召回口径一个字节都不改（见模块 docstring 第 5 点）。
+    timing = _timing_metrics(scenes, segments, assigned, per_line)
     recall = (tot_hit / float(tot_ref)) if tot_ref else 0.0
     warnings, errors = [], []
+    # 降级要让人看见（失败降级不静默）：行级明细在 timing / gate detail，这里给摘要。
+    if timing["duration_degraded"]:
+        warnings.append(
+            "旁白行有 %d 行没有可信实测时长（已显式降级为 None，不按 0 秒计）：%s"
+            "（详见 timing.duration_degraded / gate detail）"
+            % (len(timing["duration_degraded"]),
+               "、".join(str(d.get("id")) for d in timing["duration_degraded"][:6])))
+    if timing["oov_degraded"]:
+        warnings.append(
+            "whisperX/ASR 已知局限：%d 行含词典外字符（数字/外币/缩写）且拿不到可靠"
+            "词级时间戳，这些行的 ASR 时长不采信（记 None，不静默给 0）：%s"
+            % (len(timing["oov_degraded"]),
+               "、".join(str(d.get("id")) for d in timing["oov_degraded"][:6])))
 
     for lid in missing:
         row = next((p for p in per_line if p["id"] == lid), None)
@@ -1056,8 +1407,14 @@ def _judge(scenes, segments, *, words_abs=None, recall_pass=QA_RECALL_PASS,
         if offsets:
             worst = max(offsets.items(), key=lambda kv: abs(float(kv[1])))
             detail += "；最大偏移 %s %+.2fs" % (worst[0], float(worst[1]))
+        # coverage/confidence 是**附加**信息（gate detail 里必须说清"这次可信度多少、
+        # 哪些行没测到"），但不改 status——pass/warn/fail 仍只看字符召回。
+        if timing.get("detail"):
+            detail += "；" + str(timing["detail"])
     return {
         "recall": round(recall, 4), "ref_chars": tot_ref, "hit_chars": tot_hit,
+        "coverage": timing.get("coverage"), "confidence": timing.get("confidence"),
+        "timing": timing,
         "lost_top": [{"ch": ch, "n": n} for ch, n in lost_counter.most_common(20)],
         "per_line": per_line, "missing_lines": missing,
         "offsets": offsets, "offset_ref": offset_ref, "offset_warn_s": float(offset_warn),
@@ -1108,6 +1465,8 @@ def report(film_mp4, tl, script=None, *, model_size="small", lang="zh", out_json
 
     返回字段：judged / engine / recall / per_line / missing_lines / offsets / offset_ref /
     gate{status} / warnings / errors，以及耗时与模型信息。
+    1.2.0 起另有附加字段 coverage / confidence / timing（不改 gate 判据、不改旧字段语义；
+    值可能是 null = 推不出，见模块 docstring 第 5 点）。
     """
     t_start = time.time()
     film = str(film_mp4)
@@ -1118,6 +1477,9 @@ def report(film_mp4, tl, script=None, *, model_size="small", lang="zh", out_json
         "audio_s": None, "limit_seconds": (float(limit_seconds) if limit_seconds else None),
         "load_s": None, "asr_s": None, "elapsed_s": 0.0,
         "recall": None, "ref_chars": 0, "hit_chars": 0,
+        # coverage / confidence / timing 是 1.2.0 起的**附加**字段（见模块 docstring
+        # 第 5 点）：跳过路径也要在，值是 null（"没测到"）而不是 0。
+        "coverage": None, "confidence": None, "timing": None,
         "recall_pass": float(recall_pass), "recall_warn": float(recall_warn),
         "offset_warn_s": float(offset_warn),
         "per_line": [], "missing_lines": [], "offsets": {}, "offset_ref": {},
@@ -1233,6 +1595,21 @@ def report(film_mp4, tl, script=None, *, model_size="small", lang="zh", out_json
                         seg["first_word_t"] = round(fw, 3)
                 except (TypeError, ValueError):
                     pass
+                # 词级统计（见 _asr_faster_whisper）：回放 qaasr 自己的报告时原样带上，
+                # 否则 coverage/confidence 会因为"回放丢了词级事实"而凭空掉档。
+                for key in ("words_n", "words_timed", "words_zero", "words_oov"):
+                    try:
+                        v = int(s.get(key))
+                    except (TypeError, ValueError):
+                        v = None
+                    if v is not None:
+                        seg[key] = max(0, v)
+                try:
+                    lw = float(s.get("last_word_t"))
+                    if math.isfinite(lw):
+                        seg["last_word_t"] = round(lw, 3)
+                except (TypeError, ValueError):
+                    pass
                 asr["segments"].append(seg)
 
     ff = _ffmpeg()
@@ -1332,7 +1709,8 @@ def report(film_mp4, tl, script=None, *, model_size="small", lang="zh", out_json
                     recall_pass=recall_pass, recall_warn=recall_warn,
                     offset_warn=offset_warn)
     for key in ("recall", "ref_chars", "hit_chars", "lost_top", "per_line", "missing_lines",
-                "offsets", "offset_ref", "gate", "warnings", "errors"):
+                "offsets", "offset_ref", "gate", "warnings", "errors",
+                "coverage", "confidence", "timing"):
         rep[key] = judged[key]
     if asr.get("parse_skipped"):
         rep["warnings"].append("ffmpeg whisper 输出里有 %d 行解析不了（格式变了？已跳过）"
@@ -1341,7 +1719,9 @@ def report(film_mp4, tl, script=None, *, model_size="small", lang="zh", out_json
         rep["errors"].append("ASR 没有转出任何文字（音轨可能整段静音/只有音乐）："
                              "剧本有 %d 个字要对上，召回按 0 处理" % rep["ref_chars"])
         rep["gate"]["status"] = "fail"
-        rep["gate"]["detail"] = "ASR 输出为空（召回 0），旁白可能整段丢了"
+        _timing_detail = (rep.get("timing") or {}).get("detail")
+        rep["gate"]["detail"] = "ASR 输出为空（召回 0），旁白可能整段丢了" + (
+            "；" + str(_timing_detail) if _timing_detail else "")
     rep["judged"] = True
     return finish()
 
@@ -1365,6 +1745,17 @@ def _log_summary(rep, log=print) -> None:
         log("   字符召回 %.3f（pass 线 %.2f / fail 线 %.2f），缺句 %d 段"
             % (float(rep["recall"]), float(rep["recall_pass"]),
                float(rep["recall_warn"]), len(rep.get("missing_lines") or [])))
+    # 可信度是附加信息：None = 推不出（不是 0）。CLI 输出只**新增行**，旧行原样保留。
+    if rep.get("coverage") is not None or rep.get("confidence") is not None \
+            or rep.get("timing"):
+        cov = rep.get("coverage")
+        conf = rep.get("confidence")
+        log("   可信度：时长覆盖 %s，时间戳置信度 %s"
+            % (("%.2f" % cov) if cov is not None else "不可判定",
+               ("%.2f" % conf) if conf is not None else "不可判定（推不出 ≠ 0）"))
+        _t = rep.get("timing") or {}
+        if _t.get("duration_degraded") or _t.get("oov_degraded"):
+            log("   " + str(_t.get("detail") or ""))
     for e in (rep.get("errors") or [])[:6]:
         log("   [ERROR] %s" % e)
     for w in (rep.get("warnings") or [])[:6]:
@@ -1573,6 +1964,95 @@ def selftest() -> int:
             return False, "不可判不该改判定（%s）" % j["gate"]["status"]
         return True, "l02 记不可判 + warning 需人工试听，判定仍 pass"
 
+    def c_timing_coverage():
+        """coverage：只有真有实测时长的旁白行才算；推不出的行必须是 None，不是 0。"""
+        sc = [
+            {"id": "l01", "start": 0.0, "end": 7.0, "voice_start": 0.55, "voice_end": 6.2,
+             "text": "人工智能正在改变视频创作，从写稿到配音都能自动完成。"},
+            # 老 timeline：没有 voice_start/voice_end，只有字幕段 start/end -> 不是实测时长
+            {"id": "l02", "start": 7.0, "end": 13.5,
+             "text": "但自动化不等于放弃检查，成片仍然需要逐句回读。"},
+        ]
+        segs = [{"start": 0.37, "end": 5.19,
+                 "text": "人工智能正在改变视频创作,从写稿到配音都能自动完成。"},
+                {"start": 7.58, "end": 11.82,
+                 "text": "但自动化不等于放弃检查,成片仍然需要逐句回读。"}]
+        j = _judge(sc, segs)
+        if j["coverage"] is None or abs(j["coverage"] - 0.5) > 1e-9:
+            return False, "coverage 应为 0.5（1/2 行有实测时长），实际 %r" % (j["coverage"],)
+        rows = {d.get("id") for d in (j["timing"] or {}).get("duration_degraded") or []}
+        if rows != {"l02"}:
+            return False, "没有实测时长的行没进 duration_degraded：%s" % (
+                (j["timing"] or {}).get("duration_degraded"),)
+        # 段级时间戳可用、但没有词级首字时间戳 -> 置信度 0.5（可推导，不是 None）
+        if j["confidence"] is None or abs(j["confidence"] - 0.5) > 1e-9:
+            return False, "没有词级时间戳时 confidence 应为 0.5，实际 %r" % (j["confidence"],)
+        if j["gate"]["status"] != "pass":
+            return False, "新增指标不该改召回判据：gate=%s" % (j["gate"]["status"],)
+        if "时长覆盖" not in j["gate"]["detail"] or "置信度" not in j["gate"]["detail"]:
+            return False, "gate detail 没写 coverage/confidence：%r" % (j["gate"]["detail"],)
+        return True, "coverage=0.5（l02 显式降级为 None），confidence=0.5，gate 仍 pass"
+
+    def c_timing_words_abs():
+        """timeline 的 words_abs（TTS 词级时间戳）也算可信实测时长。"""
+        sc = [{"id": "l01", "start": 0.0, "end": 6.0, "text": "测试句子。",
+               "words_abs": [{"start": 0.52, "end": 1.10},
+                             {"start": 1.10, "end": 2.70}]}]
+        j = _judge(sc, [{"start": 0.5, "end": 2.7, "text": "测试句子。"}])
+        src = (j["timing"] or {}).get("duration_sources") or {}
+        if src.get("words_abs") != 1:
+            return False, "words_abs 没被当成实测时长：%s" % (src,)
+        if j["coverage"] is None or abs(j["coverage"] - 1.0) > 1e-9:
+            return False, "words_abs 覆盖应为 1.0，实际 %r" % (j["coverage"],)
+        return True, "words_abs 首末词跨度 2.18s 计入 coverage"
+
+    def c_confidence_none():
+        """一个可用时间戳都没有 -> confidence 必须是 None（推不出），不是 0。"""
+        j = _judge(scenes, [])
+        if j["confidence"] is not None:
+            return False, "没有 ASR 时间戳时 confidence 应为 None，实际 %r" % (j["confidence"],)
+        if j["coverage"] is None or abs(j["coverage"] - 1.0) > 1e-9:
+            return False, "scenes 全有 voice_span 时 coverage 应为 1.0，实际 %r" % (
+                j["coverage"],)
+        if "None" not in str(j["gate"]["detail"]):
+            return False, "confidence=None 没写进 detail：%r" % (j["gate"]["detail"],)
+        return True, "无时间戳 -> confidence=None（不是 0），detail 已写明"
+
+    def c_oov_degrade():
+        """词典外字符 + ASR 拿不到可靠词级时间戳 -> 显式降级（None），不给 0 时长。"""
+        sc = [{"id": "l01", "start": 0.0, "end": 6.0,
+               "text": "新款售价 1999 元，续航提升 4.1 倍。"}]
+        text = "新款售价 1999 元,续航提升 4.1 倍。"
+        # 情况①：段级时间戳有、首尾边界也是真实词时刻，但词级不完整（词典外字符
+        # 缺戳/零长）-> ASR 时长仍然不采信（边界恰好精确不代表中间的字可信）
+        seg_bad = {"start": 0.5, "end": 5.6, "text": text, "first_word_t": 0.5,
+                   "last_word_t": 5.4, "words_n": 8, "words_timed": 6,
+                   "words_zero": 2, "words_oov": 2}
+        # 情况②：词级时间戳完整 -> 允许用 ASR 实测跨度补时长
+        seg_good = {"start": 0.5, "end": 5.6, "text": text, "first_word_t": 0.5,
+                    "last_word_t": 5.4, "words_n": 8, "words_timed": 8,
+                    "words_zero": 0, "words_oov": 2}
+        j = _judge(sc, [seg_bad])
+        t = j["timing"] or {}
+        if not t.get("oov_degraded"):
+            return False, "OOV 缺词级时间戳没有进 oov_degraded：%s" % (t,)
+        if t.get("duration_measured") != 0:
+            return False, "词典外字符缺时间戳仍算出时长：%s" % (t.get("duration_degraded"),)
+        if "不采信" not in str(t.get("duration_degraded")):
+            return False, "OOV 降级原因没写明 ASR 时长不采信：%s" % (t.get("duration_degraded"),)
+        if "词典外" not in str(j["gate"]["detail"]):
+            return False, "降级原因没写进 detail：%r" % (j["gate"]["detail"],)
+        if not any("词典外" in w for w in j["warnings"]):
+            return False, "降级没进 warnings（会静默）：%s" % (j["warnings"],)
+        j2 = _judge(sc, [seg_good])
+        if (j2["timing"] or {}).get("duration_sources", {}).get("asr_words") != 1:
+            return False, "词级时间戳完整时没从 ASR 实测时长：%s" % (
+                (j2["timing"] or {}).get("duration_sources"),)
+        if j2["confidence"] is None or j2["confidence"] < 0.99:
+            return False, "全部词级首字有戳时 confidence 应接近 1，实际 %r" % (
+                j2["confidence"],)
+        return True, "OOV 缺戳 -> 显式降级（None）；词级齐全 -> asr_words 时长 + 置信度 1.0"
+
     def c_no_film():
         rep = report(os.path.join(tmp, "nope.mp4"), scenes, log=None)
         if rep["gate"]["status"] != "skipped":
@@ -1628,13 +2108,22 @@ def selftest() -> int:
             return False, "报告 JSON 没写出来"
         data = json.load(open(outj, encoding="utf-8"))
         need = {"judged", "engine", "recall", "per_line", "missing_lines", "offsets",
-                "gate", "warnings", "errors"}
+                "gate", "warnings", "errors", "coverage", "confidence", "timing"}
         lack = need - set(data)
         if lack:
             return False, "报告缺字段：%s" % sorted(lack)
         if data["gate"]["status"] not in ("pass", "fail", "skipped"):
             return False, "gate.status 非法：%r" % data["gate"]["status"]
-        return True, "离线回放 pass，JSON 字段齐全（%d 字节）" % os.path.getsize(outj)
+        # 附加字段语义：可推导时是 0–1 的数，推不出时是 null（绝不能是 0 冒充"推出来是 0"）。
+        for key in ("coverage", "confidence"):
+            v = data.get(key)
+            if v is not None and not (isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0):
+                return False, "%s 取值非法：%r" % (key, v)
+        if not isinstance(data.get("timing"), dict):
+            return False, "timing 不是 dict：%r" % (data.get("timing"),)
+        if data.get("coverage") is None:
+            return False, "回放场景（有 voice_span）coverage 不该是 None"
+        return True, "离线回放 pass，JSON 字段齐全（含 coverage/confidence/timing）"
 
     def c_cli():
         mp4 = os.path.join(tmp, "cli.mp4")
@@ -1695,6 +2184,10 @@ def selftest() -> int:
         check("丢一句 -> fail", c_fail)
         check("偏移超阈 -> warning 不改判定", c_offset)
         check("ASR 边界不可判 -> warning 需人工试听", c_offset_uncertain)
+        check("时长覆盖：缺实测时长记 None（不是 0）", c_timing_coverage)
+        check("words_abs 也算可信实测时长", c_timing_words_abs)
+        check("无 ASR 时间戳 -> 置信度 None（不是 0）", c_confidence_none)
+        check("词典外字符缺词级时间戳 -> 显式降级", c_oov_degrade)
         check("成片不存在 -> skipped", c_no_film)
         check("引擎不可用 -> skipped（不冒充 pass）", c_no_engine)
         check("无音轨 -> skipped", c_no_audio)

@@ -15,6 +15,26 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --out out/fi
 产物 `work/editlist.json` + `work/EDITLIST.md`：逐镜的 in/out、帧号、时长、旁白原文、
 落在该段内的音效提示点（相对段首）。
 
+### 1.1 导出到剪辑软件：OTIO 与 CMX3600（纯新增出口）
+
+```bash
+python <SKILL_DIR>/scripts/editlist.py --work work --format otio      # work/editlist.otio
+python <SKILL_DIR>/scripts/editlist.py --work work --format cmx3600   # work/editlist.edl
+```
+
+默认（不带 `--format`）仍是 json+md，一字不变；这两个是**附加出口**，给需要在 PR / Resolve / FCP /
+Premiere 里继续剪的人。
+
+| 格式 | 结构 | 适合 |
+|---|---|---|
+| `otio` | OpenTimelineIO JSON：Timeline(`global_start_time`) → Stack → Track(Video) → `Clip.1`（`name` + `source_range` 用 `RationalTime{value:帧, rate:fps}`）；镜头间空档与片尾余量用 `Gap.1`；旁白/字幕/音效/音频进 `Clip.metadata.filmkit` | 现代 NLE 与流水线工具（有理数时间，防 23.976/29.97 帧率漂移） |
+| `cmx3600` | 标准 EDL：`TITLE` / `FCM: NON-DROP FRAME` / `EVENT NNN` + `HH:MM:SS:FF`；记录时码从 01:00:00:00、源时码从 00:00:00:00；空档补 `BL` 事件保总长；注释行带 FROM CLIP NAME / NARRATION / SUBTITLE / CUE | 老牌 NLE、交付给不装新工具的人 |
+
+**诚实边界**（都写进产物注释里，不假装完整）：
+- 不 import `opentimelineio` 库（不引入新依赖），OTIO 按公开 schema 手工构造 `Clip.1` + `media_reference=null`；
+- CMX3600 的 REEL 恒为 `AX`（未知源），真实源文件写在头注释 `* SOURCE FILE`；
+- **非整数帧率（29.97 等）明确拒绝**并说明 drop-frame 风险，而不是写一份对不齐的 EDL。
+
 **为什么值得单独出一份**：只给 mp4，剪辑师得自己听一遍重新对齐；给一句口头说明，
 他照样得对一遍。而这张表的时间是真源：**剪辑师按表剪出来的顺序与成片逐帧一致**。
 如果对不上，是表错了而不是成片错了——所以这张表也进交付证据。

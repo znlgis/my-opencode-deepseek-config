@@ -74,9 +74,21 @@ SCENE_TYPES = ("hero", "statement", "list", "stat", "compare", "process",
 STATEMENT_MAX_CHARS = 24
 
 
+# 渲染器源码路径：默认技能内置；`--scenes` 指定项目自带渲染器时改这里。
+# 为什么要允许覆盖：项目里放了自己的 scenes.py 时，容量/采集契约都来自**那一个文件**，
+# 静态检查若仍读内置版，等于在验另一份渲染器——"契约全绿、成片截字"会再次发生。
+_SCENES_PATH = None
+
+
+def _scenes_source_path():
+    if _SCENES_PATH is not None:
+        return Path(_SCENES_PATH)
+    return HERE.parent / "assets" / "scenes.py"
+
+
 def _statement_cap():
-    """从 assets/scenes.py 源码读 STATEMENT_MAX_CHARS（不 import：那边依赖 PIL）。"""
-    src_path = HERE.parent / "assets" / "scenes.py"
+    """从 scenes.py 源码读 STATEMENT_MAX_CHARS（不 import：那边依赖 PIL）。"""
+    src_path = _scenes_source_path()
     try:
         body = src_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1025,7 +1037,12 @@ def main(argv=None):
                          "（experimental：版式骨架与 compare/process/chart 已竖屏原生，"
                          "排版节奏未按竖屏复核）。必须与 film.json 的 video 块宽高比一致")
     ap.add_argument("--json", action="store_true", dest="as_json", help="机读输出（stdout 只有 JSON）")
+    ap.add_argument("--scenes", default="",
+                    help="自定义渲染器 scenes.py（缺省读技能内置 assets/scenes.py）")
     args = ap.parse_args(argv)
+    global _SCENES_PATH
+    if args.scenes:
+        _SCENES_PATH = Path(args.scenes).expanduser().resolve()
 
     path = Path(args.path).expanduser() if args.path else _default_path()
     if path is None:

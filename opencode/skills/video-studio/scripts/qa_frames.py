@@ -20,6 +20,12 @@
    "同步门禁没执行"从 warning 升级为 error。
 7. report：一次扫描产出 work/qa/deep.json（CONTRACT §4.5）与一张 PIL 诊断 PNG
    （亮度曲线 + 响度曲线 + 闪烁点 + 空窗区 + 同步偏差，一眼看出问题位置）。
+8. 帧观测契约（1.2.0 起，参考 NarratoAI 的 frame_observations 教训）：批量帧分析
+   前后断言"输出元素数 == 输入帧数"。_scan_full 逐帧产出观测，解码结束后用
+   check_frame_observations() 核对帧号覆盖；_scan_means（亮度曲线/黑窗）走
+   batch_frame_observations()。缺帧时 report 记 error 并在 frame_alignment 里写出
+   **缺哪些帧号**，不收工说"通过"：批量分析少返回一条，下游按位置一一对应就会把
+   后一帧的结论套到前一帧上，这种错位比直接报错更难查。
 
 判据与阈值来自 ai-history-film（MIT）的实测经验：
 - 开发日志第十四轮"单帧闪烁"：逐帧解码成 160x90、每帧减去前后两帧平均、分块统计，
@@ -35,11 +41,13 @@
     python qa_frames.py --selftest
 
 依赖：只允许 stdlib + numpy + Pillow；解码统一走 ffmpeg（filmkit.FFMPEG 或环境变量
-FILMKIT_FFMPEG）。正常 import 不做重活、不打印。
+FILMKIT_FFMPEG）。正常 import 不做重活、不打印。缺 numpy/Pillow 时 import 不崩：
+report() 抛"没查（缺依赖）"的清晰错误，--selftest 打印 SKIP（没执行 != 通过），
+与仓库里 qavmaf / footageqa 的口径一致。
 """
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import argparse
 import json
@@ -51,9 +59,18 @@ import subprocess
 import sys
 import tempfile
 import wave
+from collections import Counter
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+# numpy / Pillow 是"重依赖"：缺了不该让 import 直接炸（那会让具体缺什么错误都看不清，
+# 也会让 --selftest 连 SKIP 都打不出来）。置 None 后由 report()/selftest 显式判"没查"。
+try:
+    import numpy as np
+except Exception:                                   # noqa: BLE001
+    np = None
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:                                   # noqa: BLE001
+    Image = ImageDraw = ImageFont = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -318,6 +335,8 @@ def _probe(path) -> dict:
 # ---------------------------------------------------------------- 视频解码
 def _iter_frames(path, w=SAMPLE_W, h=SAMPLE_H, from_s=0.0, to_s=None):
     """流式逐帧解码成 (h,w) float32（0–1）。一次 ffmpeg 进程读完，不逐帧开进程。"""
+    if np is None:
+        raise RuntimeError("缺少 numpy：不能解码帧（没查 != 通过）")
     w, h = int(w), int(h)
     if w <= 0 or h <= 0:
         raise ValueError("采样宽高必须为正：%dx%d" % (w, h))
@@ -432,8 +451,224 @@ def _block_peak(diff, block) -> float:
     return float((sums / np.outer(rc, cc)).max())
 
 
+# ---------------------------------------------------------------- 帧观测契约（NarratoAI frame_observations）
+# 参考 NarratoAI 的教训：批量帧分析（每帧一条观察/结论）最常见的静默故障是**输出比输入少**——
+# 模型/分析器漏返回几条，下游按位置一一对应就把后一帧的结论套到前一帧上，错位完全看不出来。
+# 所以批量分析前后都要断言"输出元素数 == 输入帧数"，不满足就 fail 并列出缺了哪些帧号，
+# 而且在 report 里留一条 frame_alignment 记录（不是只在日志里打一行就完事）。
+_FRAME_KEY_CANDIDATES = ("frame", "frame_index", "index")
+# 缺帧号列表上限：整片丢帧时列表可能有上万项，报告 JSON 不该被它撑爆；超过上限只截断
+# **列表**，detail 里仍写明真实总数（小规模缺失时"缺哪些帧"完整可见）。
+FRAME_MISSING_LIST_MAX = 1000
+
+
+def _strict_frame_count(value):
+    """把输入帧数解析成非负整数；非整数/负数/布尔返回 None（不静默截断 3.7 -> 3）。
+
+    为什么不用裸 int()：帧数是契约的参照系，3.7 帧、True、字符串 "12" 都不是"帧数"，
+    静默转换会让断言看起来成立、实际参照错了。调用方拿到 None 会记 ok=False 并说明。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+        return value if value >= 0 else None
+    return None
+
+
+def _frame_index_of(obs, pos, frame_key=None):
+    """从一条观测里取帧号：显式下标字段 > 位置下标。
+
+    返回 (帧号|None, 错误原因|None)。None 表示这条观测没有可用帧号（调用方按
+    "无法定位"处理，不静默当第 pos 帧——错位比缺帧更难查）。
+    """
+    if isinstance(obs, bool):
+        return None, "观测是布尔值，不是帧记录"
+    if isinstance(obs, int):
+        return obs, None
+    if isinstance(obs, dict):
+        keys = (frame_key,) if frame_key else _FRAME_KEY_CANDIDATES
+        for key in keys:
+            if key in obs and obs[key] is not None:
+                try:
+                    return int(obs[key]), None
+                except (TypeError, ValueError):
+                    return None, "帧号字段 %r 不是整数：%r" % (key, obs[key])
+        if frame_key:
+            return None, "观测缺少帧号字段 %r" % (frame_key,)
+        return pos, None
+    return None, "观测类型 %s 无法定位帧号" % type(obs).__name__
+
+
+def _fmt_frame_list(frames, limit=20):
+    """把帧号列表压成一句人读文本（前 limit 个 + 总数），报告/detail 都用它。"""
+    items = [int(f) for f in frames]
+    if not items:
+        return "无"
+    head = "、".join(str(i) for i in items[:limit])
+    if len(items) > limit:
+        head += "…（共 %d 个）" % len(items)
+    return head
+
+
+def check_frame_observations(observations, frame_count, *, frame_key=None) -> dict:
+    """断言「输出元素数 == 输入帧数」（NarratoAI frame_observations 契约）。
+
+    参数
+      observations  批量分析输出：list，每个元素可以是 int 帧号 / dict（带
+                    frame / frame_index / index 键）/ 其他对象（按位置对应帧号）。
+      frame_count   输入帧数（>= 0 的整数）。
+      frame_key     显式帧号字段名；缺省依次找 frame / frame_index / index，
+                    都没有就按位置对应（位置对应要求观测按帧号顺序排列）。
+    返回 JSON 安全的 dict：
+      {"ok", "frame_count", "observed", "missing_frames", "duplicate_frames",
+       "out_of_range", "detail"}；ok=False 时 detail 里写明缺哪些帧号。
+    纯函数、不抛异常：数据脏到无法判断时也返回 ok=False + detail，绝不静默判通过。
+    """
+    out = {"ok": False, "frame_count": None, "observed": None,
+           "missing_frames": [], "duplicate_frames": [], "out_of_range": [],
+           "detail": ""}
+    n = _strict_frame_count(frame_count)
+    if n is None:
+        out["detail"] = "输入帧数必须是整数（%r）：帧观测契约无法核对" % (frame_count,)
+        return out
+    if n < 0:
+        out["detail"] = "输入帧数非法（%r）：帧观测契约无法核对" % (frame_count,)
+        return out
+    out["frame_count"] = n
+    try:
+        if isinstance(observations, (str, bytes)):
+            raise TypeError("观测集是字符串")
+        items = list(observations)
+    except TypeError:
+        out["detail"] = "观测集不能遍历（%r）：帧观测契约无法核对" % (
+            type(observations).__name__,)
+        return out
+    out["observed"] = len(items)
+    seen, bad = [], []
+    for pos, obs in enumerate(items):
+        idx, why = _frame_index_of(obs, pos, frame_key)
+        if idx is None:
+            bad.append({"pos": pos, "reason": why})
+            continue
+        if idx < 0 or idx >= n:
+            bad.append({"pos": pos, "frame": idx,
+                        "reason": "帧号 %d 越界（输入 0..%d）" % (idx, n - 1)})
+            continue
+        seen.append(idx)
+    cnt = Counter(seen)
+    dup = sorted(i for i, c in cnt.items() if c > 1)
+    seen_set = set(seen)
+    missing = [i for i in range(n) if i not in seen_set]
+    out["missing_frames"] = missing[:FRAME_MISSING_LIST_MAX]
+    out["duplicate_frames"] = dup[:FRAME_MISSING_LIST_MAX]
+    out["out_of_range"] = bad[:FRAME_MISSING_LIST_MAX]
+    problems = []
+    if len(items) != n:
+        problems.append("观测数 %d != 输入帧数 %d" % (len(items), n))
+    if missing:
+        problems.append("缺帧号 %s" % _fmt_frame_list(missing))
+    if dup:
+        problems.append("重复帧号 %s" % _fmt_frame_list(dup))
+    if bad:
+        problems.append("无法定位的观测 %d 条（第一条：%s）"
+                        % (len(bad), bad[0].get("reason")))
+    out["ok"] = not problems
+    out["detail"] = (("帧观测 %d 条 == 输入帧 %d 帧" % (len(items), n))
+                     if out["ok"] else ("帧观测契约不成立：%s" % "；".join(problems)))
+    return out
+
+
+def batch_frame_observations(frames, analyze_one, *, expected_frames=None,
+                             frame_key=None) -> dict:
+    """批量逐帧分析 + 前后两次断言（NarratoAI frame_observations 契约的落地接口）。
+
+    前断言：expected_frames（若给）必须等于本次输入帧数；输入为空直接 ok=False；
+            分析器必须可调用——参数写错要当场说清楚，不能等跑完 1 万帧才发现。
+    后断言：每个输入帧必须恰好产出一条观测（缺了/重复了/越界都 fail），缺的帧号列出来。
+    单帧分析抛异常不中断整批（记进 errors、该帧按缺观测算），否则一帧坏数据会让后面
+    所有帧白跑；但**绝不吞掉**：整批结果 ok=False，调用方必须记 fail 而不是 PASS。
+
+    返回 {"ok","input_frames","observed","missing_frames","duplicate_frames",
+    "out_of_range","errors","observations","detail"}（JSON 安全）。
+    """
+    out = {"ok": False, "input_frames": 0, "observed": 0,
+           "missing_frames": [], "duplicate_frames": [], "out_of_range": [],
+           "errors": [], "observations": [], "detail": ""}
+    if not callable(analyze_one):
+        out["detail"] = "分析器不可调用（%r）：批量帧分析没有执行" % (analyze_one,)
+        return out
+    n_expected = None
+    if expected_frames is not None:
+        n_expected = _strict_frame_count(expected_frames)
+        if n_expected is None:
+            out["detail"] = "预期帧数必须是非负整数（%r）：批量帧分析没有执行" % (
+                expected_frames,)
+            return out
+    try:
+        n_hint = len(frames)
+    except TypeError:
+        n_hint = None
+    if n_hint is not None:
+        out["input_frames"] = n_hint
+        if n_expected is not None and n_expected != n_hint:
+            out["detail"] = ("输入帧数 %d != 预期帧数 %d：批量帧分析没有执行"
+                             "（先别跑，省得白跑）" % (n_hint, n_expected))
+            return out
+        if n_hint <= 0:
+            out["detail"] = "输入帧数为 0：没有可分析的帧（批量帧分析没有执行）"
+            return out
+    observations, n_in = [], 0
+    for i, frame in enumerate(frames):
+        n_in += 1
+        try:
+            obs = analyze_one(frame, i)
+        except Exception as e:                          # noqa: BLE001
+            out["errors"].append("帧 %d 分析失败：%s: %s" % (i, type(e).__name__, e))
+            obs = None
+        if obs is None:
+            continue
+        record = dict(obs) if isinstance(obs, dict) else {"value": obs}
+        keys = (frame_key,) if frame_key else _FRAME_KEY_CANDIDATES
+        if not any(k in record and record[k] is not None for k in keys):
+            record["frame"] = i                         # 按位置补帧号，后续才能指出缺哪帧
+        observations.append(record)
+    out["input_frames"] = n_in
+    out["observations"] = observations
+    if n_in <= 0:
+        out["detail"] = "输入帧数为 0：没有可分析的帧（批量帧分析没有执行）"
+        return out
+    chk = check_frame_observations(observations, n_in, frame_key=frame_key)
+    for key in ("observed", "missing_frames", "duplicate_frames", "out_of_range"):
+        out[key] = chk[key]
+    detail = chk["detail"]
+    if n_expected is not None and n_expected != n_in:
+        detail += "；输入帧数 %d != 预期帧数 %d" % (n_in, n_expected)
+        chk["ok"] = False
+    if out["errors"]:
+        chk["ok"] = False
+        detail += "；%d 帧分析抛异常（首条：%s）" % (len(out["errors"]), out["errors"][0])
+    out["ok"] = bool(chk["ok"])
+    out["detail"] = detail
+    return out
+
+
+def _mean_observer(frame, index):
+    """单帧分析器：一帧 -> 一条平均亮度观测（批量契约的输出元素）。
+
+    模块级函数而不是闭包：观测自带帧号，核对缺帧时能直接指出是哪一帧。
+    """
+    return {"frame": index, "mean": float(np.asarray(frame).mean())}
+
+
 def _scan_full(path, w=SAMPLE_W, h=SAMPLE_H, block=FLICKER_BLOCK, fps=None):
-    """一次流式解码：返回 (means[n], scores[n], boxes[n-2], returns[n], drift[n])。
+    """一次流式解码：返回 (means[n], scores[n], boxes[n-2], returns[n], drift[n], align)。
+
+    align 是**帧观测契约**核对结果（见 check_frame_observations）：输入帧数由解码循环
+    自己计数，输出是"真正产出了观测的帧号"列表；两者不等就叫 fail。不能拿 len(means)
+    当输入帧数——那是用输出证明输出，丢帧永远发现不了。
 
     scores[t]  = |F[t] - (F[t-1]+F[t+1])/2| 的块最大均值（0–255 单位）——"中间帧偏了多少"；
     returns[t] = |F[t+1] - F[t-1]| 的同一块均值——"前后两帧彼此差多少"；
@@ -447,13 +682,19 @@ def _scan_full(path, w=SAMPLE_W, h=SAMPLE_H, block=FLICKER_BLOCK, fps=None):
 
     scores[0] / scores[n-1] 无前后帧，为 NaN。boxes[k] 对应帧 t=k+1 的 (bbox, 块内中值)。
     """
+    if np is None:
+        raise RuntimeError("缺少 numpy：帧级扫描没有执行（没查 != 通过）")
     means, scores, boxes, returns = [], [], [], []
+    obs_frames = []                   # 真正产出观测的解码帧号（输入侧事实，不是 len(means)）
+    decoded = 0                       # 解码循环自己计数：即使将来加过滤/continue 也瞒不过
     use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
     lag = max(1, int(round(float(FLAT_LAG_S) * use_fps)))
     history = []                      # 最近 lag+1 帧（float32 160x90 ≈ 0.06 MB/帧）
     drift = []
     prev2 = prev1 = None
     for fr in _iter_frames(path, w, h):
+        obs_frames.append(decoded)
+        decoded += 1
         means.append(float(fr.mean()))
         drift.append(_block_peak(np.abs(fr - history[-lag]) * 255.0, block)
                      if len(history) >= lag else float("nan"))
@@ -480,15 +721,36 @@ def _scan_full(path, w=SAMPLE_W, h=SAMPLE_H, block=FLICKER_BLOCK, fps=None):
         sc[k + 1] = v
         rt[k + 1] = returns[k] if k < len(returns) else np.nan
     dr = np.asarray(drift, dtype=np.float64)
-    return np.asarray(means, dtype=np.float64), sc, boxes, rt, dr
+    # 后断言：每个解码帧恰好一条观测，逐帧序列长度必须等于解码帧数。
+    # boxes 是"帧间对"（第 k 条对应 t=k+1），期望 n-2 条，这是唯一允许的偏移。
+    align = check_frame_observations(obs_frames, decoded)
+    series = {"means": int(len(means)), "scores": int(len(sc)),
+              "returns": int(len(rt)), "drift": int(len(dr)), "boxes": int(len(boxes))}
+    expect = {"means": decoded, "scores": decoded, "returns": decoded,
+              "drift": decoded, "boxes": max(0, decoded - 2)}
+    align["series"] = series
+    align["expected_series"] = expect
+    short = [k for k in series if series[k] != expect.get(k)]
+    if short:
+        align["ok"] = False
+        align["detail"] = "%s；逐帧序列长度与解码帧数不符：%s" % (
+            align.get("detail") or "",
+            "、".join("%s=%d（应 %d）" % (k, series[k], expect[k]) for k in short))
+    return np.asarray(means, dtype=np.float64), sc, boxes, rt, dr, align
 
 
 def _scan_means(path, w=SAMPLE_W, h=SAMPLE_H) -> np.ndarray:
-    """只流式取每帧平均亮度（空窗 / 亮度曲线用，不存整片）。"""
-    out = []
-    for fr in _iter_frames(path, w, h):
-        out.append(float(fr.mean()))
-    return np.asarray(out, dtype=np.float64)
+    """只流式取每帧平均亮度（空窗 / 亮度曲线用，不存整片）。
+
+    走 batch_frame_observations：批量分析后必须每帧一条观测，缺帧直接报错并列出帧号。
+    宁可让 luma_curve / black_windows 抛错，也不拿缺项的亮度序列去判空窗——
+    少一帧会让后面的帧整体前移一位，空窗起止时间全错。
+    """
+    batch = batch_frame_observations(_iter_frames(path, w, h), _mean_observer)
+    if not batch["ok"]:
+        raise RuntimeError("平均亮度批量分析缺帧（%s）：%s"
+                           % (path, batch.get("detail") or ""))
+    return np.asarray([o["mean"] for o in batch["observations"]], dtype=np.float64)
 
 
 # ---------------------------------------------------------------- 单帧闪烁
@@ -569,7 +831,12 @@ def flicker_scan(path, *, thresh=FLICKER_THRESH, block=FLICKER_BLOCK) -> list[di
               小元素漂移/加速运动只有少数像素变（中值远小于 score），是人工复核的关键线索
     """
     fps = _probe(path)["fps"]
-    means, scores, boxes, returns, _drift = _scan_full(path, SAMPLE_W, SAMPLE_H, block, fps)
+    _means, scores, boxes, returns, _drift, align = _scan_full(path, SAMPLE_W, SAMPLE_H,
+                                                               block, fps)
+    if not align.get("ok"):
+        # 帧观测缺了就不给结论：少一帧会让 scores 与帧号整体错位，闪烁时刻全错。
+        raise RuntimeError("帧观测契约不成立（%s）：%s"
+                           % (path, align.get("detail") or ""))
     return _flicker_from_scores(scores, boxes, fps, thresh, returns=returns)
 
 
@@ -1130,6 +1397,10 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
            transition_windows=None) -> dict:
     """对成片做帧级深检，返回 CONTRACT §4.5 结构的 dict（并可选写 JSON / PNG）。
 
+    1.2.0 起多一个**附加**字段 frame_alignment（帧观测契约核对结果：输入帧数、各逐帧
+    序列长度、缺帧号）。它不是 §4.5 的必填项，旧消费者忽略即可；不 ok 时 errors 里
+    同时有一条 error —— 批量分析丢帧属于"结论不可信"，不能只写日志。
+
     一次流式解码同时得到：亮度曲线、单帧闪烁、画面空窗、静止段；音频轨另解一次得到响度曲线。
     cues_json 可以是路径或已载入的 dict；events 里闪白/震屏/冲击环时刻会用来排除
     "设计好的重击"（记 warning，不记 error）。
@@ -1154,6 +1425,14 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
       两种修法配合使用：① cue 写 visual_at 锚点（pil 路线自校验）；② 开 require_sync 让
       "一条都没查"变成 FAIL 而不是静默通过。
     """
+    if np is None or Image is None:
+        _lack = []
+        if np is None:
+            _lack.append("numpy")
+        if Image is None:
+            _lack.append("Pillow")
+        raise RuntimeError("缺少 %s：帧级深检没有执行（没查 != 通过；装好依赖后重跑）"
+                           % "、".join(_lack))
     film = str(film)
     if not os.path.exists(film):
         raise ValueError("成片不存在：%s" % film)
@@ -1161,8 +1440,8 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     fps = float(meta["fps"]) if meta.get("fps") else FPS_FALLBACK
     if not math.isfinite(fps) or fps <= 0:
         fps = FPS_FALLBACK
-    means, scores, boxes, returns, drift = _scan_full(film, SAMPLE_W, SAMPLE_H,
-                                                    FLICKER_BLOCK, fps)
+    means, scores, boxes, returns, drift, frame_align = _scan_full(
+        film, SAMPLE_W, SAMPLE_H, FLICKER_BLOCK, fps)
     n = int(len(means))
     if n <= 0:
         # 一帧都没解出来 = 本次**没有可检画面**。以前这里继续往下走：闪烁/空窗/同步
@@ -1204,6 +1483,11 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
             _in_transition_window(fl["t"], transition_windows) is not None)
 
     errors = []
+    # 帧观测契约（NarratoAI 教训）：批量分析输出必须逐帧对齐。缺帧时下游按位置对应
+    # 会把"后一帧的结论"套到"前一帧"上，所以这里必须 fail，并点名缺了哪些帧号。
+    if not (frame_align or {}).get("ok"):
+        errors.append("帧观测数与解码帧数不一致（批量分析丢帧，结论不可信）：%s"
+                      % ((frame_align or {}).get("detail") or "帧观测契约不成立"))
     textured = []
     cut_downgraded = []
     trans_downgraded = []
@@ -1311,6 +1595,9 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
     rep = {"flicker": flicker, "flicker_shot_cut": cut_downgraded,
            # 条数（不是列表）：报告读者只需要知道"转场降级了几条"，逐条明细在 warnings。
            "flicker_transition": len(trans_downgraded),
+           # 帧观测契约核对结果（输入帧数 / 各逐帧序列长度 / 缺失帧号）：1.2.0 起的
+           # **增量**字段，旧消费者忽略即可；不 ok 时上面的 errors 里也有一条。
+           "frame_alignment": dict(frame_align or {}),
            "black_windows": blacks, "luma": luma, "loudness": loud,
            "sync": sync, "errors": errors, "warnings": warnings,
            # sync_info：同步门禁到底查了多少（render.py:1172 一直在读 deep["sync_info"]["judged"]，
@@ -1598,6 +1885,12 @@ def _print_summary(rep, film, out_json=None, out_png=None):
              ("  / 高分异常待复核 %d" % n_sup) if n_sup else ""))
     print("   亮度采样 %d 点 / 响度采样 %d 点"
           % (len(rep.get("luma") or []), len(rep.get("loudness") or [])))
+    align = rep.get("frame_alignment") or {}
+    if align:
+        print("   帧观测 %s/%s（%s）" % (
+            align.get("observed"), align.get("frame_count"),
+            "逐帧对齐" if align.get("ok")
+            else "缺帧：" + _fmt_frame_list(align.get("missing_frames") or [])))
     for e in rep.get("errors") or []:
         print("   [FAIL]", e)
     for w in rep.get("warnings") or []:
@@ -1699,6 +1992,13 @@ def selftest() -> int:
     """合成语料自检：不联网、≤ 60 s；PASS/FAIL 逐条打印，失败返回 1。"""
     import time
     _utf8_stdout()
+    if np is None or Image is None:
+        # 缺依赖 = 自检没执行（SKIP），不是失败也不是通过；直接返回 0，但把话说明白。
+        _lack = [n for n, v in (("numpy", np), ("Pillow", Image)) if v is None]
+        print("== qa_frames 自检（合成语料，不联网）")
+        print("   [SKIP] 缺少 %s：帧级自检没有执行（没执行 != 通过）" % "、".join(_lack))
+        print("== 结果：0 PASS / 0 FAIL / 1 SKIP（缺依赖）")
+        return 0
     t_start = time.perf_counter()
     print("== qa_frames 自检（合成语料，不联网）")
     print("   ffmpeg:", _ffmpeg())
@@ -1710,8 +2010,10 @@ def selftest() -> int:
             ok, detail = fn()
         except Exception as e:          # noqa: BLE001
             ok, detail = False, "异常：%s" % e
-        results.append((name, bool(ok), detail))
-        print("   [%s] %s  %s" % ("PASS" if ok else "FAIL", name, detail))
+        # ok 三态：True=PASS / False=FAIL / None=SKIP（环境缺件，没执行 != 通过）
+        st = "SKIP" if ok is None else ("PASS" if ok else "FAIL")
+        results.append((name, st, detail))
+        print("   [%s] %s  %s" % (st, name, detail))
 
     try:
         # ---- 合成语料 ----
@@ -2040,11 +2342,18 @@ def selftest() -> int:
                 return False, "分档缺项 %s；errors=%s" % (kinds, rep["errors"])
             if rep["loudness"] and len(rep["loudness"]) < 60:
                 return False, "响度曲线过短"
+            # 帧观测契约是 1.2.0 起的增量字段：正常片必须逐帧对齐，且帧数 == 亮度点数。
+            align = rep.get("frame_alignment")
+            if not isinstance(align, dict) or not align.get("ok"):
+                return False, "frame_alignment 缺失或不 ok：%r" % (align,)
+            if align.get("frame_count") != len(rep.get("luma") or []):
+                return False, "frame_count(%r) 与 luma 点数(%d) 不一致" % (
+                    align.get("frame_count"), len(rep.get("luma") or []))
             try:
                 json.dumps(rep, allow_nan=False)
             except Exception as e:      # noqa: BLE001
                 return False, "JSON 序列化失败（含 NaN？）：%s" % e
-            return True, "闪烁/空窗/同步三档 error 齐全，%d 个 warning" % len(rep["warnings"])
+            return True, "闪烁/空窗/同步三档 error 齐全，%d 个 warning，帧观测逐帧对齐" % len(rep["warnings"])
 
         def c_expected():
             rep = report(bad_mp4, cues_json=cues_flash, expect_duration=8.0)
@@ -2099,6 +2408,100 @@ def selftest() -> int:
                 return False, "CLI 未写出 JSON/PNG"
             return True, "exit=1（有 error），中文摘要正常，文件已写出"
 
+        def c_frame_contract():
+            """帧观测契约：数量对、位置对 -> ok；缺帧/重复/越界 -> fail 并点名帧号。"""
+            c1 = check_frame_observations([{"frame": i} for i in range(10)], 10)
+            if not c1["ok"] or c1["observed"] != 10 or c1["missing_frames"]:
+                return False, "完整观测被判失败：%s" % (c1,)
+            # 位置对应（观测没有显式帧号）也要能过：顺序即帧号
+            c2 = check_frame_observations([{"mean": 0.1} for _ in range(4)], 4)
+            if not c2["ok"]:
+                return False, "位置对应的观测被误判：%s" % (c2,)
+            bad = [{"frame": i} for i in range(10) if i not in (3, 7)]
+            c3 = check_frame_observations(bad, 10)
+            if c3["ok"] or c3["missing_frames"] != [3, 7]:
+                return False, "缺帧没被指出：%s" % (c3,)
+            if "缺帧号" not in str(c3["detail"]) or "3" not in str(c3["detail"]) \
+                    or "7" not in str(c3["detail"]):
+                return False, "detail 没写缺哪些帧号：%r" % (c3.get("detail"),)
+            dup = check_frame_observations([{"frame": 0}, {"frame": 0}, {"frame": 1}], 2)
+            if dup["ok"] or dup["duplicate_frames"] != [0]:
+                return False, "重复帧号没被指出：%s" % (dup,)
+            oor = check_frame_observations([{"frame": 0}, {"frame": 5}], 2)
+            if oor["ok"] or not oor["out_of_range"]:
+                return False, "越界帧号没被指出：%s" % (oor,)
+            # 非整数帧数不能静默截断（3.7 -> 3 会让断言看起来成立、参照系却错了）
+            for bad_n in (3.7, True, "12", -1):
+                cb = check_frame_observations([{"frame": 0}], bad_n)
+                if cb["ok"]:
+                    return False, "非法帧数 %r 被静默接受：%s" % (bad_n, cb,)
+            return True, "10/10 对齐通过；缺帧 -> [3,7]（detail 含帧号）；重复/越界/非法帧数都能点名"
+
+        def c_frame_batch():
+            """批量分析前后断言：漏返回一帧 -> fail 并指出帧号；分析器异常 -> 记 error 不中断。"""
+            frames = list(range(10))
+
+            def full(frame, i):
+                return {"frame": i, "v": frame}
+
+            b1 = batch_frame_observations(frames, full)
+            if not b1["ok"] or b1["input_frames"] != 10 or b1["observed"] != 10:
+                return False, "完整批量被误判：%s" % (
+                    {k: b1.get(k) for k in ("ok", "input_frames", "observed", "detail")},)
+
+            def drop3(frame, i):
+                return None if i == 3 else {"frame": i, "v": frame}
+
+            b2 = batch_frame_observations(frames, drop3)
+            if b2["ok"] or b2["missing_frames"] != [3]:
+                return False, "漏返回一帧没被指出：%s" % (b2.get("detail"),)
+
+            def boom(frame, i):
+                if i == 4:
+                    raise RuntimeError("合成异常")
+                return {"frame": i}
+
+            b3 = batch_frame_observations(frames, boom)
+            if b3["ok"] or b3["missing_frames"] != [4] or not b3["errors"]:
+                return False, "分析器异常没有记成缺帧+error：%s" % (b3.get("detail"),)
+            b4 = batch_frame_observations(frames, full, expected_frames=12)
+            if b4["ok"] or "预期帧数" not in str(b4.get("detail")):
+                return False, "前断言没拦住预期帧数不符：%s" % (b4.get("detail"),)
+            return True, "完整->ok；漏 1 帧->缺 [3]；异常->缺 [4]+error；预期帧数不符->前断言拦住"
+
+        def c_report_frame_align():
+            """report 必须体现帧观测对齐；批量分析丢帧要 fail（不是只打日志）。"""
+            rep = report(bad_mp4, cues_json=cues_plain)
+            align = rep.get("frame_alignment")
+            if not isinstance(align, dict) or not align.get("ok"):
+                return False, "frame_alignment 缺失或不 ok：%r" % (align,)
+            if align.get("frame_count") != len(rep.get("luma") or []):
+                return False, "frame_count(%r) 与 luma 点数(%d) 不一致" % (
+                    align.get("frame_count"), len(rep.get("luma") or []))
+            # 仿真"批量分析丢了一帧"：真实故障等价形态是序列短一条 + 契约不 ok。
+            real = _scan_full
+
+            def fake_scan(*a, **k):
+                m, sc, bx, rt, dr, al = real(*a, **k)
+                n = int(len(m))
+                bad_align = dict(al)
+                bad_align["ok"] = False
+                bad_align["missing_frames"] = [n - 1]
+                bad_align["detail"] = "帧观测契约不成立：缺帧号 %d" % (n - 1)
+                return m[:-1], sc[:-1], bx, rt[:-1], dr[:-1], bad_align
+
+            globals()["_scan_full"] = fake_scan
+            try:
+                rep2 = report(bad_mp4, cues_json=cues_plain)
+            finally:
+                globals()["_scan_full"] = real
+            if (rep2.get("frame_alignment") or {}).get("ok") is not False:
+                return False, "丢帧没有被记进 frame_alignment：%r" % (
+                    rep2.get("frame_alignment"),)
+            if not any("帧观测" in e and "缺帧" in e for e in rep2.get("errors") or []):
+                return False, "丢帧没有进 errors（会静默通过）：%s" % (rep2.get("errors"),)
+            return True, "正常片逐帧对齐；仿真丢 1 帧 -> frame_alignment fail + errors 点名"
+
         def c_import():
             p = subprocess.run([sys.executable, "-c", "import qa_frames"],
                                cwd=HERE, capture_output=True, timeout=60)
@@ -2129,18 +2532,28 @@ def selftest() -> int:
         check("音画同步命名约定守卫", c_sync_naming)
         check("report 预期时长校验", c_expect_dur)
         check("report 写出 JSON + PNG", c_files)
+        check("帧观测契约（数量/缺帧号）", c_frame_contract)
+        check("批量帧分析前后断言", c_frame_batch)
+        check("report 帧对齐 + 丢帧 fail", c_report_frame_align)
         check("CLI 端到端", c_cli)
         check("import 无副作用", c_import)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    npass = sum(1 for _n, ok, _d in results if ok)
+    npass = sum(1 for _n, st, _d in results if st == "PASS")
+    nfail = sum(1 for _n, st, _d in results if st == "FAIL")
+    nskip = sum(1 for _n, st, _d in results if st == "SKIP")
     total = len(results)
     elapsed = time.perf_counter() - t_start
-    print("== 结果：%d/%d PASS，耗时 %.1f s" % (npass, total, elapsed))
-    if npass != total:
-        print("   [FAIL] 有 %d 项未通过" % (total - npass))
+    print("== 结果：%d PASS / %d FAIL / %d SKIP（共 %d 项），耗时 %.1f s"
+          % (npass, nfail, nskip, total, elapsed))
+    if nfail:
+        print("   [FAIL] 有 %d 项未通过" % nfail)
         return 1
+    if nskip:
+        print("   [WARN] 有 %d 项因环境缺件没执行（SKIP != 通过）：%s"
+              % (nskip, "、".join(n for n, st, _d in results if st == "SKIP")))
+        return 0
     print("   [PASS] 全部通过")
     return 0
 
@@ -2214,6 +2627,13 @@ def main(argv=None) -> int:
         return selftest()
     if not a.film:
         ap.error("需要成片路径（或用 --selftest）")
+    if np is None or Image is None:
+        # 缺依赖 = 本次没查（SKIP），不是片子有缺陷，也不该抛 traceback。
+        # 按仓库口径 SKIP 不影响退出码（qavmaf 同款），但必须把"没执行"说清楚。
+        _lack = [n for n, v in (("numpy", np), ("Pillow", Image)) if v is None]
+        print("[SKIP] 帧级深检没有执行：缺少 %s（没查 != 通过；装好依赖后重跑）"
+              % "、".join(_lack), file=sys.stderr)
+        return 0
     try:
         rep = report(a.film, cues_json=a.cues, shots_json=a.shots,
                      expect_duration=a.expect_duration,

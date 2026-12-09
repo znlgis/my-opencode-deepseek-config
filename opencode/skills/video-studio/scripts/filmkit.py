@@ -373,6 +373,34 @@ def escape_filter_path(path):
     return s
 
 
+def filter_safe_path(path, staging_dir=None):
+    """返回可安全放进滤镜串的**路径**；路径含单引号时先复制到安全名再返回新路径。
+
+    为什么单引号必须绕开而不是转义：实测 ffmpeg 9.1 的滤镜串里，单引号一旦开始就没有任何
+    写法能把它当普通字符——反斜杠转义、闭合后重开（'\''）、双引号包裹、裸路径，全部
+    报 "No option name near ..." 或把路径截断（ass= 与 subtitles= 两种都试过）。
+    而调用约定是用单引号把整串包起来（其余字符靠前置反斜杠），两个需求冲突，没有第三条路。
+
+    所以：文件名含 ' 时把字幕复制到 staging_dir 下用固定 ASCII 安全名（sub_burn.ass），
+    再引用副本。复制失败就抛错——静默退回原路径会得到“字幕没烧上”却 exit 0。
+    """
+    src = os.path.abspath(str(path))
+    if "'" not in src:
+        return src
+    base = staging_dir or os.path.dirname(src) or "."
+    try:
+        os.makedirs(base, exist_ok=True)
+        ext = os.path.splitext(src)[1] or ".ass"
+        dst = os.path.join(base, "sub_burn" + ext)
+        if os.path.abspath(dst) != src:
+            shutil.copyfile(src, dst)
+        return os.path.abspath(dst)
+    except OSError as e:
+        raise RuntimeError(
+            "字幕路径含单引号（%r），ffmpeg 滤镜串无法表达它；复制到安全名也失败：%s；"
+            "把字幕文件或它所在目录改成不含单引号的路径再跑" % (src, e)) from e
+
+
 def guard_output(out, *sources):
     """输出路径不得与任一源文件是**同一个文件**（realpath + inode 双查）。
 
@@ -2461,17 +2489,250 @@ def write_ass(scenes, path, max_hold=None, font_name="Microsoft YaHei", size=52,
     return len(body)
 
 
+# ---------------------------------------------------------------- 编码参数预校验
+# 为什么在拼 ffmpeg 命令之前自己校验一遍：
+#   * **组合错配**（pix_fmt 与编码器不兼容、4:2:0 配奇数宽高）不是启动即报，而是编码到
+#     第一帧才挂——stderr 里只有一行 Invalid argument，离真正写错的参数很远；
+#   * 有些参数（-crf 100、拼错的 -preset）ffmpeg 会**静默钳值/退回默认**：成片照常出来，
+#     只是"以为调了参数、其实没生效"，事后翻日志也发现不了。
+# 所以照 Remotion 的三组校验（validateSelectedPixelFormatAndCodecCombination /
+# validateEvenDimensionsWithCodec / validateQualitySettings）建一张显式矩阵，
+# 在 subprocess 之前把错配拦成一条指名道姓的 ValueError：哪个参数、当前值、合法值、怎么修。
+class EncodeParamError(ValueError):
+    """编码参数组合不合法（ValueError 子类：老调用方 catch ValueError 照旧接得住）。"""
+
+
+# preset 白名单与 filmcheck.PRESETS / schemas/film.schema.json 的 preset.enum 同一口径。
+# x264 的 "placebo" 故意不收：比 veryslow 慢一倍、体积只小 1%，放进交付链只是在烧渲染时间。
+ENCODE_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
+                  "medium", "slow", "slower", "veryslow")
+
+# codec -> {合法 pix_fmt, CRF 区间(None=不接受 -crf), 是否吃 -preset}。
+# 只收录本管线真的可能产出的编码器。**不认识的编码器失败关闭**（见 validate_pix_fmt_codec）：
+# 放行一个没登记的组合 = 把校验退回 ffmpeg 的模糊报错，正是这张表要消灭的东西。
+# CRF 下限取 1 而不是 0：ffmpeg 的 0 是 lossless，而 filmcheck / film.schema.json 的契约
+# 从 1 起——两套口径并存时，"脚本能过、契约拒收"比多拦一个 0 更难查。
+ENCODE_MATRIX = {
+    "libx264": {"pix_fmts": ("yuv420p", "yuvj420p", "yuv422p", "yuv444p", "yuv420p10le"),
+                "crf": (1, 51), "presets": True},
+    "libx265": {"pix_fmts": ("yuv420p", "yuvj420p", "yuv422p", "yuv444p",
+                             "yuv420p10le", "yuv420p12le"),
+                "crf": (1, 51), "presets": True},
+    "libvpx-vp9": {"pix_fmts": ("yuv420p", "yuv422p", "yuv444p", "gbrp"),
+                   "crf": (0, 63), "presets": False},
+    # prores / gif 的质量由 profile / 调色板决定，没有 CRF 也没有 preset：
+    # 传了不是"忽略"，而是这里直接报错，免得以为调了质量。
+    "prores": {"pix_fmts": ("yuv422p10le", "yuv444p10le"), "crf": None, "presets": False},
+    "gif": {"pix_fmts": ("rgb8", "bgr8", "pal8"), "crf": None, "presets": False},
+}
+
+
+def _as_int(name, value, where):
+    """把宽/高这类值转成正整数；非整数报 EncodeParamError（不 round、不截断）。"""
+    if isinstance(value, bool):
+        raise EncodeParamError("%s: %s 必须是整数，收到布尔值 %r" % (where, name, value))
+    try:
+        iv = int(value)
+        if float(value) != float(iv):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise EncodeParamError("%s: %s 必须是整数，收到 %r" % (where, name, value)) from None
+    if iv <= 0:
+        raise EncodeParamError("%s: %s 必须 > 0，收到 %d" % (where, name, iv))
+    return iv
+
+
+def _unknown_codec_error(codec, where):
+    """未登记编码器的统一报错：失败关闭，并说清怎么登记（不默认放行）。"""
+    return EncodeParamError(
+        "%s: 不认识的编码器 %r —— 预校验矩阵只收录 %s。\n"
+        "    要支持新编码器，先在 filmkit.ENCODE_MATRIX 里登记它的合法 pix_fmt / CRF 区间 /"
+        " 是否吃 -preset（不登记就放行，等于把校验退回 ffmpeg 的模糊报错）。"
+        % (where, codec, "、".join(sorted(ENCODE_MATRIX))))
+
+
+def _even_rule(pix_fmt):
+    """pix_fmt -> (宽必须偶数, 高必须偶数, 原因)。只认 4:2:0 / 4:2:2 两类降采样。"""
+    fmt = str(pix_fmt or "").strip().lower()
+    if "420" in fmt or fmt in ("nv12", "nv21"):
+        return True, True, "4:2:0 的色度平面宽高各是亮度的 1/2"
+    if "422" in fmt or fmt in ("nv16", "nv61"):
+        return True, False, "4:2:2 只在水平方向降采样（色度宽是亮度的一半）"
+    return False, False, ""
+
+
+def validate_pix_fmt_codec(codec, pix_fmt="", where="编码"):
+    """pix_fmt 与编码器必须是同一张表里的合法组合。
+
+    为什么不能交给 ffmpeg：不兼容的 pix_fmt 不是启动即报——ffmpeg 先建好输出，再在编码
+    第一帧才发现转不过去，stderr 只留一行 Invalid argument，从报错位置根本看不出是
+    pix_fmt 写错；"接近但不对"的值（如给 libx264 传 nv12）有的构建还会退回默认格式照常出片。
+    """
+    name = str(codec or "").strip()
+    if name not in ENCODE_MATRIX:
+        raise _unknown_codec_error(codec, where)
+    allowed = ENCODE_MATRIX[name]["pix_fmts"]
+    fmt = str(pix_fmt or "").strip()
+    if not fmt:
+        raise EncodeParamError("%s: pix_fmt 不能为空（%s 接受：%s）"
+                               % (where, name, "、".join(allowed)))
+    if fmt not in allowed:
+        raise EncodeParamError(
+            "%s: pix_fmt=%r 与编码器 %s 不兼容。\n"
+            "    %s 接受：%s\n"
+            "    pix_fmt 决定色度采样与位深：yuv420p 最通用，10bit 交付用 yuv420p10le，"
+            "但各自只对支持的编码器有效。"
+            % (where, fmt, name, name, "、".join(allowed)))
+    return fmt
+
+
+def validate_even_dimensions(w, h, pix_fmt="yuv420p", where="编码"):
+    """宽高必须满足 pix_fmt 的色度采样约束（返回 (w, h)）。
+
+    yuv420p 是全链路默认格式（FrameSink / mux / concat 都写它），而 4:2:0 的 U/V 平面宽高
+    各是 Y 的一半：1921x1081 要么被 scale 滤成 1920x1080（**静默**改了分辨率），要么被
+    libx264 直接拒收 width not divisible by 2（编码第一帧才炸）。两种都不是要的结果。
+    """
+    wi = _as_int("width", w, where)
+    hi = _as_int("height", h, where)
+    need_w, need_h, why = _even_rule(pix_fmt)
+    bad = []
+    if need_w and wi % 2:
+        bad.append("width=%d" % wi)
+    if need_h and hi % 2:
+        bad.append("height=%d" % hi)
+    if bad:
+        raise EncodeParamError(
+            "%s: %s 都不是偶数（pix_fmt=%s：%s）。\n"
+            "    奇数尺寸要么被 ffmpeg 静默裁掉一列/一行，要么编码第一帧才报"
+            " not divisible by 2；改成 %dx%d 或按交付规格取偶数。"
+            % (where, "、".join(bad), pix_fmt, why,
+               wi + (wi % 2) if wi % 2 else wi, hi + (hi % 2) if hi % 2 else hi))
+    return wi, hi
+
+
+def validate_quality_settings(codec, crf=None, preset=None, where="编码"):
+    """CRF 区间 + preset 白名单（返回归一化后的 dict）。
+
+    CRF 与 preset 是**静默钳值**的两大高发区：-crf 100 被 libx264 钳到 51（画质最差但不
+    报错），-preset 写成 midium 会被 ffmpeg 忽略、退回默认 medium——脚本里改的参数根本
+    没生效，日志却一行 WARN 都没有。所以这两个必须在拼命令之前判死。
+    """
+    name = str(codec or "").strip()
+    spec = ENCODE_MATRIX.get(name)
+    if spec is None:
+        raise _unknown_codec_error(codec, where)
+    out = {}
+    if crf is not None:
+        rng = spec["crf"]
+        if rng is None:
+            raise EncodeParamError(
+                "%s: 编码器 %s 不接受 -crf（它的质量由 profile / 调色板决定）。\n"
+                "    去掉 crf，或换 libx264 / libx265 —— 那才是有 CRF 的编码器。"
+                % (where, name))
+        if isinstance(crf, bool):
+            raise EncodeParamError("%s: crf 必须是整数，收到布尔值 %r" % (where, crf))
+        try:
+            iv = int(crf)
+            if float(crf) != float(iv):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise EncodeParamError("%s: crf 必须是整数，收到 %r" % (where, crf)) from None
+        if iv < rng[0] or iv > rng[1]:
+            raise EncodeParamError(
+                "%s: crf=%d 超出编码器 %s 的合法区间 %d~%d。\n"
+                "    ffmpeg 会把越界的 crf **静默钳到边界**：成片出来了，参数其实没生效。\n"
+                "    本管线实测档位：17 更锐利（体积约 +30%%）/ 18 默认 / 23 预览 /"
+                " 30 可交付但文字发虚。"
+                % (where, iv, name, rng[0], rng[1]))
+        out["crf"] = iv
+    if preset is not None:
+        if not spec["presets"]:
+            raise EncodeParamError(
+                "%s: 编码器 %s 没有 -preset（preset 是 x264/x265 的档位）。\n"
+                "    去掉 preset，或换 libx264 / libx265。" % (where, name))
+        pv = str(preset).strip()
+        if pv not in ENCODE_PRESETS:
+            raise EncodeParamError(
+                "%s: preset=%r 不在白名单里（区分大小写）。合法值：%s。\n"
+                "    ffmpeg 对不认识的 preset **不报错**，会静默退回默认 medium ——"
+                "拼错一个字母，成片就退回默认画质，翻日志也发现不了。\n"
+                "    常用：veryfast 预览 / medium 默认基准 / slow 更小更慢。"
+                % (where, preset, "、".join(ENCODE_PRESETS)))
+        out["preset"] = pv
+    return out
+
+
+def validate_encode_params(codec="libx264", pix_fmt="yuv420p", w=None, h=None,
+                           crf=None, preset=None, where="编码"):
+    """参数组合预校验矩阵（必须在拼 ffmpeg 命令之前调用）。
+
+    三项分检：pix_fmt×codec / 偶数宽高 / CRF 区间 + preset 白名单，与 Remotion 的三个
+    validate* 一一对应；区别是这里**一次报全**——只报第一处的话，用户改一行再跑一遍才
+    发现第二处，返工次数与参数个数成正比。
+
+    w/h/crf/preset 可以不给：调用点只知道其中一部分时，只校验知道的那部分（不知道的
+    不能假装校验过）。返回归一化后的参数 dict；不合法抛 EncodeParamError。
+    """
+    errors = []
+
+    def _try(fn, *a, **kw):
+        try:
+            return fn(*a, **kw)
+        except EncodeParamError as exc:
+            errors.append(str(exc))
+            return None
+
+    out = {}
+    name = str(codec or "").strip()
+    if name not in ENCODE_MATRIX:
+        errors.append(str(_unknown_codec_error(codec, where)))
+    else:
+        out["codec"] = name
+        fmt = _try(validate_pix_fmt_codec, name, pix_fmt, where)
+        if fmt is not None:
+            out["pix_fmt"] = fmt
+        if (w is None) != (h is None):
+            errors.append("%s: 宽高必须成对给出（收到 w=%r h=%r）：色度采样约束同时作用于两边"
+                          % (where, w, h))
+        elif w is not None:
+            dims = _try(validate_even_dimensions, w, h, pix_fmt, where)
+            if dims is not None:
+                out["w"], out["h"] = dims
+        # crf 与 preset 分开校验：validate_quality_settings 是"第一处错就抛"，
+        # 合在一起调用时两项同时写错只会报出前一项，用户改完再跑才看到第二项。
+        # 这里两次独立收集，才兑现上面"一次报全"的承诺。
+        if crf is not None:
+            q = _try(validate_quality_settings, name, crf, None, where)
+            if q is not None:
+                out.update(q)
+        if preset is not None:
+            q = _try(validate_quality_settings, name, None, preset, where)
+            if q is not None:
+                out.update(q)
+    if errors:
+        raise EncodeParamError(
+            "%s 参数组合不合法（在调用 ffmpeg 之前拦下，不会产出坏片或半成品）：\n%s\n"
+            "  修法：按上面每条给的合法值改；矩阵在 filmkit.ENCODE_MATRIX / ENCODE_PRESETS 里。"
+            % (where, "\n".join("  - " + e.replace("\n", "\n    ") for e in errors)))
+    return out
+
+
 # ---------------------------------------------------------------- 帧写入
 class FrameSink:
-    """PIL 帧 -> rawvideo 管道 -> libx264。
+    """PIL 帧 -> rawvideo 管道 -> libx264（默认）。
 
     strict=True（默认）时尺寸不符直接报错：静默 resize 时
     上限内看着没事，下游却拿不到"场景写错了分辨率"的信号。
+
+    codec/pix_fmt/crf/preset/输出宽高在 Popen 之前先过 validate_encode_params()：
+    错配要在**还没开始编码**时就报清楚，而不是让 ffmpeg 在编码第一帧甩一行 Invalid argument。
     """
 
     def __init__(self, out_path, w=W, h=H, fps=FPS, crf=18, preset="medium",
                  audio=None, bitrate=None, strict=True, extra_args=None,
-                 out_w=None, out_h=None, scale_flags="lanczos"):
+                 out_w=None, out_h=None, scale_flags="lanczos",
+                 codec="libx264", pix_fmt="yuv420p"):
         self.out = str(out_path)
         self.w, self.h, self.fps = int(w), int(h), float(fps)
         self.strict = strict
@@ -2485,6 +2746,17 @@ class FrameSink:
             raise ValueError("FrameSink: 输出 %dx%d 大于内部构图 %dx%d，拒绝上采样"
                              % (self.out_w, self.out_h, self.w, self.h))
         self.scale = (self.out_w, self.out_h) != (self.w, self.h)
+        # 参数组合预校验必须在 Popen 之前：错配漏过去的话，ffmpeg 会在编码第一帧才挂，
+        # 报错混在 stderr 里离原因很远；更糟的是越界 crf / 拼错 preset 会被静默钳值，
+        # 成片照常出来、参数却没生效。这里一次把 codec/pix_fmt/宽高/crf/preset 全判死。
+        if crf is None or preset is None:
+            raise EncodeParamError("FrameSink 编码必须给 crf 与 preset（收到 crf=%r preset=%r）"
+                                   % (crf, preset))
+        enc = validate_encode_params(codec=codec, pix_fmt=pix_fmt,
+                                     w=self.out_w, h=self.out_h,
+                                     crf=crf, preset=preset, where="FrameSink 编码")
+        codec, pix_fmt = enc["codec"], enc["pix_fmt"]
+        crf, preset = enc["crf"], enc["preset"]
         d = os.path.dirname(os.path.abspath(self.out))
         if d:
             os.makedirs(d, exist_ok=True)
@@ -2495,8 +2767,8 @@ class FrameSink:
             cmd += ["-i", str(audio)]
         if self.scale:
             cmd += ["-vf", "scale=%d:%d:flags=%s" % (self.out_w, self.out_h, scale_flags)]
-        cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf),
-                "-pix_fmt", "yuv420p", "-g", str(int(self.fps * 2)),
+        cmd += ["-c:v", codec, "-preset", preset, "-crf", str(crf),
+                "-pix_fmt", pix_fmt, "-g", str(int(self.fps * 2)),
                 "-keyint_min", str(int(self.fps * 2)), "-sc_threshold", "0"]
         if bitrate:
             cmd += ["-maxrate", bitrate, "-bufsize", bitrate]
@@ -2694,6 +2966,18 @@ def _mux_impl(video, audio, out, crf=18, preset="medium", audio_bitrate="192k",
     if d:
         os.makedirs(d, exist_ok=True)
     guard_output(out, video, audio)
+    if reencode_video:
+        # 预校验放在 loudnorm 之前：两遍 loudnorm 是 mux 里最贵的两步（各要解码一遍音频），
+        # 参数错配要在这之前报，别让人等十几秒才看到 ValueError。
+        # 宽高用宽松 probe() 读：读不到就不校验宽高（真正的坏文件会在下面的
+        # media_dur_checked 里报硬错，这里不能把"没读到"当成"错配"）。
+        _vs = [s for s in ((probe(video) or {}).get("streams") or [])
+               if s.get("codec_type") == "video"]
+        _vw = int((_vs[0].get("width") if _vs else 0) or 0)
+        _vh = int((_vs[0].get("height") if _vs else 0) or 0)
+        validate_encode_params(codec="libx264", pix_fmt="yuv420p",
+                               w=_vw or None, h=_vh or None,
+                               crf=crf, preset=preset, where="mux 重编码")
     af = loudnorm_two_pass(audio, target_i=target_i, target_tp=target_tp) if loudnorm else None
     if loudnorm and not af:
         # 不静默降级：量不到就喊出来（qa 的响度门禁还在，但这里先说清楚）
@@ -3384,3 +3668,166 @@ def qa_report(path, expect_frames=None, ref_png=None, ref_sec=None, ref_img=None
     # 门禁 G8 必须读它：靠 warnings 里的中文措辞判断会把"没查"和"查出黑帧"混成一档。
     return dict(errors=errors, warnings=warns, probe=pr, loudness=lo, quality=quality,
                 black_segments=nb)
+
+
+# ---------------------------------------------------------------- 自检
+def _selftest():
+    """编码参数预校验矩阵自检（不需要 ffmpeg：矩阵是纯函数，FrameSink 在 Popen 前就拦）。"""
+    checks = []
+
+    def ck(name, cond, detail=""):
+        checks.append((str(name), bool(cond), str(detail)))
+
+    def err_of(**kw):
+        try:
+            validate_encode_params(**kw)
+        except EncodeParamError as exc:
+            return str(exc)
+        return ""
+
+    # --- 合法组合必须放行（过严会让正常出片被拦）---
+    good = validate_encode_params(codec="libx264", pix_fmt="yuv420p", w=1920, h=1080,
+                                  crf=18, preset="medium")
+    ck("libx264+yuv420p+1920x1080+crf18+medium 放行",
+       good.get("w") == 1920 and good.get("crf") == 18 and good.get("preset") == "medium",
+       repr(good))
+    ck("libvpx-vp9+crf32 放行",
+       validate_encode_params(codec="libvpx-vp9", pix_fmt="yuv420p", crf=32).get("crf") == 32)
+    ck("prores+yuv422p10le 无 crf/preset 放行",
+       validate_encode_params(codec="prores", pix_fmt="yuv422p10le").get("codec") == "prores")
+
+    # --- pix_fmt × codec 错配 ---
+    msg = err_of(codec="libx264", pix_fmt="nv12")
+    ck("libx264+nv12 被拦且列出合法 pix_fmt", "nv12" in msg and "yuv420p" in msg, msg)
+    msg = err_of(codec="h264_nvenc", pix_fmt="yuv420p")
+    ck("未登记编码器失败关闭（不默认放行）",
+       "不认识的编码器" in msg and "ENCODE_MATRIX" in msg, msg)
+
+    # --- 偶数宽高（按 pix_fmt 决定要不要偶数）---
+    msg = err_of(codec="libx264", pix_fmt="yuv420p", w=1921, h=1080)
+    ck("yuv420p 奇数宽被拦", "width=1921" in msg and "偶数" in msg, msg)
+    msg = err_of(codec="libx264", pix_fmt="yuv422p", w=1921, h=1081)
+    ck("yuv422p 只要求宽偶数（高可奇）",
+       "width=1921" in msg and "height=1081" not in msg, msg)
+    ck("yuv444p 不要求偶数", err_of(codec="libx264", pix_fmt="yuv444p", w=1921, h=1081) == "")
+
+    # --- crf 区间 / preset 白名单 ---
+    msg = err_of(codec="libx264", crf=52, preset="medium")
+    ck("crf 越界被拦并给区间", "52" in msg and "1~51" in msg, msg)
+    msg = err_of(codec="libx264", crf=18, preset="midium")
+    ck("preset 拼错被拦（ffmpeg 会静默退回默认）",
+       "midium" in msg and "veryfast" in msg, msg)
+    msg = err_of(codec="prores", pix_fmt="yuv422p10le", crf=18)
+    ck("prores 不接受 crf 被拦", "crf" in msg, msg)
+    msg = err_of(codec="libvpx-vp9", pix_fmt="yuv420p", preset="medium")
+    ck("vp9 没有 -preset 被拦", "preset" in msg, msg)
+    ck("crf=True 不被当成 1", "crf" in err_of(codec="libx264", crf=True, preset="medium"))
+
+    # --- 一次报全 + 异常类型 ---
+    all_err = ""
+    try:
+        validate_encode_params(codec="libx264", pix_fmt="nv12", w=1921, h=1081,
+                               crf=99, preset="bogus")
+    except ValueError as exc:
+        all_err = str(exc)
+    n_err = len([ln for ln in all_err.splitlines() if ln.lstrip().startswith("-")])
+    ck("多处错一次报全（>=4 条）", n_err >= 4, "%d 条：%s" % (n_err, all_err[:200]))
+    ck("EncodeParamError 是 ValueError 子类", issubclass(EncodeParamError, ValueError))
+
+    # --- 真正接进编码入口：FrameSink 在 Popen 之前就拦（本用例不需要 ffmpeg）---
+    _d = tempfile.mkdtemp(prefix="filmkit-enc-selftest-")
+    try:
+        for kw, need, name in (
+                (dict(crf=99), "crf", "FrameSink 在启动 ffmpeg 之前拦下 crf=99"),
+                (dict(pix_fmt="nv12"), "nv12", "FrameSink 拦下 pix_fmt×codec 错配"),
+                (dict(out_w=1919, out_h=1079), "width=1919",
+                 "FrameSink 拦下 yuv420p 奇数输出尺寸")):
+            hit = ""
+            try:
+                FrameSink(os.path.join(_d, "x.mp4"), **kw)
+            except EncodeParamError as exc:
+                hit = str(exc)
+            ck(name, need in hit, hit[:200])
+    finally:
+        try:
+            shutil.rmtree(_d)
+        except OSError:
+            pass
+
+    # --- mux 重编码分支：错配必须在 loudnorm（要解码两遍音频）之前拦下 ---
+    # 用只记调用顺序的假 guard/probe/_run：本用例不需要 ffmpeg，也不真的写视频。
+    _order = []
+    _saved = {k: globals()[k] for k in
+              ("guard_output", "loudnorm_two_pass", "probe", "media_dur_checked", "_run")}
+    try:
+        globals()["guard_output"] = lambda *a, **k: _order.append("guard")
+        globals()["loudnorm_two_pass"] = lambda *a, **k: _order.append("loudnorm")
+        globals()["probe"] = lambda p: {"streams": [{"codec_type": "video",
+                                                     "width": 1920, "height": 1080}]}
+        globals()["media_dur_checked"] = lambda *a, **k: 2.0
+
+        class _FakeProc(object):
+            returncode = 0
+            stderr = b""
+
+        globals()["_run"] = lambda *a, **k: _FakeProc()
+        _d2 = tempfile.mkdtemp(prefix="filmkit-mux-selftest-")
+        try:
+            _out = os.path.join(_d2, "o.mp4")
+            _hit = ""
+            try:
+                _mux_impl("v.mp4", "a.wav", _out, crf=99, preset="medium",
+                          reencode_video=True)
+            except EncodeParamError as exc:
+                _hit = str(exc)
+            ck("mux 重编码在 loudnorm 之前拦下 crf=99",
+               "crf" in _hit and "loudnorm" not in _order,
+               "调用顺序 %r；%s" % (_order, _hit[:160]))
+            # -c copy 路径不重编码：crf/preset 根本没进 ffmpeg 命令，不能因为"没用到的
+            # 参数"把已经能跑的老调用拦掉（升级误伤一批项目）。
+            _order[:] = []
+            _err = ""
+            try:
+                _mux_impl("v.mp4", "a.wav", _out, crf=99, preset="medium",
+                          reencode_video=False)
+            except EncodeParamError as exc:
+                _err = str(exc)
+            ck("mux -c copy 不因未使用的 crf 误拦", _err == "" and "loudnorm" in _order,
+               "调用顺序 %r；%s" % (_order, _err[:160]))
+        finally:
+            try:
+                shutil.rmtree(_d2)
+            except OSError:
+                pass
+    finally:
+        globals().update(_saved)
+
+    ok = 0
+    for name, cond, detail in checks:
+        print("%s  %-34s %s" % ("PASS" if cond else "FAIL", name, detail))
+        ok += 1 if cond else 0
+    print("-" * 64)
+    print("filmkit encode selftest: %d/%d PASS" % (ok, len(checks)))
+    return 0 if ok == len(checks) else 1
+
+
+def main(argv=None):
+    """CLI 只提供 --selftest：出片入口是 render.py（本文件是内核库）。"""
+    import argparse
+
+    from stdio_setup import setup_stdio
+    setup_stdio()
+    ap = argparse.ArgumentParser(
+        prog="filmkit.py",
+        description="视频生产内核：编码参数预校验矩阵自检（纯标准库、不需要 ffmpeg）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="跑编码参数矩阵自检（不需要 ffmpeg / 不联网）")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

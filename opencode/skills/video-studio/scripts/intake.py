@@ -561,6 +561,48 @@ def _infer_duration(data):
     return duration_answer_text(text)
 
 
+# 气质档位：designkit 的三个 tone 取值 -> 问诊单的选项 value。
+# designkit 只关心"底色压暗还是提亮"，问诊单要的是人话档位，两者一一对应。
+_TONE_OPTION_OF = {"dark": "deep-focus", "light": "bright-clean", "bright": "bright-lively"}
+
+
+def _infer_tone(data):
+    """从题材原话里推气质档位，返回 tone 选项 value；认不出返回空串。
+
+    为什么需要：tone 题的默认值是 bright-lively（明亮活泼＝浅底）。一句 brief 写着
+    "深蓝配色"时，配色锚点把底色锁在暗侧，而 --defaults 补出来的"明亮活泼"要求浅底——
+    两条约束互斥（designkit 在采样前就点名报错），于是**文档里的主路径**
+    `make.py auto --brief "…深蓝"` 必然失败；报错还建议用户"去掉配色要求"。
+    用户自己写下的要求被工具否掉，且没有一条命令能一次走通（实测 2/2 复现）。
+
+    口径与 _infer_duration 一致：只在用户没显式答 tone 时推，认不出就不猜（仍用档位默认）。
+    优先级：原话里直接写了气质 > 配色锚点自带的明暗。都没有就返回空串。
+    """
+    answers = data.get("answers") or {}
+    text = " ".join(str(answers.get(k) or "").strip() for k in ("topic", "note")).strip()
+    if not text:
+        return ""
+    try:
+        # 延迟导入：--questions / --show 这些只读路径不该为此拉起 designkit（它依赖较重）。
+        import designkit as _DK                             # noqa: PLC0415
+        hits = _DK._constraints_in(text)
+        anchors = _DK._PALETTE_ANCHOR
+    except Exception:                                       # noqa: BLE001 —— 推不出来就用默认
+        return ""
+    # 1) 原话里直接写了气质（"深色专注" / "明亮活泼"）：按命中的词走，那是用户原话。
+    if "tone" in hits:
+        return _TONE_OPTION_OF.get(hits["tone"][0]) or ""
+    # 2) 没写气质但写了配色锚点：跟着锚点的明暗走，不要补一个相反的气质。
+    pal = hits.get("palette")
+    if not pal or pal[0] not in anchors:
+        return ""
+    if bool(anchors[pal[0]][1]):                            # 锚点在暗侧 -> 深色专注
+        return "deep-focus"
+    # 浅色锚点里，暖纸与「明亮温暖」同源（同一条配色约束，不会互斥）；
+    # 其余浅色锚点用「明亮干净」——它只说"明亮"，不额外锁死配色。
+    return "bright-warm" if pal[0] == "warm-paper" else "bright-clean"
+
+
 def _missing(data):
     """必答题里还没答（或答成空）的项。题目上的 required 才是判据，别在别处再抄一份。"""
     answers = data.get("answers") or {}
@@ -792,13 +834,26 @@ def main(argv=None):
                     _apply(data, "duration", inferred)
                     got += 1
                     duration_note = "；时长按题材原话推成「%s」" % inferred
+            # 气质同理，而且更要紧：tone 的默认值是"明亮活泼"（浅底），brief 里一句
+            # "深蓝/近黑/森林"就把底色锁到暗侧，补出来的默认项与用户原话互斥，
+            # propose 会在采样前报"约束互斥"——主路径直接死在这里。先按原话推，推不出才用默认。
+            tone_note = ""
+            if not str((data.get("answers") or {}).get("tone") or "").strip():
+                inferred_tone = _infer_tone(data)
+                if inferred_tone:
+                    _apply(data, "tone", inferred_tone)
+                    got += 1
+                    _tone_label = next((o["label"] for o in _BY_ID["tone"]["options"]
+                                        if o["value"] == inferred_tone), inferred_tone)
+                    tone_note = "；气质按题材原话推成%s" % _tone_label
             for q in QUESTIONS:
                 if q["kind"] == "text" or not q.get("default"):
                     continue
                 if not str((data.get("answers") or {}).get(q["id"]) or "").strip():
                     _apply(data, q["id"], q["default"])
                     got += 1
-            print("[intake] 用推荐项补齐了 %d 项（--defaults）%s" % (got, duration_note),
+            print("[intake] 用推荐项补齐了 %d 项（--defaults）%s%s"
+                  % (got, duration_note, tone_note),
                   file=sys.stderr if a.json else sys.stdout)
         miss = _missing(data)
         data["missing"] = miss

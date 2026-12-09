@@ -841,6 +841,83 @@ def _spot_check(film, ref_img, t, ref_scale=None):
     return {"t": round(float(t), 3), "mae": round(float(np.mean(np.abs(ref - got))), 5)}
 
 
+# ---------------------------------------------------------------- 逐镜头
+def _per_shot_scores(tl, indices, per, fps, vmaf_pass, vmaf_warn):
+    """把逐帧 VMAF 按 timeline.scenes 的段边界聚合成"逐镜头"分数。
+
+    为什么需要它：全片均值会把"某一段糊了"平均掉。实测一部 12 段的片子里，
+    单段最低 VMAF 只有 71，全片均值仍有 94.6（轻松过 pass≥92）——均值合格的成片里
+    仍然有镜头明显发糊，而"哪一段"才是唯一可执行的返工线索。Av1an 的 TargetQuality
+    就是按场景各自卡质量，而不是给整片一个阈值。
+
+    口径（刻意保守）：
+      * 只用**已经抽样比较过**的帧（indices），不额外渲染；
+      * 每帧按 t = index / fps 落进 [scene.start, scene.end)，最后一段兜住尾帧；
+      * 段内帧数太少（< min_frames）时记 status="skipped" 并说明原因，
+        不拿 1 帧的均值冒充"这一段画质"。
+    """
+    scenes = list(tl.get("scenes") or [])
+    shots = []
+    # per 是 numpy 数组：**不能**用 `not per`（多元素时抛"truth value ambiguous"，
+    # 实测这条把逐镜头聚合整段废掉、还只在 warnings 里留一句不起眼的话）。
+    if not scenes or indices is None or per is None or len(indices) == 0 or len(per) == 0:
+        return dict(judged=False, shots=[], detail="没有段/帧可聚合")
+    times = [float(i) / float(fps) for i in indices]
+    n = len(scenes)
+    buckets = [[] for _ in range(n)]
+    for t, v in zip(times, per):
+        idx = n - 1                                  # 尾帧兜到最后一
+        for i, s in enumerate(scenes):
+            st_ = _f(s.get("start"), 0.0)
+            en_ = _f(s.get("end"), st_)
+            if st_ <= t < en_:
+                idx = i
+                break
+        buckets[idx].append(float(v))
+    min_frames = 2                                   # 1 帧不构成"这一段"的画质结论
+    worst = None
+    for i, s in enumerate(scenes):
+        vals = buckets[i]
+        shot = dict(i=i + 1, id=str(s.get("id") or ("s%d" % (i + 1))),
+                    start=round(_f(s.get("start"), 0.0), 3),
+                    end=round(_f(s.get("end"), 0.0), 3),
+                    frames=len(vals))
+        if not vals:
+            shot.update(vmaf=None, vmin=None, status="skipped",
+                        detail="这段没有抽样到的帧（抽样步长 > 段长？）")
+        elif len(vals) < min_frames:
+            shot.update(vmaf=round(float(np.mean(vals)), 3),
+                        vmin=round(float(np.min(vals)), 3), status="skipped",
+                        detail="只抽样到 %d 帧，不足以代表这一段画质" % len(vals))
+        else:
+            mean_ = float(np.mean(vals))
+            min_ = float(np.min(vals))
+            shot.update(vmaf=round(mean_, 3), vmin=round(min_, 3),
+                        status=_grade(mean_, vmaf_pass, vmaf_warn),
+                        detail="VMAF 均值 %.2f（min %.2f，%d 帧）" % (mean_, min_, len(vals)))
+        shots.append(shot)
+        if shot["status"] in ("fail", "warn"):
+            if worst is None or float(shot["vmaf"] or 0) < float(worst["vmaf"] or 0):
+                worst = shot
+    judged = [x for x in shots if x["status"] != "skipped"]
+    fails = [x for x in shots if x["status"] == "fail"]
+    warns = [x for x in shots if x["status"] == "warn"]
+    out = dict(judged=bool(judged), shots=shots, min_frames=min_frames,
+               judged_frames=sum(x["frames"] for x in judged),
+               fail=[x["id"] for x in fails], warn=[x["id"] for x in warns],
+               worst=({k: worst[k] for k in ("i", "id", "vmaf", "vmin", "status")}
+                      if worst else None))
+    if not judged:
+        out["detail"] = "一个段都没聚出去（抽样帧全落在 skipped 段）"
+    elif worst:
+        out["detail"] = "最差段 %s（第 %d 段）：VMAF %.2f < %s阈值" % (
+            worst["id"], worst["i"], float(worst["vmaf"] or 0),
+            "失败" if worst["status"] == "fail" else "建议")
+    else:
+        out["detail"] = "%d 段全部达到建议阈值 %.1f" % (len(judged), vmaf_warn)
+    return out
+
+
 # ---------------------------------------------------------------- 报告
 def _metric(pass_, warn_):
     return {"score": None, "pass": float(pass_), "warn": float(warn_),
@@ -859,7 +936,7 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
            vmaf_pass=VMAF_PASS, vmaf_warn=VMAF_WARN,
            ssim_pass=SSIM_PASS, ssim_warn=SSIM_WARN,
            limit_seconds=None, sample_step=None, threads=DEFAULT_THREADS,
-           log=print) -> dict:
+           shot_policy="warn", log=print) -> dict:
     """全片 VMAF/SSIM 门禁（详见模块 docstring 的"契约"与"三档语义"）。"""
     t_start = time.perf_counter()
     log = log or (lambda *_a, **_k: None)
@@ -875,6 +952,7 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
            "frames_compared": 0, "elapsed_s": 0.0,
            "warnings": [], "errors": [],
            "gate": {"status": "skipped", "detail": ""},
+           "per_shot": dict(judged=False, shots=[], detail="未执行"),
            "film": str(film_mp4 or ""), "sample_step": step,
            "limit_seconds": limit_seconds, "version": __version__}
     warnings = rep["warnings"]
@@ -1147,6 +1225,40 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
     else:
         return _skip("libvmaf 没有产出逐帧分数（log 文件缺失或为空）")
 
+    # ---- 7.5 逐镜头分数（全片均值之外的返工线索）----
+    # shot_policy 的语义与门禁三档一致：
+    #   warn（默认）——有段低于 pass 线只报警，不阻断：全片已达标时，单段偏低通常是
+    #                  该段画面本身复杂（颗粒/细纹理），未必要返工；
+    #   fail         ——任何段低于 pass 线即判 fail：交付要求"每个镜头都不糊"时用；
+    #   off          ——只出数不参与判定。
+    policy = str(shot_policy or "warn").strip().lower()
+    if policy not in ("warn", "fail", "off"):
+        warnings.append("shot_policy=%r 不认识，按 warn 处理（可选 warn/fail/off）"
+                        % (shot_policy,))
+        policy = "warn"
+    try:
+        _ps = _per_shot_scores(tl, indices, per, fps, vmaf_pass, vmaf_warn)
+    except Exception as e:                  # noqa: BLE001 —— 聚合失败不能连累全片判定
+        _ps = dict(judged=False, shots=[], detail="逐镜头聚合失败：%s" % e)
+        warnings.append("逐镜头 VMAF 聚合失败（全片判定不受影响）：%s" % e)
+    _ps["policy"] = policy
+    rep["per_shot"] = _ps
+    if _ps.get("worst"):
+        print("   [vmaf] 逐镜头：%s" % _ps["detail"], flush=True)
+        for _s in _ps.get("shots") or []:
+            # policy=off 是"只出数不判定"：这时打 FAIL/WARN 会让人以为片子有问题
+            if policy != "off" and _s.get("status") in ("fail", "warn"):
+                print("   [vmaf] 第 %d 段 %s %.2f–%.2fs：VMAF %.2f（%s）"
+                      % (_s["i"], _s["id"], _s["start"], _s["end"],
+                         float(_s["vmaf"] or 0), _s["status"]), flush=True)
+    if policy == "fail" and _ps.get("fail"):
+        errors.append("逐镜头 VMAF：第 %s 段低于失败阈值 %.1f（shot_policy=fail）"
+                      % (",".join(str(x) for x in _ps["fail"]), vmaf_pass))
+    elif _ps.get("fail"):
+        warnings.append("逐镜头 VMAF：第 %s 段低于失败阈值 %.1f，但全片均值 %.2f 已达标"
+                        "（shot_policy=warn，不阻断；要强制返工改 qa.vmaf.per_shot=fail）"
+                        % (",".join(str(x) for x in _ps["fail"]), vmaf_pass, vscore))
+
     sscore = float(ss["mean"]) if ss else None
     if ss:
         status_s = _grade(sscore, ssim_pass, ssim_warn)
@@ -1161,6 +1273,8 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
 
     # ---- 8. 汇总 ----
     gate_status = "fail" if vscore < float(vmaf_pass) else "pass"
+    if policy == "fail" and rep["per_shot"].get("fail"):
+        gate_status = "fail"
     if gate_status == "fail":
         errors.append("VMAF 均值 %.2f < 失败阈值 %.1f（画面已明显劣化：检查 crf/preset/"
                       "是否二次编码/是否缩放插值）" % (vscore, vmaf_pass))

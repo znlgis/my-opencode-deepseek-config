@@ -695,7 +695,10 @@ def ass_filter(path):
     现在统一走 filmkit.escape_filter_path()：反斜杠归一 + 特殊字符前置反斜杠 + 单引号包裹，
     绝对路径也能安全进滤镜串；assemble 仍保留 cwd（对同名相对资源无害）。
     """
-    return "ass=filename='%s'" % filmkit.escape_filter_path(Path(path).resolve())
+    # 单引号路径在滤镜串里无法表达（见 filmkit.filter_safe_path 的实测说明）：
+    # 先复制到同目录的安全名再转义，否则 libass 拿到被截断的路径、字幕静默不烧。
+    safe = filmkit.filter_safe_path(Path(path).resolve())
+    return "ass=filename='%s'" % filmkit.escape_filter_path(safe)
 
 
 # ============================================================================

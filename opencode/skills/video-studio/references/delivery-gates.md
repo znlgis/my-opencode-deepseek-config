@@ -81,6 +81,28 @@ python preflight.py --script film.json --work work --engine pil --json
 
 **SSIM 是诊断项**，低于阈值只记 warning、不单独阻断（文本画面的 SSIM 对字幕边缘过敏感，VMAF 才是感知门禁）。
 
+### 2.2b 逐镜头 VMAF（`per_shot`）：全片均值之外的返工线索
+
+全片均值会把"某一段糊了"平均掉。实测一部 12 段的片子里单段最低 VMAF 只有 71，而全片均值仍有 94.6
+（轻松过 pass≥92）——均值合格的成片里照样有镜头明显发糊，而"哪一段"才是唯一可执行的返工线索。
+`qavmaf` 因此把**已经抽样比较过**的逐帧分数按 `timeline.scenes` 的段边界聚合成逐镜头分数
+（不额外渲染、不额外跑 ffmpeg），结论写进 `work/qa/vmaf.json` 的 `per_shot`，并进 G11 的 detail 行。
+
+| `qa.vmaf.per_shot` | 行为 |
+|---|---|
+| `warn`（默认） | 有段低于 pass 线**只报警不阻断**：全片已达标时，单段偏低通常是该段画面本身复杂（颗粒/细纹理），未必要返工 |
+| `fail` | 任何段低于 pass 线即 G11 = fail（交付要求"每个镜头都不糊"时用） |
+| `off` | 只出数，不打印 FAIL/WARN、不参与判定 |
+
+口径是刻意的保守：段内**只抽样到 1 帧就记 `skipped`**，不拿 1 帧的均值冒充"这一段画质"；
+没有可信样本时 `worst` 为空（"没有证据"不能变成"这一段最差"）。尾帧归最后一段。
+
+```json
+{ "qa": { "vmaf": { "per_shot": "fail" } } }
+```
+
+> 交付摘要里 G11 的 detail 会带一段"最差段 s3 VMAF 92.14"——只看"全片 97.08"看不出哪个镜头糊了。
+
 ### 2.3 阈值 92 / 96 是怎么来的（**只有一份权威定义**）
 
 判据来自 qavmaf 作者对**同一部示例片**（参考帧含字幕与片头片尾淡入淡出）的三组实测：
@@ -192,6 +214,24 @@ python qavmaf.py --selftest     # 内置自检：验证三档语义不许"没查
 | `skipped` | 没拷 `qaasr.py` / `qa.asr.enabled=false` / 两个引擎都不可用 / 模型下载失败 / 成片没音轨 | G12 = skipped，写明原因 |
 
 按片覆盖：`"qa": {"asr": {"recall_pass": 0.85, "recall_warn": 0.72, "model": "small"}}`。
+
+### 3.3b 时间戳可信度（`coverage` / `confidence`）：召回之外的第二个问题
+
+字符召回只回答"成片里的词和剧本对得上吗"，不回答"**时间戳可信吗**"。后者才是字幕对齐、
+cue 落位与卡点判定的前提。G12 因此附加三个字段（**不改召回判据**，旧 CLI 行与 JSON 原样保留）：
+
+| 字段 | 含义 | 拿不到时 |
+|---|---|---|
+| `coverage` | 有**可信实测时长**的旁白行占比。时长来源按权威性：`voice_span`（TTS 实测 `voice_start..voice_end`）> `words_abs`（TTS 词级首末跨度）> `asr_words`（成片 ASR 词级跨度） | 记 **None**，原因写进 `timing.duration_degraded`——**永不写 0**（0 会被读成"全不可信"） |
+| `confidence` | 段级时间戳可用率 × (0.5 + 0.5 × 词级首字覆盖率) | 一个可用时间戳都没有时记 **None** |
+| `timing` | 上面两项的降级原因明细（`oov_degraded` 等） | — |
+
+**词典外字符是已知坑**（whisperX 的公开局限）：数字、外币符号、缩写常常拿不到词级时间戳，
+backtrack 失败时回退整段。本项目的口径是**显式降级**——这类行的 ASR 时长不采信（记 None + 原因），
+不进置信度分子，并在 gate detail 与 warnings 里点名，而不是给一个看起来正常的 0。
+
+> 为什么这比"再多算一个分数"重要：时间戳不可信时，字幕会悄悄错位、cue 会落在错误的拍上，
+> 而所有基于"时间戳存在"的门禁仍然全绿。
 
 ### 3.4 为什么默认线是 0.85 而不是 0.95
 
@@ -406,7 +446,7 @@ stills 也照出，但画的是旧图。
 
 ```bash
 python render.py ... --stage qa     # 只读质检：分辨率/音轨/时长/响度/真峰/锐度比/黑帧/字幕条数 + 帧级深检
-python selfcheck.py                 # 技能自身回归（138 条针对真实缺陷的断言）
+python selfcheck.py                 # 技能自身回归（141 条针对真实缺陷的断言）
 python qa_frames.py out/film.mp4 --cues work/cues.json   # 单独跑帧级深检，出 JSON + 图
 # qa / all 收尾会自动写 out/QC-REPORT.md（机器可读交付结论）
 #       并落 work/gates.json（三档 gate matrix）与 work/cost.jsonl（实测耗时台账）

@@ -488,7 +488,11 @@ def main():
             """--stage 支持逗号多值并按依赖顺序归一；未知阶段报错。"""
             import importlib
             F = importlib.import_module("footage")
-            ORDER = ["probe", "fetch", "transcribe", "tts", "edl", "cut", "mix", "assemble", "qa"]
+            # 直接读模块真实顺序（以前这里抄了一份常量：footage.py 把 fetch 提前后，
+            # 自检仍在验证旧顺序，等于这条断言从此不再证明任何事）。
+            ORDER = list(F.ORDER)
+            assert ORDER.index("fetch") < ORDER.index("probe"), \
+                "fetch 必须排在 probe 之前（纯 url 素材首跑要靠它落地）：%r" % (ORDER,)
             got = F._resolve_stages("assemble,cut,qa", ORDER)
             assert got == ["cut", "assemble", "qa"], "多阶段没按依赖顺序归一：%r" % (got,)
             assert F._resolve_stages("all", ORDER) == "all"

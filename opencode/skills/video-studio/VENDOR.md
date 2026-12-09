@@ -5,9 +5,12 @@
 | 项 | 值 |
 | --- | --- |
 | 上游 | <https://github.com/znlgis/dsh-video-studio-skill> |
-| 版本 | 3.8.0（`package.json` / `CHANGELOG.md`，commit `507f789`，2026-12-04） |
-| 收编日期 | 2026-12-05（上一版 3.6.0，2026-12-04） |
+| 版本 | 3.9.3（`package.json` / `CHANGELOG.md`；工作树 commit `c9973cd`，2026-12-09） |
+| 收编日期 | 2026-12-09（上一版 3.8.0，2026-12-05） |
 | 上游许可 | MIT（见 `LICENSE`；三方致谢见 `THIRD_PARTY_NOTICES.md`） |
+
+> 工作树在 3.9.3 发布后又提交了一个 fix（`c9973cd`），只改 `tools/falsify.py`、`docs/falsify.md`、
+> `CHANGELOG.md`；本收编版分发的技能文件与 3.9.3 一致。
 
 ## 收编了什么
 
@@ -18,17 +21,31 @@
   `matchstyle_selftest.py`、`scenes_hybrid_selftest.py`
 - 上游包根的 `LICENSE` 与 `THIRD_PARTY_NOTICES.md` → 本技能根
 
-3.6.0 → 3.8.0 的主要变化（重放补丁时按这些判断哪些是上游行为）：
+3.8.0 → 3.9.3 的主要变化（重放补丁时按这些判断哪些是上游行为）：
 
-- **3.7.0 跨项目移植 30 项硬判据**：交付/字幕/评审/并发/知识四条线补齐；新增
-  `capmatrix.py`、`ctxbudget.py`、`exec_locate.py`、`fsguard.py`、`issueledger.py`、
-  `jianying_check.py`、`lockfile.py`、`lookrange.py`、`neglib.py`、`platforms.py`、
-  `progress.py`、`qa_metrics.py`、`refindex.py`、`reviewscore.py`、`sublint.py`；
-  `requirements.txt` 与依赖口径不变；selfcheck 129 → 138 条。
-- **3.8.0 全面复审**：60+ 处"看着过了、其实没查"的静默通过收口（探针三态、输出守卫、
-  跨进程锁、评审复算、字幕可读性、平台规格、负路径），selfcheck 固定 138 条，
-  `footage_selftest` 16 条、`filmcheck` 夹具仍为 0 error / 2 条有意演示的 `dup_big_sub` warning。
-- 目录与计数：`scripts/` 59 个、`references/` 26 篇；新增脚本均在本技能目录内，不需要额外搬运。
+- **3.9.0 开源对标后的八项增强**（默认行为与 3.8.0 一致，新增门禁字段都是附加的）：
+  - `render.py` 选择性重渲：`--segments 3,7`（1-based）与 `--only-stale`；复用不了直接报错，不静默全量重渲。
+  - `qavmaf.py` 逐镜头 VMAF：按 `timeline.scenes` 聚合 `per_shot`，`qa.vmaf.per_shot` 三档 `warn` / `fail` / `off`。
+  - `footagekit.py` 素材缓存：SHA-256 内容键 + TTL（默认 24h）+ 临时文件 → fsync → `os.replace` 原子发布 + 同 key 锁。
+  - `qaasr.py` 时间戳可信度：新增 `coverage` / `confidence`，拿不到记 `None` 而不是 0。
+  - `qa_frames.py` 漏帧硬契约：输出元素数必须等于输入帧数，缺帧要列出帧号并 fail。
+  - `filmkit.py` 编码参数预校验：pix_fmt×codec、4:2:0 偶数宽高、crf/preset 在拼 ffmpeg 之前判死。
+  - `editlist.py` OTIO / CMX3600 导出：纯 dict 构造 OTIO（不引依赖），EDL 用 `BL` 补空档；非整数帧率明确拒绝。
+  - 五个模块的 `--selftest` 接入 selfcheck 第 141 条（footagekit 29 / filmkit 20 / editlist 57 / qaasr 19 /
+    qa_frames 25 条用例）。selfcheck 138 → **141 条**。
+- **3.9.1 独立复审 16 处收口**：场景分块指纹覆盖所有影响画面的字段；`intake --defaults` 不让浅色/暗色锚点互相锁死；
+  `make.py` 提案 rev 历史提示、`--json` stdout 纯 JSON、`fix` 日志路径；G5 响度判据文档改成实测值；评审核心维度
+  缺分不再记通过；素材线 `--stage all` 先 fetch 后 probe；CMX3600 空档用 `BL`；`filter_safe_path()` 处理带引号路径；
+  `precheck` 时长目标回落到 `design.structure.target_sec`；R1 状态与退出码一致；`SystemExit` 不再漏出 QC；
+  QC 成本台账按 runId 统计。
+- **3.9.2 逐字显现与门禁补口**：`_text_advance()` 成为唯一字距推进源（statement / quote 不再重叠 56px）；
+  显现期 QA 采样改为 5% / 10% / 18%；同帧重复字幕、precheck 跨层重复与数量/载荷矛盾、`at_least` 预算；
+  `seal --verify` 校验全部 gate 的 runId/contentHash 与 packageHash；G9 "没有可查项" 的措辞；
+  `filmcheck` / `precheck` 接受 `--scenes`。
+- **3.9.3 门禁证伪矩阵**：新增 `tools/falsify.py`（selfcheck 141 + ci_check 18 + 账本 15 = 174 个目标 / 175 个 mutant）
+  与 `selfcheck.py --case` 子集选择。**证伪矩阵工具不随本收编版分发**（原因见下节）；`selfcheck --case` 保留，
+  selfcheck 固定 141 条。
+- 目录与计数：`scripts/` 59 个、`references/` 26 篇；3.9.x 没有新增技能目录内的脚本文件。
 
 ## 没搬什么
 
@@ -40,6 +57,10 @@
   `tools/selftest_noscipy.py`、`tools/plugin_entry_check.mjs`、`tools/compat_report.mjs`、`tools/diagnose*.mjs`、
   `.github/`、`docs/`、`pyproject.toml`（`clean_work.py` 是上游面向用户的 `work/` 清理工具，本收编版
   `SKILL.md` / `references/` 都未引用它，不随技能分发）
+- 3.9.3 的证伪矩阵：`tools/falsify.py`、`tools/mutants/`（9 个 JSON，约 105 KB）、`docs/falsify.md`。
+  它是上游仓库的维护工具：目标清单包含只有 `ci_check.py`（本收编版不分发）才有的 18 项，报告与锁文件还写在
+  包根 `work/` 下；本收编版以 `selfcheck` 作为唯一可用性判据，所以不把它放进技能目录。`selfcheck --case`
+  这个依赖方保留。
 - 只被 `ci_check.py` 使用的回归夹具：`assets/footage/regression/`（3 个文件约 190 KB，本收编版没有任何代码读它；
   `THIRD_PARTY_NOTICES.md` §4 已改写为「上游随包、本收编版未分发」）
 
@@ -73,7 +94,7 @@
        工作目录在 `D:` 时抛 `ValueError: path is on mount 'C:', start on mount 'D:'`，整条检查判 FAIL。
        已加退化分支，跨盘符改用绝对路径（上游 2.0.0 修过、之后又回退；这条只在跨盘符下暴露）。
      - **漏改会静默 skip 或静默降级**（金帧/剪影/单真值/新工具门禁变成"永远没查"），
-       所以改完不能只看 exit code，必须确认 `PASS 138 / FAIL 0 / SKIP 0`，并抽查第 51/54/55/76/102/106/107/108 条的详情行。
+       所以改完不能只看 exit code，必须确认 `PASS 141 / FAIL 0 / SKIP 0`，并抽查第 51/54/55/76/102/106/107/108 条的详情行。
 2. **提问工具**：`ask_user_question` → OpenCode `question`（`SKILL.md`、`scripts/intake.py`、`references/proposal.md`）。
 3. **看图工具**：`read_image` → `read`（OpenCode 的 `read` 直接返回图片；命中 `SKILL.md`、`references/frame-qa.md`、
    `pipeline.md`、`quality-gates.md`、`assets/llm-prefix.md`）。
@@ -91,11 +112,13 @@
      `python skills/video-studio/...` 改成 `python <SKILL_DIR>/...`；依赖安装命令改成 `<SKILL_DIR>/requirements.txt`。
    - 工具的用户可见错误提示里指向样例的路径也改成 `<SKILL_DIR>/...`（`tools/estimate.py` 的
      `skills/video-studio/assets/film.json` → `<SKILL_DIR>/assets/film.json`）。
-6. **`ci_check` 引用**：删掉「仓库级体检」一节与散落的 `tools/ci_check.py` 提法，改成 selfcheck 是唯一可用性判据
+6. **`ci_check` / `falsify` 引用**：删掉「仓库级体检」一节与散落的 `tools/ci_check.py` 提法，改成 selfcheck 是唯一可用性判据
    （`SKILL.md`、`references/audio-variation.md`、`quality-gates.md`、`machine-facts.md`、`scene-grammar.md`、
    `script-index.md`、`final-review.md`、`requirements.txt`、`schemas/film.schema.json`、`THIRD_PARTY_NOTICES.md`，
    以及 `scripts/selfcheck.py` / `gates.py` / `reviewkit.py` / `reviewpacket.py` / `silhouette_qa.py` 的注释）。
    `scripts/refindex.py` 里 `tools/drift_check.py` 的提法同步改成「文档体检类脚本」，避免指向未分发的仓库工具。
+   3.9.3 的 `tools/falsify.py` 同样不指向：`SKILL.md` 新增的那行「改门禁后另跑 `<REPO>/tools/falsify.py`」已删除，
+   `scripts/selfcheck.py` 的 `--case` 说明改成「给门禁证伪矩阵（mutant 注入）用」，不写工具路径。
 7. **插件专用文字**：`SKILL.md` 的「插件配置」整节删除；「成本与路由」里不再提 `config.routing`；
    `assets/llm-prefix.md` 的「DSH 的凭证管理」改成 OpenCode 的环境变量/宿主配置；`scripts/llmroute.py` 的
    `index.js` / `diagnose` / `ci_check` 口径注释改成通用措辞；`scripts/ctxbudget.py` 的 `index.js estimateTokens`
@@ -108,7 +131,9 @@
 10. **`references/scene-grammar.md`**：剪影门禁写成 `G13` 的地方改成 `S13`（账本 G13 是版式文字冲突）。
 11. **`THIRD_PARTY_NOTICES.md` §4**：上游把 `assets/footage/regression/contact-sheet.jpg` 当作随包文件说明；
     本收编版没有搬这个目录，§4 已改写为「上游随包、本收编版未分发」，避免声称分发不存在的内容。
-12. **文档总数**：`selfcheck` 138 条、`scripts/` 59 个、`references/` 26 篇、`footage_selftest` 16 条；
+12. **文档总数**：`selfcheck` 141 条、`scripts/` 59 个、`references/` 26 篇、`tools/` 10 个；
+    `footage_selftest` 16 条；`filmkit --selftest` 20、`editlist --selftest` 57、`footagekit --selftest` 29、
+    `qaasr --selftest` 19、`qa_frames --selftest` 25（后五组也由 selfcheck 第 141 条拉起）；
     `filmcheck assets/film.json` 为 0 error / 2 warning（`dup_big_sub` 是夹具有意演示，不是回归）；
     `refindex.py --check` 为 0 error / 3 warn（三篇迁移式文档缺摘要句，warn 不阻断），`neglib.py --selftest` 26/26。
 
@@ -123,7 +148,7 @@
 $S = "$env:USERPROFILE\.config\opencode\skills\video-studio"   # 仓库内改完先跑 scripts\sync-config.ps1
 # 跨盘符那条只有"技能在 C:、cwd 在 D:"时才暴露，本仓库的常规工作目录在 D:，所以这条务必就在 D: 下跑
 cd D:\self\code\my-opencode-deepseek-config
-python "$S\scripts\selfcheck.py"                    # PASS 138 / FAIL 0 / SKIP 0
+python "$S\scripts\selfcheck.py"                    # PASS 141 / FAIL 0 / SKIP 0
 python "$S\tools\footage_selftest.py"               # 16 / 16（素材线 F1–F9，离线约 40 秒）
 python "$S\tools\matchstyle_selftest.py"            # 5 / 5（hybrid 风格对齐 + 黑边回填）
 python "$S\tools\scenes_hybrid_selftest.py"         # 6 / 6（形态 3 模板帧纯度）
@@ -132,20 +157,33 @@ python "$S\scripts\refindex.py" --check             # 0 error / 3 warn（迁移�
 python "$S\scripts\neglib.py" --selftest            # 26 / 26
 ```
 
+3.9.x 新增的模块自测（selfcheck 第 141 条已包含；单独跑一遍便于定位）：
+
+```powershell
+python "$S\scripts\filmkit.py" --selftest           # 20 / 20
+python "$S\scripts\editlist.py" --selftest          # 57 / 57
+python "$S\scripts\footagekit.py" --selftest        # 29 / 29
+python "$S\scripts\qaasr.py" --selftest             # 19 / 19（不加载 ASR 模型）
+python "$S\scripts\qa_frames.py" --selftest         # 25 / 25（合成语料）
+```
+
 **补丁方式**：逐行精确替换（改哪行动哪行），**不要整篇重写 Python 文件**——某些写入路径（包括直接调用
 `edit` 工具的编辑器集成）会触发格式化器把全文重排，几百行无意义 diff 会把下次 vendor 的真正改动埋掉
 （本项目踩过多次：`qaasr.py` / `selfcheck.py`；3.2.0 收编时的 `gates.py` / `reviewkit.py` /
 `reviewpacket.py` / `studio.py` / `silhouette_qa.py` / `audio_offset.py` / `refscan.py`；3.8.0 收编时
-`gates.py` / `ctxbudget.py` / `refindex.py` / `neglib.py`，其中 `neglib.py` 被整篇重排（293+/122−），
-已还原后用 `str.replace` 重放。**写入后必须用 `git diff --no-index --numstat` 对照上游，行数暴涨就是被格式化了。**）
+`gates.py` / `ctxbudget.py` / `refindex.py` / `neglib.py`；3.9.3 收编时 `selfcheck.py` 又被整篇重排一次，
+已用 `git merge-file` 的原始结果重建）。**写入后必须用 `git diff --no-index --numstat` 对照上游，行数暴涨就是被格式化了。**
 
 **行尾**：上游 git blob 是 LF，但 Windows 工作区在 `core.autocrlf=true` 时会 checkout 成 CRLF；复制后必须
 统一转 LF（`\r\n` → `\n`），否则 `git diff` 会把整文件算成改动，把真实差异埋掉（3.6.0 收编时实测有 7 个
-CRLF 文件需要归一；3.8.0 用 `git archive` 取出，全部是 LF）。
+CRLF 文件需要归一；3.8.0 / 3.9.3 用 `git archive` 取出，全部是 LF）。
 Python 补丁建议用 `str.replace` 脚本落盘（`newline=""`、UTF-8 无 BOM），改完用
 `git diff --no-index --numstat --ignore-cr-at-eol <上游文件> <收编文件>` 核对：每个文件的差值应该等于
 上面清单里点名的行数。
 
-本仓库收编 3.8.0 时实测：Windows 11、Python 3.12.16、ffmpeg 9.1 full build、numpy 2.5.4、Pillow 13.0.0，
-`selfcheck` **PASS 138 / FAIL 0 / SKIP 0**（含横竖两个 profile 的金帧像素比对、第 51/54/55/76/102/106/107/108 条，
-以及第 129–138 的新用例）；`requirements.txt` 的 Pillow 上界是 `<14`，13.x 已在实测范围内。
+本仓库收编 3.9.3 时实测：Windows 11、Python 3.12.16、ffmpeg 9.1 full build、numpy 2.5.4、Pillow 13.0.0，
+`selfcheck` **PASS 141 / FAIL 0 / SKIP 0**（含横竖两个 profile 的金帧像素比对、第 51/54/55/76/102/106/107/108 条，
+以及第 139–141 条的新能力回归）；`footage_selftest` 16/16、`matchstyle_selftest` 5/5、
+`scenes_hybrid_selftest` 6/6、`filmcheck` 0 error / 2 warning、`refindex --check` 0 error / 3 warn、
+`neglib --selftest` 26/26；新增模块自测 filmkit 20/20、editlist 57/57、footagekit 29/29、qaasr 19/19、
+qa_frames 25/25。`requirements.txt` 的 Pillow 上界是 `<14`，13.x 已在实测范围内。

@@ -124,4 +124,4 @@ PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_
 
 **换机/环境**：必需 ffmpeg（libx264/aac/loudnorm）+ numpy/Pillow/edge-tts；可选 cv2、scipy、playwright+Chromium、faster-whisper（G12）、libvmaf（G11）。
 依赖清单只有一份：`pip install -r <SKILL_DIR>/requirements.txt`；ffmpeg 路径可用 `FILMKIT_FFMPEG` 覆盖。
-换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 138 条**，不联网；本收编版以它为唯一可用性判据）。
+换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 141 条**，不联网；本收编版以它为唯一可用性判据）。

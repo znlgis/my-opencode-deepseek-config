@@ -124,7 +124,7 @@ def build_audio(self, total=None, sr=SR, base_db=None, default_gain_db=0.0,
 > 下面 1–5 的路径都按 **`<SKILL_DIR>`** 写（OpenCode 为 `~/.config/opencode/skills/video-studio`）；
 > 这些脚本留在技能目录执行，不用拷进工程目录。
 
-1. `python <SKILL_DIR>/scripts/selfcheck.py` 全 PASS（**138 条**）。
+1. `python <SKILL_DIR>/scripts/selfcheck.py` 全 PASS（**141 条**）。
 2. `python <SKILL_DIR>/scripts/musicgen.py --selftest` 全 PASS（26 项）。
 3. `python <SKILL_DIR>/scripts/sfxkit.py --selftest` 全 PASS（16 条）。
 4. `python <SKILL_DIR>/tools/audio_similarity.py --strict` 全 PASS（A/B/C/D 四组）。

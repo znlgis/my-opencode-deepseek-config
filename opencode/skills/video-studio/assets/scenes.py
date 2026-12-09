@@ -488,6 +488,25 @@ def _text_w(text, size, weight, th):
     return got
 
 
+def _text_advance(text, size, weight, th, tracking=0.0):
+    """一段文字画出去时的**推进量**（含字距），与 _draw_text 的光标推进完全一致。
+
+    为什么必须有这一个函数：`_draw_text` 开字距时每个字推进 `字宽 + tracking`，
+    而"把文字拆成两段分别画"（逐字显现、数字+单位、引文+出处）的调用方必须用同一个
+    口径算下一段的起点。以前两处各写各的——一处用 `_text_w(seg)`（**不含字距**）——
+    结果正在淡入的那个字压在前一个字上：tracking=7.0 px、8 字行实测重叠 56 px，
+    肉眼就是"最后两个字瞬间重合，随后又变好"。把这个口径收成一个函数，
+    以后再有第三个拆分调用点也不会重新踩一遍。
+    """
+    if not text:
+        return 0.0
+    tr = float(tracking or 0.0)
+    adv = 0.0
+    for ch in str(text):
+        adv += _text_w(ch, size, weight, th) + tr
+    return adv
+
+
 def _wrap(text, size, max_w, weight, th):
     """带缓存的换行（同上）。"""
     if not text:
@@ -1669,9 +1688,11 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
             partial = ln[full]
         if not seg and not partial:
             continue
-        glyphs = seg + partial
-        w = _text_w(glyphs, size, "bold", th)
-        x0 = (W - w) * 0.5
+        # 版式锚点按**整行**算（含字距），不按"已显字数"算：按已显字数居中会让整行
+        # 每多一个字就横向重排一次（实测 8 字标题左缘 908→432，每步约 59 px，画面在抖）。
+        # 整行锚定后已显部分与待显字共用同一坐标系，显现期间零重排。
+        line_w = _text_w(ln, size, "bold", th) + trk * max(0, len(ln) - 1)
+        x0 = (W - line_w) * 0.5
         if seg:
             _draw_text(img, th, v, seg, x0, top + i * lh, size, "bold", th["ink"],
                        "left", 1.0, trk)
@@ -1679,7 +1700,10 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
             # 最新显出来的那个字做渐入：整字 pop 等于「这一帧突然多了一个笔画完整的字」，
             # 8x8 分块上就是一次单帧硬跳（实测符号一致度 0.62，离 G9 的 0.60 阈值只剩
             # 0.02，字再大一点就会被判成闪烁）。
-            _draw_text(img, th, v, partial, x0 + _text_w(seg, size, "bold", th),
+            # 起点用 _text_advance（含字距）——与画面上它"显完之后"的位置逐像素一致，
+            # 所以淡入结束并入整行时不会跳。
+            _draw_text(img, th, v, partial,
+                       x0 + _text_advance(seg, size, "bold", th, trk),
                        top + i * lh, size, "bold", th["ink"], "left", clamp(frac), trk)
 
     # 持续动态：字距呼吸 + 下划线从左生长（保证"3–6 秒内有可见变化"）
@@ -2362,9 +2386,10 @@ def _draw_quote(scene, t, dur, tg, script, frame, plan, th):
             _draw_text(img, th, v, seg, 340.0, top + i * lh, qsize, "light",
                        th["ink"], "left", 1.0, trk * 0.4)
         if partial:
+            # 同 _draw_statement：推进量必须含字距（这里字距是 trk*0.4），否则淡入的字压前一个。
             _draw_text(img, th, v, partial,
-                       340.0 + _text_w(seg, qsize, "light", th), top + i * lh,
-                       qsize, "light", th["ink"], "left", clamp(frac), trk * 0.4)
+                       340.0 + _text_advance(seg, qsize, "light", th, trk * 0.4),
+                       top + i * lh, qsize, "light", th["ink"], "left", clamp(frac), trk * 0.4)
 
     if by:
         pb = ease(rng(t, 0.9, 1.9))

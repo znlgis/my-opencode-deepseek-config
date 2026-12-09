@@ -330,7 +330,13 @@ def _visible_box_for_source(foot, src, info=None):
             return (0, 0, int(pr["display_width"]), int(pr["display_height"]))
         if pr.get("width") and pr.get("height"):
             return (0, 0, int(pr["width"]), int(pr["height"]))
-    except Exception:                      # noqa: BLE001 —— 探不到就按"无法判定"处理
+    # SystemExit 必须一起接住：probe_file 对缺失文件是 raise SystemExit（不是 Exception），
+    # 而 SystemExit 继承 BaseException，只有 `except Exception` 的写法接不住。
+    # 后果不是"这一项判不了"，而是**整条 qa 崩掉**：F2/F3 会遍历契约里声明的所有源
+    # （含 EDL 没用到、但已缺失的备选源），一个缺失源就让 run_all 连
+    # work/footage-gates.json 与 QC 报告都写不出来——`--allow-missing-sources` 这条官方
+    # 逃生口于是走到最后一步全盘作废，没有任何质检证据。
+    except (Exception, SystemExit):         # noqa: BLE001 —— 探不到就按"无法判定"处理
         pass
     return None
 
@@ -1143,7 +1149,10 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
         gate_id = fn.__name__.split("_")[0].upper()
         try:
             r = fn(foot, work, out, tl, edl, ctx)
-        except Exception as e:       # noqa: BLE001 —— 门禁自己崩了也算 fail，不许静默跳过
+        except (Exception, SystemExit) as e:   # noqa: BLE001 —— 门禁自己崩了也算 fail，
+            # 不许静默跳过。这里必须连 SystemExit 一起接：门禁内部调 probe_file 之类
+            # 的辅助函数时会 raise SystemExit，它不继承 Exception，漏接就等于整个 qa
+            # 进程直接退出、gates.json 与 QC 报告一个字都写不出来（实测）。
             r = dict(gate=gate_id, status="fail",
                      detail="门禁执行异常：%s" % e, values={})
         results.append(r)

@@ -224,6 +224,24 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage fram
 > 里存着计划指纹），并提示你 `rm -rf work/segments`——这是刻意的：旧分块配新时间轴会拼出
 > "画面和旁白对不上"的片子，而且时长门禁查不出来。
 
+**只重渲某几段**（`--segments` / `--only-stale`，需要 `--jobs N`，N>1）：
+
+```bash
+python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage frames --jobs 4 --segments 3,7
+python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage frames --jobs 4 --only-stale
+```
+
+- `--segments 3,7`：段号是 **1-based**，按分块计划顺序（scene 模式下一段 = 一个场景，chunk 模式下 = 一个固定帧块）。
+  **其余段必须可复用**，不可复用会直接报错而不是悄悄重渲——用户说了"只动这几段"，多渲会把
+  "我以为只改了第 3 段"变成查不出来的意外。隐含 `--resume`。
+- `--only-stale`：只重渲**能证明过时**的段（依赖 `work/segments/_scene_stamps.json` 的逐段指纹）。
+  证明不出来的段**报错停下**，不退化成全量重渲——这正是它与 `--resume` 的分工：
+  resume 无法证明就重渲，only-stale 无法证明就停。
+- 两个一起给 = 取交集（选中且过时），交集之外的过时段本次不动，输出会写明。
+- 与 `--reset-segments` 互斥（一个要复用、一个全删），同时给会报错；`--jobs 1` 与 web 引擎下不可用。
+
+> 段级指纹只含"这一段自己的输入"（`_scene_chunk_stamp`），所以改第 2 段的台词不会让第 1、3 段失效。
+
 ## 附：SKILL.md 正文迁入（原 2 标准八阶段（P0-P7）+ 前置 P0.5）
 
 > 以下是 SKILL.md 瘦身时**原样迁移**的内容（为避免「精简即丢信息」，一字未改）；与本文上文重复处以上文细则为准。
@@ -244,6 +262,18 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage fram
 | **P5 混音** | `work/audio.wav` | numpy 总线：旁白 + 配乐 + 音效按采样点叠加 | ffmpeg 多输入混流 → 非确定性静音 |
 | **P6 母版** | 3 张静帧 | 先渲 3 帧看构图/配色/字重，定了再渲全片 | 直接渲全片 → 36000 帧后发现字体丑 |
 | **P7 成片** | `out/film.mp4` | rawvideo→libx264 CRF18 + 两遍 loudnorm 到 -16 LUFS | 码率过低/响度 -25 LUFS → "像草稿" |
+
+**编码参数在调 ffmpeg 之前就被校验**（`validate_encode_params`）：
+
+| 检查 | 拦什么 | 为什么放在 Popen 之前 |
+|---|---|---|
+| `validate_pix_fmt_codec` | 编码器不吃的 pix_fmt（如 libx264 + `nv12`） | ffmpeg 会在编码第一帧才挂，报错混在 stderr 里离原因很远 |
+| `validate_even_dimensions` | 4:2:0 的奇数宽高（4:2:2 只需宽偶数） | 越界值会被 ffmpeg 静默钳掉，成片照常出、参数没生效 |
+| `validate_quality_settings` | crf 越界 / preset 拼错 / prores 传 crf / vp9 传 preset | 拼错 preset 会被静默替换成默认值——"我调了参数"却毫无变化，最难发现 |
+| 未知编码器 | 直接失败关闭 | 白名单外的编码器无法保证参数语义，宁可报错 |
+
+错误信息一次报全（哪个参数 + 当前值 + 合法值 + 改法），不是抛一个 ffmpeg 原始 stderr。
+自测：`python <SKILL_DIR>/scripts/filmkit.py --selftest`（20 条，不需要 ffmpeg）。
 
 > 注：`filmkit` / `render.py` 的默认是 `crf=18`；
 > `assets/film.json` 只是**测试夹具**（跑通全链与金帧/门禁回归用，不是给你抄的模板），它写的是 17。

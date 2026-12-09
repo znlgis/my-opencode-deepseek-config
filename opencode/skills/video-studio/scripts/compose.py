@@ -520,8 +520,11 @@ def st_compose(footage, work, out, spec, args):
     if ap is not None and ap.exists():
         # 绝对路径也行：转义后进滤镜串（盘符冒号 / [ ] , ; 会被解析成选项边界，
         # 只写 ap.name 时文件名带这些字符就崩）。转义实现只有一份：filmkit.escape_filter_path。
+        # 单引号路径必须绕开（滤镜串无法表达 '，见 filmkit.filter_safe_path）：
+        # 含引号时先复制到 work 下的安全名，再引用副本。
+        safe_ap = K.filter_safe_path(ap, staging_dir=str(work))
         chain.append("[%s]ass=filename='%s',format=yuv420p[vout]"
-                     % (cur, K.escape_filter_path(ap.resolve())))
+                     % (cur, K.escape_filter_path(safe_ap)))
         vf_cwd = str(ap.parent)
     elif ap is not None:
         # 声明了 subtitle 却找不到文件 = 契约错误，必须 exit 2（与"缺图层 png"同口径）。
