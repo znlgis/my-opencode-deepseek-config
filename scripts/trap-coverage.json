@@ -1,0 +1,308 @@
+{
+  "schema": 1,
+  "traps": [
+    {
+      "trap": 1,
+      "kind": "auto",
+      "check": "checkModelLayers: settings inert keys",
+      "expect": "inert key(s) temperature",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "settings"], "value": { "temperature": 0 } }
+    },
+    {
+      "trap": 2,
+      "kind": "auto",
+      "check": "checkAgentFrontmatter: legacy options key",
+      "expect": "v1 frontmatter key \"options\"",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/explore.md", "line": "options: {}" }
+    },
+    {
+      "trap": 3,
+      "kind": "auto",
+      "check": "checkModelLayers: null body paths",
+      "expect": "is null; mergeOverlay",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "variants", 0, "body", "thinking"], "value": null }
+    },
+    {
+      "trap": 4,
+      "kind": "auto",
+      "check": "validate: v1 top-level keys",
+      "expect": "v1 top-level key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["provider"], "value": {} }
+    },
+    {
+      "trap": 5,
+      "kind": "manual",
+      "check": "PATH runtime binary",
+      "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe\" --version",
+      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.5.0. Headless runs must use the latter."
+    },
+    {
+      "trap": 6,
+      "kind": "auto",
+      "check": "checkModelLayers: default thinking disabled",
+      "expect": "must be \"disabled\"",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "body", "thinking", "type"], "value": "enabled" }
+    },
+    {
+      "trap": 7,
+      "kind": "auto",
+      "check": "checkModelLayers: ignored sampling knobs",
+      "expect": "body.top_p is ignored",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "body", "top_p"], "value": 0.9 }
+    },
+    {
+      "trap": 8,
+      "kind": "auto",
+      "check": "checkModelLayers: reasoning replay",
+      "expect": "requireReasoning is false",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "compatibility"], "value": { "requireReasoning": false } }
+    },
+    {
+      "trap": 9,
+      "kind": "manual",
+      "check": "write tool BOM",
+      "command": "python -c \"import subprocess; s=subprocess.check_output(['git','log','-1','--format=%s']); print(s[:3].hex())\"",
+      "expected": "The first three bytes are not efbbbf. If a BOM appears, rewrite the commit message without it."
+    },
+    {
+      "trap": 10,
+      "kind": "auto",
+      "check": "lintSkillBudget: roster description cost",
+      "expect": "skill description budget",
+      "mutant": { "type": "description-pad", "path": "opencode/skills/code-review/SKILL.md", "count": 5000 }
+    },
+    {
+      "trap": 11,
+      "kind": "manual",
+      "check": "release pointer",
+      "command": "gh release view -R anomalyco/opencode --json tagName -q .tagName",
+      "expected": "v2.5.0. Never infer the version line from /releases/latest; read the release list plus CLI --version."
+    },
+    {
+      "trap": 12,
+      "kind": "auto",
+      "check": "checkRepoInvariants: exact plugin pin",
+      "expect": "not pinned to an exact tag or commit",
+      "note": "the release-notes / plugin diff review remains a manual step; this check enforces only the exact pin",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["plugins", 0], "value": "superpowers@latest" }
+    },
+    {
+      "trap": 13,
+      "kind": "auto",
+      "check": "checkModelLayers: effort values",
+      "expect": "expected one of low/high/max",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "variants", 0, "settings", "reasoningEffort"], "value": "ultra" }
+    },
+    {
+      "trap": 14,
+      "kind": "auto",
+      "check": "checkModelLayers: duplicate variant ids",
+      "expect": "duplicates variant id \"low\"",
+      "mutant": { "type": "json-push", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "variants"], "value": { "id": "low", "settings": { "reasoningEffort": "low" }, "body": { "thinking": { "type": "enabled" } } } }
+    },
+    {
+      "trap": 15,
+      "kind": "manual",
+      "check": "reasoning token billing",
+      "command": "node scripts/estimate-cost.js",
+      "expected": "$0.0260 for the default scenario; reasoning tokens are billed at the output rate, so a higher tier adds output tokens, not a higher unit price."
+    },
+    {
+      "trap": 16,
+      "kind": "manual",
+      "check": "background subagents",
+      "command": "rg -n \"OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS\" opencode/opencode.jsonc opencode/agents opencode/AGENTS.md",
+      "expected": "No hits in opencode.jsonc or agents/*.md. The only AGENTS.md hit must be the sentence saying the switch is obsolete; no config or agent prompt may use it as a fallback."
+    },
+    {
+      "trap": 17,
+      "kind": "auto",
+      "check": "checkRepoInvariants: compaction prepay",
+      "expect": "compaction.background must be false",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "background"], "value": true }
+    },
+    {
+      "trap": 18,
+      "kind": "auto",
+      "check": "checkModelLayers: timeout zero",
+      "expect": "settings.timeout is 0",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "settings"], "value": { "timeout": 0 } }
+    },
+    {
+      "trap": 19,
+      "kind": "auto",
+      "check": "lintRepoFiles: AGENTS.md exists",
+      "expect": "missing AGENTS.md",
+      "mutant": { "type": "delete-file", "path": "opencode/AGENTS.md" }
+    },
+    {
+      "trap": 20,
+      "kind": "auto",
+      "check": "checkRepoInvariants: browser deny",
+      "expect": "must end with deny browser",
+      "mutant": { "type": "json-remove", "path": "opencode/opencode.jsonc", "at": ["permissions"], "where": { "action": "browser", "resource": "*", "effect": "deny" } }
+    },
+    {
+      "trap": 21,
+      "kind": "auto",
+      "check": "checkRepoInvariants: automations off",
+      "expect": "automations must be false",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["automations"], "value": true }
+    },
+    {
+      "trap": 22,
+      "kind": "auto",
+      "check": "checkRepoInvariants: deprecated image action",
+      "expect": "was renamed to \"generate_image\"",
+      "mutant": { "type": "json-push", "path": "opencode/opencode.jsonc", "at": ["permissions"], "value": { "action": "experimental_image_generate", "resource": "*", "effect": "allow" } }
+    },
+    {
+      "trap": 23,
+      "kind": "auto",
+      "check": "lintRepoFiles: old Code Mode tool paths",
+      "expect": "obsolete Code Mode session tool path",
+      "mutant": { "type": "append-text", "path": "opencode/opencode.jsonc", "text": "\n// tools.opencode.session_rename\n" }
+    },
+    {
+      "trap": 24,
+      "kind": "auto",
+      "check": "checkAgentFrontmatter: name/variant convention",
+      "expect": "agent-ID override",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/oracle.md", "line": "name: oracle-override" }
+    },
+    {
+      "trap": 25,
+      "kind": "manual",
+      "check": "reload scope",
+      "command": "rg -n \"reload|service restart\" docs/UPGRADE.md opencode/opencode.jsonc",
+      "expected": "Reload only reacts to config-feeding files. A skill edit does not trigger a full config reload; after sync, run reload or service restart deliberately."
+    },
+    {
+      "trap": 26,
+      "kind": "manual",
+      "check": "model resolution chain",
+      "command": "$docs = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli debug agents; rg -n \"lastModel|select\\(\" \"$docs\\packages\\core\\src\\session\\runner\\model.ts\"",
+      "expected": "Resolution order: session.model -> agent.model -> SessionStore.lastModel -> global fallback. The default orchestrator path is unchanged."
+    },
+    {
+      "trap": 27,
+      "kind": "auto",
+      "check": "checkRepoInvariants: plugin.use exact source",
+      "expect": "requires the exact source",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["experimental", "policies"], "value": [{ "action": "plugin.use", "resource": "superpowers*", "effect": "allow" }] }
+    },
+    {
+      "trap": 28,
+      "kind": "auto",
+      "check": "checkModelLayers: requireSignature layer",
+      "expect": "inert key(s) requireSignature",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "settings"], "value": { "requireSignature": true } }
+    },
+    {
+      "trap": 29,
+      "kind": "auto",
+      "check": "checkRepoInvariants: server.pair policy shape",
+      "expect": "server.pair policy resource must be",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["experimental", "policies"], "value": [{ "action": "experimental.server.pair", "resource": "device", "effect": "deny" }] }
+    },
+    {
+      "trap": 30,
+      "kind": "auto",
+      "check": "checkRepoInvariants: patch-only experimental key",
+      "expect": "experimental.mcp_apps is not a static config key",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["experimental", "mcp_apps"], "value": true }
+    }
+  ],
+  "extraChecks": [
+    {
+      "id": "E01",
+      "check": "lintReadmeLineEndings",
+      "expect": "mixed line endings",
+      "mutant": { "type": "crlf-to-lf", "path": "README.md" }
+    },
+    {
+      "id": "E02",
+      "check": "lintReadmeHeadings",
+      "expect": "heading",
+      "mutant": { "type": "text-replace", "path": "README.en-US.md", "find": "## Prerequisites", "replace": "### Prerequisites" }
+    },
+    {
+      "id": "E03",
+      "check": "checkSkillFrontmatter: name matches directory",
+      "expect": "must match the skill directory",
+      "mutant": { "type": "text-replace", "path": "opencode/skills/code-review/SKILL.md", "find": "name: code-review", "replace": "name: wrong-name" }
+    },
+    {
+      "id": "E04",
+      "check": "checkAgentFrontmatter: skill allow resolves",
+      "expect": "is not a local skill",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/deep-worker.md", "line": "- { action: skill, resource: no-such-skill, effect: allow }" }
+    },
+    {
+      "id": "E05",
+      "check": "checkAgentFrontmatter: model resolves",
+      "expect": "does not resolve to a configured",
+      "mutant": { "type": "text-replace", "path": "opencode/agents/deep-worker.md", "find": "model: deepseek/deepseek-flash#high", "replace": "model: deepseek/no-such#high" }
+    },
+    {
+      "id": "E06",
+      "check": "lintConfigReferences: command agent resolves",
+      "expect": "is not a known agent",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["commands", "review", "agent"], "value": "no-such-agent" }
+    },
+    {
+      "id": "E07",
+      "check": "checkInlineAgents: allow/deny overlap",
+      "expect": "overlaps global deny",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["agents", "build", "permissions"], "value": [{ "action": "read", "resource": "*.env", "effect": "allow" }] }
+    },
+    {
+      "id": "E08",
+      "check": "checkAgentFrontmatter: unparseable permission rule",
+      "expect": "cannot parse permission rule",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/explore.md", "line": "- { action: read, resource: \"*\" }" }
+    },
+    {
+      "id": "E09",
+      "check": "lintSkillFrontmatter: SKILL.md exists",
+      "expect": "missing SKILL.md",
+      "mutant": { "type": "delete-file", "path": "opencode/skills/code-review/SKILL.md" }
+    },
+    {
+      "id": "E10",
+      "check": "validate: unknown top-level key",
+      "expect": "unknown top-level key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["made_up_key"], "value": true }
+    },
+    {
+      "id": "E11",
+      "check": "checkAgentFrontmatter: v1 agent key",
+      "expect": "v1 frontmatter key \"temperature\"",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/explore.md", "line": "temperature: 0" }
+    },
+    {
+      "id": "E12",
+      "check": "checkAgentFrontmatter: permissions flow list",
+      "expect": "flow list is not supported",
+      "mutant": { "type": "frontmatter-insert", "path": "opencode/agents/explore.md", "line": "permissions: [{ action: read, resource: \"*\", effect: allow }]" }
+    },
+    {
+      "id": "E13",
+      "check": "lintConfigReferences: top-level model resolves",
+      "expect": "model \"deepseek/no-such\" does not resolve",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["model"], "value": "deepseek/no-such" }
+    },
+    {
+      "id": "E14",
+      "check": "lintConfigReferences: default_agent resolves",
+      "expect": "default_agent \"no-such-agent\" is not a known agent",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["default_agent"], "value": "no-such-agent" }
+    },
+    {
+      "id": "E15",
+      "check": "checkRepoInvariants: browser deny is last-match-wins",
+      "expect": "permissions must end with deny browser",
+      "mutant": { "type": "json-push", "path": "opencode/opencode.jsonc", "at": ["permissions"], "value": { "action": "browser", "resource": "*", "effect": "allow" } }
+    }
+  ]
+}

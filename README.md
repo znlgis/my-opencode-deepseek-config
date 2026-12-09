@@ -334,9 +334,12 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 ```text
 ├── opencode/          # OpenCode 配置目录（agents/、skills/、opencode.jsonc、AGENTS.md）
 ├── docs/UPGRADE.md    # 升级流程：不变量、基线表、上游核对点、验收命令
+├── docs/TRAP-COVERAGE.md # 30 条陷阱 → 检查/证据的覆盖表（由 falsify 脚本生成）
 ├── scripts/           # sync-config.ps1（同步到全局配置）
 │                      # validate-jsonc.js（JSONC 校验）
 │                      # estimate-cost.js（按 token 数估算费用）
+│                      # falsify-validate.js（陷阱证伪矩阵，mutation 跑 validator）
+│                      # trap-coverage.json（陷阱 → 检查的源数据）
 ├── .gitattributes     # 固定 Markdown 检出为 CRLF（README 不变量）
 ├── AGENTS.md          # 本仓库维护规则（自动加载，指向 docs/UPGRADE.md）
 ├── README.md          # 简体中文（默认）
@@ -361,7 +364,7 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 | 压缩触发窗口（按模型）/ buffer / 保留尾部 / 后台预写 | `opencode/opencode.jsonc` | `providers.deepseek.models.<id>.limit.input` + `compaction`（`buffer`/`keep`/`background`） |
 | Skill 的行为与触发词 | `opencode/skills/<name>/SKILL.md` | frontmatter `description` + 正文 |
 
-> 改完必须 `.\scripts\sync-config.ps1` 同步到 `~/.config/opencode`，然后重载（桌面 v2：`& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" reload`；或重启 opencode）。校验：`node scripts/validate-jsonc.js`；查已解析结果：`& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" debug config`。
+> 改完必须 `.\scripts\sync-config.ps1` 同步到 `~/.config/opencode`，然后重载（桌面 v2：`& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" reload`；或重启 opencode）。校验：`node scripts/validate-jsonc.js`；改 validator 后另跑 `node scripts/falsify-validate.js --run`，覆盖表用 `--report --write` 更新；查已解析结果：`& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" debug config`。
 
 > 升级 opencode、插件或模型/定价时不要凭记忆改：按 `docs/UPGRADE.md` 走（不变量、基线表、上游核对点、验收命令）。仓库根的 `AGENTS.md` 会在本仓库的每个会话自动加载并指向它。
 

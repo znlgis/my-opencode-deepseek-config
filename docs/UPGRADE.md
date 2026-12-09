@@ -85,6 +85,8 @@ $cli = "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.ex
 ```powershell
 node scripts/validate-jsonc.js        # 退出码 0
 node scripts/estimate-cost.js         # 默认参数合计约 $0.026
+node scripts/falsify-validate.js --run          # 30/30 陷阱有归属，所有自动检查被 mutant 打红
+node scripts/falsify-validate.js --check-report # docs/TRAP-COVERAGE.md 与矩阵一致
 & $cli debug config                   # 键名与模型清单符合预期（无 unsupported / conflict 诊断）
 & $cli debug agents                   # 12 个自定义 Agent，模型引用全部可解析
 & $cli plugin list                    # superpowers 仍在 pin 的 tag 上（2.5.0 的 plugin.use 收紧后也要复核）
@@ -98,7 +100,7 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 & .\opencode.exe --standalone debug agents         # 12 个 Agent + 权限展开
 ```
 
-再确认没有 v1 触发键——清单以 `packages/core/src/config/normalize.ts` 的 `unsupportedTopLevel` 与 legacy 键分支为准（`scripts/validate-jsonc.js` 的 `V1_TOP_LEVEL_KEYS` 只是手工镜像，以 `normalize.ts` 为准），尤其是顶层别出现 `provider` / `agent` / `command` / `plugin` / `permission` / `tools` / `attachment`。`validate-jsonc.js` 现在还会拒绝**未知顶层键**（loader 会静默丢弃），并检查 variant 的 thinking toggle、agent 的 `model` 引用、command/`default_agent` 的 agent 名、skill allow 是否存在，以及两份 README 的标题层级；所以 `automation` / `permission` 这类拼写错误会直接变红，而不是看起来生效。
+再确认没有 v1 触发键——清单以 `packages/core/src/config/normalize.ts` 的 `unsupportedTopLevel` 与 legacy 键分支为准（`scripts/validate-jsonc.js` 的 `V1_TOP_LEVEL_KEYS` 只是手工镜像，以 `normalize.ts` 为准），尤其是顶层别出现 `provider` / `agent` / `command` / `plugin` / `permission` / `tools` / `attachment`。`validate-jsonc.js` 现在还会拒绝**未知顶层键**（loader 会静默丢弃），并检查 variant 的 thinking toggle、agent 的 `model` 引用、command/`default_agent` 的 agent 名、skill allow 是否存在，以及两份 README 的标题层级；所以 `automation` / `permission` 这类拼写错误会直接变红，而不是看起来生效。每条自动检查都必须能被 `falsify-validate.js` 的 mutant 打红；30 条陷阱的归属与 manual 证据见 `docs/TRAP-COVERAGE.md`。
 
 ### 3.4 同步与重载
 
@@ -163,6 +165,8 @@ node scripts/estimate-cost.js         # 默认参数合计约 $0.026
 
 - [ ] `node scripts/validate-jsonc.js` 退出码 0（配置 + 12 个 agent frontmatter + 24 个 skill frontmatter + 权限放宽 + 模型/命令/技能引用 + README 标题层级均无报错）
 - [ ] `node scripts/estimate-cost.js` 退出码 0，且输出成本估算（默认参数应约 $0.026）
+- [ ] `node scripts/falsify-validate.js --run` 退出码 0：30/30 陷阱有归属（23 auto / 7 manual / 0 uncovered），38/38 自动检查被 mutant 打红，7 条 manual 不计通过
+- [ ] `node scripts/falsify-validate.js --check-report` 退出码 0（`docs/TRAP-COVERAGE.md` 与 `scripts/trap-coverage.json` 一致）
 - [ ] `& $cli --version` 是目标版本（当前 2.5.0）
 - [ ] `& $cli debug config` 输出中没有 unsupported / conflict 诊断；模型只有 `deepseek-flash` 四档（默认 / `#low` / `#high` / `#max`）
 - [ ] `& $cli debug agents` 列出 12 个自定义 Agent，模型引用全部可解析

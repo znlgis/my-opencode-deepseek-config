@@ -96,10 +96,16 @@ const LEGACY_AGENT_KEYS = new Set([
 // setting `reasoningEffort` (snake_case is the API's spelling, not the setting).
 const INERT_SETTINGS_KEYS = new Set([
   'thinking', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty',
-  'reasoning_effort',
+  'reasoning_effort', 'requireSignature',
 ]);
 
 const REASONING_EFFORTS = new Set(['low', 'high', 'max']);
+
+// The roster is paid every turn. The current local descriptions total about
+// 7.3K chars; 9K leaves room for one normal skill but forces a deliberate
+// review before adding a second long one. The failure message reports the
+// current total so the next author can see the cost they are adding.
+const SKILL_DESCRIPTION_BUDGET = 9000;
 
 // Permission actions whose allow rules can reach a globally denied resource.
 // skill/subagent are excluded: their allows select a roster entry rather than
@@ -125,6 +131,16 @@ const SUPERPOWERS_SKILLS = new Set([
   'brainstorming', 'test-driven-development', 'verification-before-completion',
   'writing-plans', 'executing-plans',
 ]);
+
+// Permission actions renamed upstream. The runtime maps the old action, but a
+// remembered "always allow" does not map, so the old spelling is a config
+// defect the lint should surface instead of letting it re-prompt at runtime.
+const DEPRECATED_PERMISSION_ACTIONS = new Set(['experimental_image_generate']);
+
+// `experimental` is a small repo-owned bag. Only keys this repo deliberately
+// uses are static config; `mcp_apps` exists only in the patch API and must not
+// be written into opencode.jsonc.
+const EXPERIMENTAL_KEYS = new Set(['subagent_depth', 'policies']);
 
 // Repo root derived from __dirname, never from cwd: the script must find the
 // agent files no matter which directory it is invoked from.
@@ -392,6 +408,37 @@ function checkModelLayers(parsed) {
           );
         }
 
+        // v2.3.1+ runs a timed-out foreground command in the background and
+        // applies the 120s default to `timeout: 0`; 0 no longer means
+        // "unlimited". A provider timeout of 0 is always a mistake here.
+        for (const key of ['timeout', 'chunkTimeout']) {
+          if (settings[key] === 0) {
+            problems.push(
+              `${at}.settings.${key} is 0; v2.3.1+ treats 0 as the 120s default, ` +
+              'not "unlimited" — use an explicit large value for long tasks'
+            );
+          }
+        }
+
+        const body = isRecord(cfg.body) ? cfg.body : {};
+        // Thinking mode ignores these three; only the thinking-off base tier
+        // can rely on temperature. Setting them on a thinking layer is a knob
+        // that does nothing while looking effective.
+        for (const key of ['top_p', 'presence_penalty', 'frequency_penalty']) {
+          if (key in body) {
+            problems.push(
+              `${at}.body.${key} is ignored by thinking mode; remove it ` +
+              '(temperature is the only sampling knob that binds, and only on the thinking-off base tier)'
+            );
+          }
+        }
+        if (at !== base && body.temperature !== undefined) {
+          problems.push(
+            `${at}.body.temperature is inert on a thinking variant; ` +
+            'keep temperature on the thinking-off base tier only'
+          );
+        }
+
         for (const key of ['body', 'headers']) {
           if (key in cfg) collectNullPaths(cfg[key], `${at}.${key}`, problems);
         }
@@ -423,6 +470,38 @@ function checkModelLayers(parsed) {
           );
         }
       }
+
+      // Variant ids are the model reference suffix (`provider/model#id`).
+      // Duplicate ids merge into one effective variant, so the later entry
+      // silently replaces the earlier one instead of adding a tier.
+      const seenVariantIds = new Map();
+      variants.forEach((variant, index) => {
+        if (!isRecord(variant) || typeof variant.id !== 'string') return;
+        if (seenVariantIds.has(variant.id)) {
+          problems.push(
+            `${base}.variants[${index}] duplicates variant id "${variant.id}" ` +
+            `(first at variants[${seenVariantIds.get(variant.id)}]); mergeOverlay keeps one entry`
+          );
+        } else {
+          seenVariantIds.set(variant.id, index);
+        }
+      });
+
+      if (isRecord(model.compatibility)) {
+        if (model.compatibility.requireReasoning === false) {
+          problems.push(
+            `${base}.compatibility.requireReasoning is false; requests carrying tools ` +
+            'must replay reasoning_content or the API returns 400'
+          );
+        }
+        if ('requireSignature' in model.compatibility
+          && typeof model.compatibility.requireSignature !== 'boolean') {
+          problems.push(
+            `${base}.compatibility.requireSignature must be a boolean ` +
+            '(it selects the Anthropic-compatible thinking-signature behavior)'
+          );
+        }
+      }
     }
   }
 
@@ -439,6 +518,94 @@ function checkModelLayers(parsed) {
         'providers.deepseek.models["deepseek-flash"].body.thinking.type must be "disabled": ' +
         'default tier must send thinking disabled'
       );
+    }
+  }
+
+  return problems;
+}
+
+// Repo-level invariants from docs/UPGRADE.md section 4. These are not
+// general-purpose config rules: they encode choices this repo deliberately
+// made (automations off, browser denied, compaction prepay off, a pinned
+// plugin, no patch-API-only experimental keys). They run on every validated
+// config so the lint cannot drift from the runtime posture.
+function checkRepoInvariants(parsed) {
+  const problems = [];
+  const permissions = Array.isArray(parsed.permissions) ? parsed.permissions : [];
+
+  // Last-match-wins: a deny followed by a later allow is not an effective deny.
+  // Check the last browser rule, not merely that a deny exists somewhere.
+  const browserRules = permissions.filter((rule) => isRecord(rule) && rule.action === 'browser');
+  const lastBrowser = browserRules[browserRules.length - 1];
+  if (!lastBrowser || lastBrowser.resource !== '*' || lastBrowser.effect !== 'deny') {
+    problems.push(
+      'permissions must end with deny browser "*": a later allow would reopen the tool set'
+    );
+  }
+
+  if (parsed.automations !== false) {
+    problems.push(
+      'automations must be false: scheduled prompts/shell/Code Mode are interactive-only here'
+    );
+  }
+
+  for (const rule of permissions) {
+    if (isRecord(rule) && DEPRECATED_PERMISSION_ACTIONS.has(rule.action)) {
+      problems.push(
+        `permission action "${rule.action}" was renamed to "generate_image"; ` +
+        'the old action is remapped but remembered approvals are not'
+      );
+    }
+  }
+
+  if (!isRecord(parsed.compaction) || parsed.compaction.background !== false) {
+    problems.push(
+      'compaction.background must be false: this repo does not prepay a summary that may never be used'
+    );
+  }
+
+  const plugins = Array.isArray(parsed.plugins) ? parsed.plugins : [];
+  for (const spec of plugins) {
+    if (typeof spec !== 'string') continue;
+    const ref = spec.includes('#') ? spec.slice(spec.lastIndexOf('#') + 1) : '';
+    if (!/^v?\d+\.\d+\.\d+$/.test(ref) && !/^[0-9a-f]{40}$/.test(ref)) {
+      problems.push(
+        `plugin "${spec}" is not pinned to an exact tag or commit; ` +
+        'floating refs auto-update and bust the byte-stable prefix'
+      );
+    }
+  }
+
+  const experimental = isRecord(parsed.experimental) ? parsed.experimental : {};
+  for (const key of Object.keys(experimental)) {
+    if (!EXPERIMENTAL_KEYS.has(key)) {
+      problems.push(
+        `experimental.${key} is not a static config key this repo accepts; ` +
+        'patch-API-only keys are dropped by the loader (e.g. mcp_apps)'
+      );
+    }
+  }
+
+  const policies = Array.isArray(experimental.policies) ? experimental.policies : [];
+  for (const policy of policies) {
+    if (!isRecord(policy)) continue;
+    if (policy.action === 'experimental.server.pair' && policy.resource !== '*') {
+      problems.push(
+        'experimental.server.pair policy resource must be "*": ' +
+        'the managed policy action is all-or-nothing'
+      );
+    }
+    if (policy.action === 'plugin.use' && policy.effect === 'allow'
+      && policy.resource !== '*' && typeof policy.resource === 'string' && /[*?]/.test(policy.resource)) {
+      for (const spec of plugins) {
+        if (typeof spec === 'string'
+          && /^(?:[^@\s]+@)?(?:git\+|github:|https?:)/.test(spec)) {
+          problems.push(
+            `plugin.use allow "${policy.resource}" uses a wildcard for Git/URL plugin ` +
+            `"${spec}"; v2.5.0 requires the exact source`
+          );
+        }
+      }
     }
   }
 
@@ -494,6 +661,13 @@ function validate(filePath) {
     if (inlineProblems.length > 0) {
       console.error(`  FAIL: invalid: ${absPath}`);
       for (const problem of inlineProblems) console.error(`    ${problem}`);
+      return false;
+    }
+
+    const repoProblems = checkRepoInvariants(parsed);
+    if (repoProblems.length > 0) {
+      console.error(`  FAIL: invalid: ${absPath}`);
+      for (const problem of repoProblems) console.error(`    ${problem}`);
       return false;
     }
 
@@ -858,6 +1032,83 @@ function lintSkillFrontmatter() {
   return ok;
 }
 
+// Sum the first `description:` line of every local skill. The frontmatter lint
+// already proved the line exists; this pass makes its always-on cost visible
+// and fails when the roster crosses the budget.
+function lintSkillBudget() {
+  if (!fs.existsSync(SKILLS_DIR)) {
+    console.error(`  FAIL: skill directory not found: ${SKILLS_DIR}`);
+    return false;
+  }
+  let total = 0;
+  let counted = 0;
+  for (const entry of fs.readdirSync(SKILLS_DIR, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(SKILLS_DIR, entry.name, 'SKILL.md');
+    if (!fs.existsSync(file)) continue;
+    const lines = fs.readFileSync(file, 'utf-8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    let end = -1;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (lines[i].trim() === '---') {
+        end = i;
+        break;
+      }
+    }
+    for (let i = 1; i < (end === -1 ? lines.length : end); i += 1) {
+      const match = /^description:\s*(.*)$/.exec(lines[i]);
+      if (!match) continue;
+      total += match[1].trim().length;
+      counted += 1;
+      break;
+    }
+  }
+  if (total > SKILL_DESCRIPTION_BUDGET) {
+    console.error(`  FAIL: skill description budget ${SKILL_DESCRIPTION_BUDGET} chars exceeded: ${total} chars across ${counted} skills`);
+    console.error('    short descriptions keep the per-turn roster cheap; trim or merge skills before adding more');
+    return false;
+  }
+  console.log(`  OK: skill descriptions ${total} chars (budget ${SKILL_DESCRIPTION_BUDGET})`);
+  return true;
+}
+
+// The global rules file is discovered from the config directory. If it is
+// missing, the loader falls back to CLAUDE.md (or nothing), so the rules this
+// repo depends on silently disappear. Check existence only; content review is
+// an agent/human task, not a parser.
+function lintRepoFiles() {
+  let ok = true;
+  const agentsMd = path.join(REPO_ROOT, 'opencode', 'AGENTS.md');
+  if (!fs.existsSync(agentsMd)) {
+    console.error(`  FAIL: ${agentsMd}`);
+    console.error('    missing AGENTS.md: the loader would fall back to CLAUDE.md or no global rules');
+    ok = false;
+  } else {
+    console.log('  OK: opencode/AGENTS.md present');
+  }
+
+  // Old Code Mode tool paths were direct tool names before v2.4.0. A hardcoded
+  // path in the config or an agent prompt silently points at a tool that no
+  // longer exists; docs may mention the migration, but executable material may
+  // not.
+  const obsolete = /tools\.opencode\.session_(rename|move)|session_(rename|move)/;
+  const agentsDir = path.join(REPO_ROOT, 'opencode', 'agents');
+  const agentFiles = fs.existsSync(agentsDir)
+    ? fs.readdirSync(agentsDir)
+      .filter((name) => name.endsWith('.md'))
+      .map((name) => path.join(agentsDir, name))
+    : [];
+  const scanFiles = [path.join(REPO_ROOT, 'opencode', 'opencode.jsonc'), ...agentFiles];
+  for (const file of scanFiles) {
+    if (!fs.existsSync(file)) continue;
+    if (!obsolete.test(fs.readFileSync(file, 'utf-8'))) continue;
+    console.error(`  FAIL: ${file}`);
+    console.error('    obsolete Code Mode session tool path: use tools.opencode.session.rename / .move');
+    ok = false;
+  }
+  if (ok) console.log('  OK: no obsolete Code Mode session tool paths');
+  return ok;
+}
+
 // The README pair is the one place in the repo where line endings are part of
 // the contract: both files are mirrored paragraph-for-paragraph and live
 // outside git's normalization when a checkout runs with `core.autocrlf=false`.
@@ -950,33 +1201,45 @@ function lintReadmeHeadings() {
   return true;
 }
 
-const targets = process.argv.slice(2).length > 0
-  ? process.argv.slice(2)
-  : [path.join(REPO_ROOT, 'opencode', 'opencode.jsonc')];
+function main() {
+  const targets = process.argv.slice(2).length > 0
+    ? process.argv.slice(2)
+    : [path.join(REPO_ROOT, 'opencode', 'opencode.jsonc')];
 
-console.log('Validating OpenCode JSONC configs...\n');
+  console.log('Validating OpenCode JSONC configs...\n');
 
-let allValid = true;
-for (const target of targets) {
-  if (!validate(target)) allValid = false;
+  let allValid = true;
+  for (const target of targets) {
+    if (!validate(target)) allValid = false;
+  }
+
+  // Always runs: the agent files carry the same v1-routing hazard as the config
+  // files, and an explicit config path argument must not silence that check.
+  console.log('\nLinting agent frontmatter...\n');
+  if (!lintAgentFrontmatter()) allValid = false;
+
+  console.log('\nLinting config model/agent references...\n');
+  if (!lintConfigReferences()) allValid = false;
+
+  console.log('\nLinting skill frontmatter...\n');
+  if (!lintSkillFrontmatter()) allValid = false;
+
+  console.log('\nLinting skill description budget...\n');
+  if (!lintSkillBudget()) allValid = false;
+
+  console.log('\nLinting README line endings...\n');
+  if (!lintReadmeLineEndings()) allValid = false;
+
+  console.log('\nLinting README headings...\n');
+  if (!lintReadmeHeadings()) allValid = false;
+
+  console.log('\nLinting repo files...\n');
+  if (!lintRepoFiles()) allValid = false;
+
+  console.log(allValid ? '\nAll checks passed.' : '\nSome checks failed.');
+  process.exit(allValid ? 0 : 1);
 }
 
-// Always runs: the agent files carry the same v1-routing hazard as the config
-// files, and an explicit config path argument must not silence that check.
-console.log('\nLinting agent frontmatter...\n');
-if (!lintAgentFrontmatter()) allValid = false;
+if (require.main === module) main();
 
-console.log('\nLinting config model/agent references...\n');
-if (!lintConfigReferences()) allValid = false;
-
-console.log('\nLinting skill frontmatter...\n');
-if (!lintSkillFrontmatter()) allValid = false;
-
-console.log('\nLinting README line endings...\n');
-if (!lintReadmeLineEndings()) allValid = false;
-
-console.log('\nLinting README headings...\n');
-if (!lintReadmeHeadings()) allValid = false;
-
-console.log(allValid ? '\nAll checks passed.' : '\nSome checks failed.');
-process.exit(allValid ? 0 : 1);
+module.exports = { stripJsonc };

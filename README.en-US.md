@@ -334,9 +334,12 @@ OpenCode exposes skills on demand via the native `skill` tool — agents load th
 ```text
 ├── opencode/          # OpenCode config directory (agents/, skills/, opencode.jsonc, AGENTS.md)
 ├── docs/UPGRADE.md    # Upgrade runbook: invariants, baseline, upstream checks, acceptance (zh)
+├── docs/TRAP-COVERAGE.md # 30 traps → check/evidence coverage table (generated)
 ├── scripts/           # sync-config.ps1 (sync to global config)
 │                      # validate-jsonc.js (JSONC validation)
 │                      # estimate-cost.js (cost estimate from token counts)
+│                      # falsify-validate.js (trap falsification matrix; mutates validator)
+│                      # trap-coverage.json (trap → check source data)
 ├── .gitattributes     # Pins Markdown checkout to CRLF (README invariant)
 ├── AGENTS.md          # Repo maintenance rules (auto-loaded, points at docs/UPGRADE.md)
 ├── README.md          # Simplified Chinese (default)
@@ -361,7 +364,7 @@ When editing config, locate "what to change → which file", so you never change
 | Compression trigger window (per model) / buffer / preserved tail / background pre-write | `opencode/opencode.jsonc` | `providers.deepseek.models.<id>.limit.input` + `compaction` (`buffer`/`keep`/`background`) |
 | A skill's behavior and triggers | `opencode/skills/<name>/SKILL.md` | frontmatter `description` + body |
 
-> After editing, run `.\scripts\sync-config.ps1` to sync into `~/.config/opencode`, then reload (desktop v2: `& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" reload`; or restart opencode). Validate with `node scripts/validate-jsonc.js`; inspect the resolved result with `& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" debug config`.
+> After editing, run `.\scripts\sync-config.ps1` to sync into `~/.config/opencode`, then reload (desktop v2: `& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" reload`; or restart opencode). Validate with `node scripts/validate-jsonc.js`; after changing the validator, also run `node scripts/falsify-validate.js --run` and refresh the coverage table with `--report --write`; inspect the resolved result with `& "$env:LOCALAPPDATA\Programs\@opencode-aidesktop\resources\opencode-cli.exe" debug config`.
 
 > For an opencode, plugin or model/pricing upgrade, don't change from memory: follow `docs/UPGRADE.md` (invariants, baseline, upstream checks, acceptance list). The repo-root `AGENTS.md` is auto-loaded in every session in this repo and points at it.
 
