@@ -278,11 +278,14 @@
                     // `context - maxOutputTokens` = 968,000, i.e. a session
                     // could grow to ~968K tokens before anything is
                     // compressed. Declaring `input` turns the cap into an
-                    // explicit working budget: 131072 - 16000 = 115,072 tokens
-                    // (see the compaction block below).
+                    // explicit working budget: input = context - output =
+                    // 616,000 keeps input + output = 1,000,000 and puts the
+                    // trigger at 616,000 - 65,536 = 550,464 tokens. The value
+                    // comes from the deepseek-harness v0.3.0-rc.4 default
+                    // compaction policy (see the compaction block below).
                     "limit": {
                         "context": 1000000,
-                        "input": 131072,
+                        "input": 616000,
                         "output": 384000
                     }
                 }
@@ -381,12 +384,21 @@
     // of the session and keeps a verbatim tail.
     //
     // When it fires: session tokens >= limit.input - buffer.
-    //     flash: 131072 - 16000 = 115,072
-    // That window sits far below the 1M hard limit on purpose: every request
-    // re-sends the whole context, so a 968K session (the un-capped default)
-    // costs ~8x more per request than a compacted one on cache misses and
-    // ~8x more on cache reads too. Compacting early is the cheapest lever
-    // available in a pure-config setup.
+    //     flash: 616,000 - 65,536 = 550,464 (55.05% of the 1M window)
+    // Mirrors the deepseek-harness v0.3.0-rc.4 default compaction policy,
+    // with W = limit.context and O = limit.output:
+    //     threshold = min(floor(W * 0.8), W - O - 65,536)
+    //               = min(800,000, 550,464) = 550,464
+    //     retain    = floor((W - O) * 0.16)
+    //               = floor(616,000 * 0.16) = 98,560
+    // The headroom branch binds, so limit.input = W - O = 616,000,
+    // buffer = 65,536, keep.tokens = 98,560.
+    // This is a deliberate trade, not a cost minimum: every request re-sends
+    // the whole context, so sessions between the previous 115,000-token
+    // trigger and the new 550,464 trigger pay more prompt tokens per request.
+    // In exchange, context survives ~4.8x longer between compactions,
+    // compactions happen far less often, and the values are DeepSeek harness
+    // upstream policy rather than an arbitrary cap.
     //
     // `keep.tokens` is the verbatim tail kept across a compaction; everything
     // older is replaced by the summary the compaction agent writes. `buffer`
@@ -396,12 +408,12 @@
     // `background` (v2.3.1+, default true) pre-writes the summary while the
     // session nears the threshold. This repo sets it false: a summary that is
     // never used still bills tokens, and the only downside of false is a pause
-    // at the 115K boundary. Flip to true when interactive latency matters more.
+    // at the 550K boundary. Flip to true when interactive latency matters more.
     "compaction": {
         "auto": true,
         "background": false,
-        "keep": { "tokens": 12000 },
-        "buffer": 16000
+        "keep": { "tokens": 98560 },
+        "buffer": 65536
     },
     // Bound image token cost for the multimodal flash model. DeepSeek downscales
     // images to ~800x800 internally, so oversized uploads only waste base64

@@ -354,5 +354,7 @@ change.
   Routing table: `agents/orchestrator.md`.
 
 Context compression is **built-in only** — there is no DCP plugin. Compaction
-fires at `limit.input - compaction.buffer` (131072 − 16000 = 115,072 tokens),
+fires at `limit.input - compaction.buffer` (616000 − 65536 = 550,464 tokens,
+~55.05% of the 1M window) and keeps a verbatim `keep.tokens` tail of 98560;
+the values follow the deepseek-harness v0.3.0-rc.4 default compaction policy,
 configured with v2-native keys in `opencode.jsonc`.

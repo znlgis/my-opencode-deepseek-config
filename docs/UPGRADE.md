@@ -29,7 +29,7 @@
 | DeepSeek 定价（USD / 1M，off-peak） | in 0.15 / out 0.60 / cache_read 0.003 / cache_write 0.15 | 2026-12-09 |
 | thinking 语义 | 默认**开**、effort 默认 `high`；思考模式忽略 `temperature` | 2026-12-09 |
 | 结构 | 1 模型 / 4 档 / 12 agents / 18 commands / 24 skills | 2026-12-09 |
-| 压缩窗口 | `limit.input` 131072 − `compaction.buffer` 16000 = 115,072 | 2026-12-09 |
+| 压缩窗口 | `limit.input` 616000 − `compaction.buffer` 65536 = 550,464（`keep.tokens` 98560；取自 deepseek-harness v0.3.0-rc.4 默认压缩策略） | 2026-12-18 |
 
 桌面版已更新到 2.5.0（2026-12-09 用 v2.4.4 / v2.5.0 两个 tag 逐文件比对，并读了 v2.4.5 / v2.4.6 的 release notes）。2.4.5–2.5.0 仍是补丁级：`packages/schema/src/permission.ts` 未变；`config.ts` 只新增 `Config.Patch` 的 `agents.title.model`（2.4.3）与 `experimental.mcp_apps`（2.5.0），都是 patch API 形状，不是静态配置键；`normalize.ts` 与 `plugin/agent.ts` 未变；`provider.ts` 新增语音/转写/决策等内置 provider 包入口，`variant.ts` 改 SAP 包名映射，`aisdk.ts`/`openai-chat.ts` 是流事件与协议重构，`settings.reasoningEffort` → `reasoning_effort` 与 `body.thinking` 的上线路径未变。v2.4.5 起 provider 可选 `compatibility.requireSignature`（Anthropic 兼容端点的思考签名行为；本仓库走 OpenAI 兼容，不用）；v2.4.6 新增 `experimental.server.pair` managed policy（远程访问开关，本仓库未用）；v2.5.0 收紧 `plugin.use`：Git/URL 插件只认精确源，通配 allow 不再匹配，存在任何 `plugin.use` deny 时无法解析的 spec 一律拦截（本仓库没有 `plugin.use` 规则，`#v7.0.2` 的加载不受影响，`plugin list` 仍显示 superpowers）。`update: notify` 保留，避免未来静默跨版本。若桌面版再次落后于目标版本，用独立 CLI 的 `--standalone debug config` / `debug agents` 校验同一份 `~/.config/opencode`（见 3.3）。
 

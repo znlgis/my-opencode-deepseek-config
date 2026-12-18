@@ -11,7 +11,7 @@
 - 代理层级：`experimental.subagent_depth: 2`（v2 原生键；v1 的顶层 `subagent_depth` 已被 v2 丢弃，本仓库不再写入。恰好覆盖实际最深链路 `orchestrator → light-orchestrator → oracle`；其余文件型 subagent 一律禁止委派，更深层级只是白送 token 放大面）
 - 会话分享：关闭（`share: "disabled"`）
 - 权限基线：`read` 默认放行、`shell` 默认 `ask`（未匹配的命令一律交人工确认，不枚举危险模式）；`.env` 类敏感文件 `deny`；私钥与凭据文件（`*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_*` / `.ssh/id_*` / `*.npmrc` / `*.pypirc` / `*.git-credentials` / `*.netrc`）`deny`；外部目录 `ask`；只读 Agent 的 shell 规则（默认 deny 全部 + 仅放行只读子命令）；v2.4.0 的 `browser` 全局 `deny`（agent 不得驱动已登录浏览器），`automations: false`（不跑后台定时任务）
-- 上下文压缩：**仅用内置 compaction**（opencode.jsonc）——`limit.input` 显式声明工作窗口，触发点 = `limit.input − compaction.buffer`（`131072−16000=115,072` tokens），保留尾部 `keep.tokens: 12000`；`compaction.background: false`（2.3.1+ 新增开关，默认 `true`）避免为未使用的预写摘要付费；v1 拼写（`prune`/`tail_turns`/`reserved`/`preserve_recent_tokens`）在 v2 下不生效，已全部移除（v1 的 `reserved` 对应 v2 的 `buffer`）；无第三方压缩插件
+- 上下文压缩：**仅用内置 compaction**（opencode.jsonc）——`limit.input` 显式声明工作窗口，触发点 = `limit.input − compaction.buffer`（`616000−65536=550,464` tokens，约占 1M 窗口 55.05%），保留尾部 `keep.tokens: 98560`；数值取自 deepseek-harness v0.3.0-rc.4 默认压缩策略（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)，W = `limit.context`、O = `limit.output`）；`compaction.background: false`（2.3.1+ 新增开关，默认 `true`）避免为未使用的预写摘要付费；v1 拼写（`prune`/`tail_turns`/`reserved`/`preserve_recent_tokens`）在 v2 下不生效，已全部移除（v1 的 `reserved` 对应 v2 的 `buffer`）；无第三方压缩插件
 - 全局规则：`AGENTS.md`（核心原则、任务拒绝契约、自我验证、反模式等；上下文/Token 纪律在 `AGENTS.md`）
 - 技能：`skills/` 目录下 **24 个** `SKILL.md` 技能，通过原生 `skill` 工具按需加载；各 Agent 再用 `skill` 权限白名单裁剪名册（名册的 name+description 是**每轮常驻**成本，故按职责最小化）
 - 命令：**18 个**快捷命令（Agent 路由 / 操作 / 内联 / 规约四类），见下文
@@ -397,5 +397,5 @@ Orchestrator 默认自动路由，按任务难度选档：
 - **执行与探索分离** —— deep-worker/light-orchestrator 禁止研究与委托，explore/librarian 禁止修改
 - **缓存与 thinking 纪律** —— 静态前缀稳定以命中提示词缓存，易变内容（时间戳/随机 ID/动态列表）置于 payload 尾部；默认档关 thinking + `temperature: 0`（真正省下 reasoning token 的正是这个 `disabled` 开关，而非档位本身），`#low`/`#high`/`#max` 开 thinking
 - **Scope First + Delegate Always** —— 2+ 步/多文件/架构变更先走 planner，再委派执行，顶层 token 只留给路由与难题
-- **显式压缩窗口** —— 用 `limit.input` 声明工作窗口：`131072−16000=115,072`，触发点算出来而不是继承
+- **显式压缩窗口** —— 用 `limit.input` 声明工作窗口：`616000−65536=550,464`（`keep.tokens: 98560`），触发点算出来而不是继承——数值取自 deepseek-harness v0.3.0-rc.4 默认压缩策略（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)）
 - **视觉 opt-in** —— 图像只在用户提供时进入 payload；`media.image` 自动缩放超大图
