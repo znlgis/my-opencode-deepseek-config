@@ -25,7 +25,18 @@
  * a null in `body`/`headers` shadows the base value, and a default tier that
  * leaves the thinking toggle unset pays reasoning tokens on every step. An
  * unknown top-level key also fails: the v2 loader would drop it silently, so a
- * typo must not look valid.
+ * typo must not look valid. Nested well-known objects (compaction,
+ * compaction.keep, tool_output, media, media.image, model limit, model
+ * variants) get the same unknown-key lint, and a present container that is
+ * not an object (or variants that is not an array / holds a non-object entry)
+ * fails too. Positive-integer limits with input <= context, compaction.buffer
+ * below the window, and keep.tokens below the trigger ceiling are repo
+ * conventions: the loader rejects none of them and the runtime falls back
+ * when buffer is unset or exceeds the window. keep.tokens defaults to 15000 in the runtime
+ * (session/compaction.ts:306); this repo sets 98560 explicitly. The base
+ * model layer may not carry reasoningEffort while thinking is disabled.
+ * opencode/AGENTS.md is capped by a code-point budget: it is the always-on
+ * prefix of every request.
  *
  * Output is ASCII only (OK / FAIL) so it renders in any console encoding.
  *
@@ -42,7 +53,7 @@ const path = require('path');
 // a diagnostic, so the config that runs is not the config that was written.
 // Hand-maintained mirror of unsupportedTopLevel plus the legacy branches in
 // packages/core/src/config/normalize.ts (migrate.ts holds the converters);
-// re-checked 2026-12-09.
+// re-checked 2026-12-18.
 const V1_TOP_LEVEL_KEYS = new Set([
   'logLevel', 'server', 'command', 'reference', 'snapshot', 'plugin',
   'autoupdate', 'autoshare', 'disabled_providers', 'enabled_providers',
@@ -50,17 +61,17 @@ const V1_TOP_LEVEL_KEYS = new Set([
   'attachment', 'layout', 'subagent_depth',
 ]);
 
-// Top-level keys v2.5.0 decodes natively (packages/schema/src/config.ts).
-// 2.4.3–2.5.0 added no static top-level key: the only config.ts changes were
-// the API-side Config.Patch shapes (`agents.title.model` in 2.4.3,
-// `experimental.mcp_apps` in 2.5.0), not file keys. Checked 2026-12-09
-// against the v2.5.0 tag.
+// Top-level keys v2.6.3 decodes natively (packages/schema/src/config.ts).
+// 2.4.3-2.5.0 added no static top-level key; 2.5.0-2.6.3 added exactly one
+// static top-level key: `identities` (2.6.0). Nested `experimental` flags are
+// a separate story (see EXPERIMENTAL_KEYS below).
+// Checked 2026-12-18 against the v2.6.3 source.
 // The loader drops an unknown key silently, so a typo such as `automation`
 // would look valid while doing nothing. Fail the lint instead of trusting it.
 // Re-check this list when the target CLI changes.
 const NATIVE_TOP_LEVEL_KEYS = new Set([
   '$schema', 'shell', 'model', 'default_agent', 'update', 'share', 'enterprise',
-  'username', 'timezone', 'automations', 'permissions', 'policies', 'agents',
+  'identities', 'username', 'timezone', 'automations', 'permissions', 'policies', 'agents',
   'snapshots', 'watcher', 'formatter', 'lsp', 'media', 'tool_output', 'mcp',
   'compaction', 'skills', 'commands', 'instructions', 'references',
   'websearch', 'plugins', 'worktree', 'warming', 'providers', 'experimental',
@@ -137,10 +148,34 @@ const SUPERPOWERS_SKILLS = new Set([
 // defect the lint should surface instead of letting it re-prompt at runtime.
 const DEPRECATED_PERMISSION_ACTIONS = new Set(['experimental_image_generate']);
 
-// `experimental` is a small repo-owned bag. Only keys this repo deliberately
-// uses are static config; `mcp_apps` exists only in the patch API and must not
-// be written into opencode.jsonc.
+// `experimental` is a repo-owned allowlist, not the schema's full key set. In
+// v2.6.x experimental flags (mcp_apps, env_secrets, ...) are valid static
+// config keys: ConfigExperimental.Info spreads ConfigFlag.registry into its
+// fields and normalize.ts decodes each field from the config. This repo
+// deliberately enables only `subagent_depth` and `policies`; the lint rejects
+// every other experimental key by convention.
 const EXPERIMENTAL_KEYS = new Set(['subagent_depth', 'policies']);
+
+// Whitelisted nested config objects (schema: packages/schema/src/config.ts,
+// v2.6.3). A key outside the set is dropped by the loader without a
+// diagnostic, the same hazard as an unknown top-level key. `settings` and
+// `body` are open JSON passthrough bags and are deliberately not checked.
+const COMPACTION_KEYS = new Set(['auto', 'background', 'keep', 'buffer']);
+const COMPACTION_KEEP_KEYS = new Set(['tokens']);
+const TOOL_OUTPUT_KEYS = new Set(['max_lines', 'max_bytes']);
+const MEDIA_KEYS = new Set(['image']);
+const MEDIA_IMAGE_KEYS = new Set(['auto_resize', 'max_width', 'max_height', 'max_base64_bytes']);
+const LIMIT_KEYS = new Set(['context', 'input', 'output']);
+const VARIANT_KEYS = new Set(['id', 'settings', 'headers', 'body']);
+
+// Schema `Percent`: 1%..99%. 100% resolves to the whole window and is not a
+// usable buffer; a leading zero or a bare number is not a percent string.
+const COMPACTION_PERCENT = /^([1-9]\d?(\.\d+)?)%$/;
+
+// opencode/AGENTS.md is the always-on global prefix of every request. Counted
+// in code points (BOM stripped, CRLF included); ceiling = final count * 1.05
+// rounded up. Covers opencode/AGENTS.md only.
+const AGENTS_MD_CHAR_CEILING = 20700;
 
 // Repo root derived from __dirname, never from cwd: the script must find the
 // agent files no matter which directory it is invoked from.
@@ -471,6 +506,26 @@ function checkModelLayers(parsed) {
         }
       }
 
+      // The base layer is a thinking-off tier: an effort setting there either
+      // names an unknown tier or asks for reasoning on a layer that sends
+      // thinking disabled. The aisdk layer forwards it, so it is not inert --
+      // it is a contradiction between the effort and the toggle.
+      const baseEffort = isRecord(model.settings) ? model.settings.reasoningEffort : undefined;
+      if (baseEffort !== undefined && !REASONING_EFFORTS.has(baseEffort)) {
+        problems.push(
+          `${base}.settings.reasoningEffort ` +
+          `is ${JSON.stringify(baseEffort)}; expected one of ${[...REASONING_EFFORTS].join('/')}`
+        );
+      }
+      if (baseEffort !== undefined && REASONING_EFFORTS.has(baseEffort)
+        && isRecord(model.body) && isRecord(model.body.thinking)
+        && model.body.thinking.type === 'disabled') {
+        problems.push(
+          `${base}.settings.reasoningEffort is ${JSON.stringify(baseEffort)} but the base tier ` +
+          'disables thinking; remove the effort or enable thinking'
+        );
+      }
+
       // Variant ids are the model reference suffix (`provider/model#id`).
       // Duplicate ids merge into one effective variant, so the later entry
       // silently replaces the earlier one instead of adding a tier.
@@ -524,10 +579,157 @@ function checkModelLayers(parsed) {
   return problems;
 }
 
+// Unknown keys inside the nested objects the loader decodes field-by-field.
+// Variant entries are reported by index (`variants[0]`), not by their `id`,
+// so the message points at the array slot the author edits.
+function checkNestedKeys(parsed) {
+  const problems = [];
+  const checkKeys = (at, value, allowed) => {
+    if (!isRecord(value)) return;
+    const keys = Object.keys(value).filter((key) => !allowed.has(key));
+    if (keys.length > 0) {
+      problems.push(
+        `${at} has unknown key(s) ${keys.join(', ')}; the loader ignores nested keys it does not know`
+      );
+    }
+  };
+  // A whitelisted container that is present but has the wrong shape would be
+  // skipped by checkKeys; report the shape error so the unknown-key pass does
+  // not go quiet on it.
+  const checkObject = (at, value) => {
+    if (value === undefined) return false;
+    if (isRecord(value)) return true;
+    problems.push(`${at} must be an object`);
+    return false;
+  };
+
+  if (checkObject('compaction', parsed.compaction)) {
+    checkKeys('compaction', parsed.compaction, COMPACTION_KEYS);
+    if (checkObject('compaction.keep', parsed.compaction.keep)) {
+      checkKeys('compaction.keep', parsed.compaction.keep, COMPACTION_KEEP_KEYS);
+    }
+  }
+  if (checkObject('tool_output', parsed.tool_output)) {
+    checkKeys('tool_output', parsed.tool_output, TOOL_OUTPUT_KEYS);
+  }
+  if (checkObject('media', parsed.media)) {
+    checkKeys('media', parsed.media, MEDIA_KEYS);
+    if (checkObject('media.image', parsed.media.image)) {
+      checkKeys('media.image', parsed.media.image, MEDIA_IMAGE_KEYS);
+    }
+  }
+
+  const providers = isRecord(parsed.providers) ? parsed.providers : {};
+  for (const [providerID, provider] of Object.entries(providers)) {
+    const models = isRecord(provider) && isRecord(provider.models) ? provider.models : {};
+    for (const [modelID, model] of Object.entries(models)) {
+      if (!isRecord(model)) continue;
+      const base = `providers.${providerID}.models.${modelID}`;
+      if (checkObject(`${base}.limit`, model.limit)) {
+        checkKeys(`${base}.limit`, model.limit, LIMIT_KEYS);
+      }
+      if (model.variants !== undefined && !Array.isArray(model.variants)) {
+        problems.push(`${base}.variants must be an array`);
+        continue;
+      }
+      if (!Array.isArray(model.variants)) continue;
+      model.variants.forEach((variant, index) => {
+        const at = `${base}.variants[${index}]`;
+        if (!checkObject(at, variant)) return;
+        checkKeys(at, variant, VARIANT_KEYS);
+      });
+    }
+  }
+  return problems;
+}
+
+// Limits and compaction math, mirroring the v2.6.3 runtime:
+//   window = limit.input && limit.context ? min(input, context) : input ?? context
+//   bufferTokens = percent ? round(window * pct / 100) : buffer
+// A buffer at or above the window is silently ignored and the runtime falls
+// back to window - max(floor(window * 0.15), window >= 32000 ? 16000 : 0), so
+// the effective trigger ceiling depends on which branch actually runs.
+// Positive-integer limits, input <= context and keep.tokens < ceiling are this
+// repo's conventions: the upstream loader rejects none of these values, and
+// the runtime only falls back on a buffer at or above the window.
+// keep.tokens defaults to 15,000 in the runtime (session/compaction.ts:306);
+// this repo sets 98,560 explicitly.
+function checkLimitsAndCompaction(parsed) {
+  const problems = [];
+  const compaction = isRecord(parsed.compaction) ? parsed.compaction : {};
+  const buffer = compaction.buffer;
+  const bufferIsInt = Number.isInteger(buffer) && buffer >= 0;
+  const bufferIsPercent = typeof buffer === 'string' && COMPACTION_PERCENT.test(buffer);
+  const bufferValid = buffer === undefined || bufferIsInt || bufferIsPercent;
+  if (!bufferValid) {
+    problems.push('compaction.buffer must be a non-negative integer or a percent string "1%".."99%"');
+  }
+
+  // The runtime default is 15,000 (session/compaction.ts:306); this repo sets
+  // 98,560 explicitly. An unset key stays valid.
+  const keepTokens = isRecord(compaction.keep) ? compaction.keep.tokens : undefined;
+  const keepValid = keepTokens === undefined || (Number.isInteger(keepTokens) && keepTokens >= 0);
+  if (!keepValid) {
+    problems.push('compaction.keep.tokens must be a non-negative integer');
+  }
+
+  const providers = isRecord(parsed.providers) ? parsed.providers : {};
+  for (const [providerID, provider] of Object.entries(providers)) {
+    const models = isRecord(provider) && isRecord(provider.models) ? provider.models : {};
+    for (const [modelID, model] of Object.entries(models)) {
+      if (!isRecord(model)) continue;
+      const base = `providers.${providerID}.models.${modelID}`;
+      // A non-object limit is reported by checkNestedKeys; skip the math here.
+      if (model.limit !== undefined && !isRecord(model.limit)) continue;
+      const limit = isRecord(model.limit) ? model.limit : {};
+
+      let limitsValid = true;
+      for (const key of ['context', 'input', 'output']) {
+        if (limit[key] === undefined) continue;
+        if (!(Number.isInteger(limit[key]) && limit[key] > 0)) {
+          problems.push(`${base}.limit.${key} must be a positive integer`);
+          limitsValid = false;
+        }
+      }
+      if (!limitsValid) continue;
+      if (limit.input !== undefined && limit.context !== undefined && limit.input > limit.context) {
+        problems.push(`${base}.limit.input (${limit.input}) must be <= limit.context (${limit.context})`);
+      }
+
+      const window = limit.input && limit.context
+        ? Math.min(limit.input, limit.context)
+        : (limit.input ?? limit.context);
+      if (!(Number.isInteger(window) && window > 0)) continue;
+
+      let bufferTokens;
+      if (bufferValid && buffer !== undefined) {
+        bufferTokens = bufferIsPercent ? Math.round(window * parseFloat(buffer) / 100) : buffer;
+        if (bufferTokens >= window) {
+          problems.push(
+            `compaction.buffer resolves to ${bufferTokens} tokens, which is not below the window ` +
+            `(${window}) of ${base}; opencode ignores it and falls back to window - max(15%, 16,000)`
+          );
+          bufferTokens = undefined;
+        }
+      }
+      const effectiveBuffer = bufferTokens
+        ?? Math.max(Math.floor(window * 0.15), window >= 32000 ? 16000 : 0);
+      const ceiling = window - effectiveBuffer;
+      if (keepValid && keepTokens !== undefined && keepTokens >= ceiling) {
+        problems.push(
+          `compaction.keep.tokens (${keepTokens}) must be less than the trigger ceiling ` +
+          `(${ceiling}) of ${base}`
+        );
+      }
+    }
+  }
+  return problems;
+}
+
 // Repo-level invariants from docs/UPGRADE.md section 4. These are not
 // general-purpose config rules: they encode choices this repo deliberately
 // made (automations off, browser denied, compaction prepay off, a pinned
-// plugin, no patch-API-only experimental keys). They run on every validated
+// plugin, only the allowlisted experimental keys). They run on every validated
 // config so the lint cannot drift from the runtime posture.
 function checkRepoInvariants(parsed) {
   const problems = [];
@@ -580,8 +782,8 @@ function checkRepoInvariants(parsed) {
   for (const key of Object.keys(experimental)) {
     if (!EXPERIMENTAL_KEYS.has(key)) {
       problems.push(
-        `experimental.${key} is not a static config key this repo accepts; ` +
-        'patch-API-only keys are dropped by the loader (e.g. mcp_apps)'
+        `experimental.${key} is not enabled by this repo; only subagent_depth and policies are allowed ` +
+        '(experimental flags such as mcp_apps/env_secrets are valid v2.6.x static keys, this repo keeps a narrower allowlist)'
       );
     }
   }
@@ -602,7 +804,7 @@ function checkRepoInvariants(parsed) {
           && /^(?:[^@\s]+@)?(?:git\+|github:|https?:)/.test(spec)) {
           problems.push(
             `plugin.use allow "${policy.resource}" uses a wildcard for Git/URL plugin ` +
-            `"${spec}"; v2.5.0 requires the exact source`
+            `"${spec}"; plugin.use (v2.5.0+) requires the exact source`
           );
         }
       }
@@ -650,7 +852,11 @@ function validate(filePath) {
       return false;
     }
 
-    const problems = checkModelLayers(parsed);
+    const problems = [
+      ...checkModelLayers(parsed),
+      ...checkNestedKeys(parsed),
+      ...checkLimitsAndCompaction(parsed),
+    ];
     if (problems.length > 0) {
       console.error(`  FAIL: invalid: ${absPath}`);
       for (const problem of problems) console.error(`    ${problem}`);
@@ -1071,6 +1277,25 @@ function lintSkillBudget() {
   return true;
 }
 
+// AGENTS.md is injected into every request of every agent, so its size is a
+// per-turn cost like the skill roster. The budget is measured in code points
+// (BOM stripped, CRLF included) and is a repo convention, not a loader limit.
+// A missing AGENTS.md is reported by lintRepoFiles; this pass only checks the
+// budget when the file exists.
+function lintAgentsBudget() {
+  const agentsMd = path.join(REPO_ROOT, 'opencode', 'AGENTS.md');
+  if (!fs.existsSync(agentsMd)) return true;
+  const text = fs.readFileSync(agentsMd, 'utf-8').replace(/^\uFEFF/, '');
+  const count = [...text].length;
+  if (count > AGENTS_MD_CHAR_CEILING) {
+    console.error(`  FAIL: AGENTS.md char budget ${AGENTS_MD_CHAR_CEILING} exceeded: ${count} code points`);
+    console.error('    AGENTS.md is the always-on global prefix; trim wording or fold rules before adding more');
+    return false;
+  }
+  console.log(`  OK: AGENTS.md ${count} code points (ceiling ${AGENTS_MD_CHAR_CEILING})`);
+  return true;
+}
+
 // The global rules file is discovered from the config directory. If it is
 // missing, the loader falls back to CLAUDE.md (or nothing), so the rules this
 // repo depends on silently disappear. Check existence only; content review is
@@ -1232,6 +1457,9 @@ function main() {
 
   console.log('\nLinting README headings...\n');
   if (!lintReadmeHeadings()) allValid = false;
+
+  console.log('\nLinting AGENTS.md char budget...\n');
+  if (!lintAgentsBudget()) allValid = false;
 
   console.log('\nLinting repo files...\n');
   if (!lintRepoFiles()) allValid = false;

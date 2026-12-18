@@ -4,10 +4,11 @@
 Usage:
     python tile.py <input.png> <output_dir> [--grid 2x2] [--overlap 0.10]
 
-DeepSeek vision downscales each image to ~800x800 pixel budget before
-tokenizing, so small text in a large image becomes unreadable. Slicing into
-an NxN grid of overlapping tiles lets each tile get its own ~800x800 budget,
-effectively multiplying readable resolution. --overlap (fraction of tile
+DeepSeek vision rescales each image to a ~1300x1300-equivalent pixel budget
+(1024 tokens max) before tokenizing, so small text in a large image becomes
+unreadable. Slicing into an NxN grid of overlapping tiles lets each tile get
+its own ~1300x1300-equivalent budget, effectively multiplying readable
+resolution. --overlap (fraction of tile
 size) prevents text straddling a cut line from being truncated. Output files
 are named tile-<row>-<col>.<ext>.
 """

@@ -210,6 +210,11 @@ function applyMutant(fixture, mutant) {
       writeText(file, readText(file) + (mutant.text || ''));
       return;
     }
+    case 'append-pad': {
+      const file = path.join(fixture, mutant.path);
+      writeText(file, readText(file) + 'x'.repeat(mutant.count || 5000));
+      return;
+    }
     default:
       throw new Error(`unknown mutant type: ${mutant.type}`);
   }

@@ -33,8 +33,8 @@
       "trap": 5,
       "kind": "manual",
       "check": "PATH runtime binary",
-      "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\resources\\opencode-cli.exe\" --version",
-      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.5.0. Headless runs must use the latter."
+      "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\" --version",
+      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.6.3. Headless runs must use the latter."
     },
     {
       "trap": 6,
@@ -76,7 +76,7 @@
       "kind": "manual",
       "check": "release pointer",
       "command": "gh release view -R anomalyco/opencode --json tagName -q .tagName",
-      "expected": "v2.5.0. Never infer the version line from /releases/latest; read the release list plus CLI --version."
+      "expected": "v2.6.3. Never infer the version line from /releases/latest; read the release list plus CLI --version."
     },
     {
       "trap": 12,
@@ -103,9 +103,9 @@
     {
       "trap": 15,
       "kind": "manual",
-      "check": "reasoning token billing",
+      "check": "reasoning token cost estimate (not an official billing term)",
       "command": "node scripts/estimate-cost.js",
-      "expected": "$0.0260 for the default scenario; reasoning tokens are billed at the output rate, so a higher tier adds output tokens, not a higher unit price."
+      "expected": "$0.0260 for the default scenario. Reasoning tokens are estimated at the output rate by scripts/estimate-cost.js; DeepSeek's official thinking/pricing pages list only input/output/cache tiers and no separate reasoning_effort billing. A higher tier adds reasoning tokens, not a higher unit price."
     },
     {
       "trap": 16,
@@ -181,7 +181,7 @@
       "trap": 26,
       "kind": "manual",
       "check": "model resolution chain",
-      "command": "$docs = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli debug agents; rg -n \"lastModel|select\\(\" \"$docs\\packages\\core\\src\\session\\runner\\model.ts\"",
+      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\"; $docs = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli debug agents; rg -n \"lastModel|select\\(\" \"$docs\\packages\\core\\src\\session\\runner\\model.ts\"",
       "expected": "Resolution order: session.model -> agent.model -> SessionStore.lastModel -> global fallback. The default orchestrator path is unchanged."
     },
     {
@@ -208,9 +208,16 @@
     {
       "trap": 30,
       "kind": "auto",
-      "check": "checkRepoInvariants: patch-only experimental key",
-      "expect": "experimental.mcp_apps is not a static config key",
+      "check": "checkRepoInvariants: experimental key allowlist",
+      "expect": "experimental.mcp_apps is not enabled by this repo",
       "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["experimental", "mcp_apps"], "value": true }
+    },
+    {
+      "trap": 31,
+      "kind": "manual",
+      "check": "plugin load evidence (plugin list merges server inventory with tui-entry config items)",
+      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\"; & $cli plugin list; (& $cli debug config | Out-String) -match 'superpowers@git\\+https://github\\.com/obra/superpowers\\.git#v7\\.1\\.0'; Get-ChildItem \"$env:USERPROFILE\\.cache\\opencode\\npm\" -Recurse -Filter package.json | Where-Object FullName -match 'node_modules\\\\superpowers\\\\package\\.json$' | ForEach-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).version }; Select-String \"$env:USERPROFILE\\.local\\share\\opencode\\log\\opencode.log\" -Pattern 'loading plugin.*#v7\\.1\\.0|failed to load plugin|disabled plugin' | Select-Object -Last 5",
+      "expected": "plugin list shows superpowers 522986d superpowers@git+https://github.com/obra/superpowers.git#v7.1.0 (VERSION is the short commit of the tag; SOURCE is the pinned spec). It merges the server-activated plugin inventory with config items that carry a tui entry (Host.resolve(installed).tui); the superpowers package has no exports/./tui entry, so it appears only through the server inventory once async activation finishes. Right after reload the list can be empty or partial (v2.4.x plugin.list; retry later or wait for *.updated): No plugins found at that moment does not mean the plugin is not loaded. If it stays empty, three evidence layers decide: debug config's plugins field still contains superpowers@git+https://github.com/obra/superpowers.git#v7.1.0; cached node_modules\\superpowers\\package.json version is 7.1.0; the latest opencode.log loading plugin line is #v7.1.0 with no failed to load plugin or disabled plugin."
     }
   ],
   "extraChecks": [
@@ -303,6 +310,108 @@
       "check": "checkRepoInvariants: browser deny is last-match-wins",
       "expect": "permissions must end with deny browser",
       "mutant": { "type": "json-push", "path": "opencode/opencode.jsonc", "at": ["permissions"], "value": { "action": "browser", "resource": "*", "effect": "allow" } }
+    },
+    {
+      "id": "E16",
+      "check": "checkNestedKeys: compaction key whitelist",
+      "expect": "compaction has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "made_up"], "value": true }
+    },
+    {
+      "id": "E17",
+      "check": "checkNestedKeys: compaction.keep key whitelist",
+      "expect": "compaction.keep has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "keep", "window"], "value": 100 }
+    },
+    {
+      "id": "E18",
+      "check": "checkNestedKeys: tool_output key whitelist",
+      "expect": "tool_output has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["tool_output", "max_chars"], "value": 100 }
+    },
+    {
+      "id": "E19",
+      "check": "checkNestedKeys: media key whitelist",
+      "expect": "media has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["media", "audio"], "value": {} }
+    },
+    {
+      "id": "E20",
+      "check": "checkNestedKeys: media.image key whitelist",
+      "expect": "media.image has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["media", "image", "quality"], "value": 80 }
+    },
+    {
+      "id": "E21",
+      "check": "checkNestedKeys: variant key whitelist",
+      "expect": "variants[0] has unknown key(s)",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "variants", 0, "made_up"], "value": true }
+    },
+    {
+      "id": "E22",
+      "check": "checkLimitsAndCompaction: positive limit",
+      "expect": "limit.output must be a positive integer",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "limit", "output"], "value": 0 }
+    },
+    {
+      "id": "E23",
+      "check": "checkLimitsAndCompaction: input <= context",
+      "expect": "must be <= limit.context",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "limit", "input"], "value": 1200000 }
+    },
+    {
+      "id": "E24",
+      "check": "checkLimitsAndCompaction: buffer format",
+      "expect": "compaction.buffer must be",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "buffer"], "value": "0%" }
+    },
+    {
+      "id": "E25",
+      "check": "checkLimitsAndCompaction: buffer below window",
+      "expect": "compaction.buffer resolves to",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "buffer"], "value": 616000 }
+    },
+    {
+      "id": "E26",
+      "check": "checkLimitsAndCompaction: keep.tokens sign",
+      "expect": "compaction.keep.tokens must be a non-negative integer",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "keep", "tokens"], "value": -1 }
+    },
+    {
+      "id": "E27",
+      "check": "checkLimitsAndCompaction: keep.tokens below ceiling",
+      "expect": "compaction.keep.tokens (550464) must be less than",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "keep", "tokens"], "value": 550464 }
+    },
+    {
+      "id": "E28",
+      "check": "checkModelLayers: base effort with thinking off",
+      "expect": "base tier disables thinking",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "settings"], "value": { "reasoningEffort": "high" } }
+    },
+    {
+      "id": "E29",
+      "check": "checkModelLayers: base effort values",
+      "expect": "expected one of low/high/max",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "settings"], "value": { "reasoningEffort": "ultra" } }
+    },
+    {
+      "id": "E30",
+      "check": "lintAgentsBudget: AGENTS.md code point budget",
+      "expect": "AGENTS.md char budget",
+      "mutant": { "type": "append-pad", "path": "opencode/AGENTS.md", "count": 5000 }
+    },
+    {
+      "id": "E31",
+      "check": "checkNestedKeys: limit key whitelist",
+      "expect": "deepseek-flash.limit has unknown key(s) madeUp",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["providers", "deepseek", "models", "deepseek-flash", "limit", "madeUp"], "value": 1 }
+    },
+    {
+      "id": "E32",
+      "check": "checkNestedKeys: compaction.keep must be an object",
+      "expect": "compaction.keep must be an object",
+      "mutant": { "type": "json-set", "path": "opencode/opencode.jsonc", "at": ["compaction", "keep"], "value": "x" }
     }
   ]
 }

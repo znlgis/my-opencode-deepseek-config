@@ -7,9 +7,11 @@ Usage:
 DeepSeek vision does not accept PDF input, so pages must be rasterized first.
 --zoom scales render resolution (1.0 = ~72dpi; 2.0 = ~144dpi). Default renders
 all pages. --pages accepts comma/range syntax like "1-3,5". Output files are
-named page-<n>.png (1-based). Rendered pages larger than ~2000px on the long
-edge should be tiled with tile.py before sending to the model.
+named page-<n>.png (1-based). DeepSeek vision rescales each image to a
+~1300x1300-equivalent budget (1024 tokens max), so rendered pages with a long
+edge above ~1300px should be tiled with tile.py before sending to the model.
 """
+
 import argparse
 import os
 import re
