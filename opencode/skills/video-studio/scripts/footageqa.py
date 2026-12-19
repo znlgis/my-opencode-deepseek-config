@@ -530,7 +530,15 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
             continue
         checked += 1
         if box is None:
-            continue                    # 可见区未知（probe 里没有宽高）：交给下面的 skipped 分支
+            # 可见区未知时仍要先校验声明本身能否解析：坏框（如 x 非数字）不能因跳过几何判定
+            # 而被 skipped 掩盖；交给下面的 bad_decl → fail 分支。
+            x, y, w, h = (band.get("x", 0), band.get("y", 0), band.get("w", 0), band.get("h", 0))
+            try:
+                if w <= 0 or h <= 0 or min(float(x), float(y), float(w), float(h)) < 0:
+                    bad_decl.append(sid)
+            except (TypeError, ValueError):
+                bad_decl.append(sid)
+            continue
         rec = _overlaps(box, band, "watermark")
         if rec is None:
             bad_decl.append(sid)        # 声明区间非法（w/h<=0 / 非数字）
@@ -543,11 +551,8 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
     if problems:
         return dict(gate="F3", status="fail", detail="；".join(problems[:3]),
                     values={"problems": problems, "visible_box": last_box})
-    if last_box is None:
-        return dict(gate="F3", status="skipped",
-                    detail="可见区未知（没有 treatment.crop，work/sources.json 里也没有源显示宽高）："
-                           "判定不了水印是否被裁掉。先跑 --stage probe，或补 treatment.crop",
-                    values={"visible_box": None})
+    # 声明本身非法/自相矛盾与可见区是否能算无关：先判 fail（与 F2 同序）。放在 last_box is None
+    # 之后会被 skipped 掩盖，坏声明悄悄放行。
     if bad_decl:
         return dict(gate="F3", status="fail",
                     detail="这些源的 watermark 声明无法用于几何判定：%s"
@@ -559,6 +564,11 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
                     detail="这些源同时声明了 clean.watermark=true 与 watermark 框（%s）："
                            "契约自相矛盾，挑一个信都是假绿" % "、".join(contradict[:4]),
                     values={"contradiction": contradict, "visible_box": last_box})
+    if last_box is None:
+        return dict(gate="F3", status="skipped",
+                    detail="可见区未知（没有 treatment.crop，work/sources.json 里也没有源显示宽高）："
+                           "判定不了水印是否被裁掉。先跑 --stage probe，或补 treatment.crop",
+                    values={"visible_box": None})
     if not checked and not clean_ok:
         return dict(gate="F3", status="skipped",
                     detail="没有源声明 watermark（水印框），也没有源声明 clean.watermark=true；"
@@ -730,6 +740,10 @@ def f6_voice_dominance(foot, work, out, tl, edl, ctx):
                     detail="没有足够的旁白/间隙窗口（旁白首尾相接）", values={})
     v = _rms(np.concatenate(chans))
     g = _rms(np.concatenate(gaps))
+    if v <= 1e-6:
+        # 间隙静音只看分母不够：旁白与间隙全零时 g<=0 会把整轨静音误判成"背景没盖旁白"。
+        return dict(gate="F6", status="fail", detail="旁白轨几乎全静音（voice_rms≈0）：没有可听旁白，谈不上旁白主导",
+                    values={"voice_rms": round(v, 6), "gap_rms": round(g, 5)})
     if g <= 0:
         return dict(gate="F6", status="pass", detail="间隙区静音（背景没有盖旁白）",
                     values={"voice_rms": round(v, 5), "gap_rms": 0.0})
@@ -1182,7 +1196,11 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
     # 深检的 ok=False 也要进 strict：深检"跑了但有 error"和"没跑"是两件事，
     # 以前只把结论打到 stderr，--strict-qa 对深检完全不设防（闪烁/空窗能随成片交付）。
     deep_bad = isinstance(deep, dict) and not deep.get("ok", True)
-    if strict and (n_fail or n_skip or deep_bad):
+    # 通用质检（filmkit.qa_report）的 errors：错尺寸/错帧率/响度超限等不是 F1..F9 的附加信息，
+    # 以前只抄进报告，--strict-qa 完全不看它们，坏成片照样返回 0。qa_report 自身抛错同理。
+    general_errors = [str(x) for x in (extra.get("errors") or [])]
+    qa_report_error = str(extra.get("qa_report_error") or "").strip()
+    if strict and (n_fail or n_skip or deep_bad or general_errors or qa_report_error):
         parts = []
         if n_fail:
             parts.append("fail %d 项" % n_fail)
@@ -1191,6 +1209,10 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
         if deep_bad:
             parts.append("帧级深检未通过（%s）"
                          % (deep.get("error") or deep.get("summary") or "ok=False")[:120])
-        raise SystemExit("素材线门禁 %s（--strict-qa：skipped 与深检失败也算失败）"
+        if general_errors:
+            parts.append("通用质检 error %d 项（%s）" % (len(general_errors), "；".join(general_errors[:3])[:160]))
+        if qa_report_error:
+            parts.append("通用质检执行失败（%s）" % qa_report_error[:120])
+        raise SystemExit("素材线门禁 %s（--strict-qa：skipped、深检与通用质检失败也算失败）"
                          % " / ".join(parts))
     return payload

@@ -54,6 +54,7 @@ RENDER_ARG_ALLOW = frozenset((
     "--strict-stale", "--allow-stale", "--no-gate", "--require-proposal",
     "--llm-routing", "--llm-cache-min", "--llm-output-budget", "--no-cost",
     "--qa-quick", "--no-asr", "--vmaf", "--no-preflight", "--deterministic", "--run-id",
+    "--platform",
     # 选择性重渲（v3.8.1）：段号 1-based + 只渲过时段。两个都必须进白名单——
     # 批量/一条命令路径下父进程解析完就丢，用户写 --render-arg=--segments 3 会被静默忽略，
     # 于是"我只动了第 3 段"变成整片重渲（这正是白名单存在的原因）。
@@ -316,12 +317,51 @@ def _has(path):
     return os.path.exists(path)
 
 
+def _side_line_cmds(mode, work, film, out):
+    """素材线 / 混合线的下一步命令（单一真源，next 与 auto 共用）。
+
+    - footage：footage.py 一条龙（契约 footage.json，不需要 film.json）；
+    - hybrid 形态 3（默认）：footage.py 出底片 → 写 overlay.json → compose.py 叠层；
+    - hybrid 形态 1（显式 --hybrid-form 1）：hybrid.py 按段拼接（需要 film.json）。
+    不把 hybrid 一律指到 hybrid.py：intake 默认形态 3 走的是 compose，用户照着命令跑会进错形态。
+    """
+    base = "python <SKILL_DIR>/scripts/"
+    footage = (base + "footage.py --footage footage.json --work %s --out %s --stage all"
+               % (work, out))
+    if mode == "footage":
+        return [footage]
+    form = _hybrid_form(work)
+    if form == 1:
+        return [base + "hybrid.py --footage footage.json --script %s --work %s --out %s --stage all"
+                % (film, work, out)]
+    return [footage,
+            base + "compose.py --footage footage.json --overlay overlay.json --work %s --out %s --stage all"
+            % (work, out)]
+
+
+def _hybrid_form(work):
+    """intake.json 里形态（hybridForm，3 默认 / 1 按段拼接）；读不到按默认 3。"""
+    d = _json(os.path.join(str(work), "intake.json")) or {}
+    try:
+        form = int(d.get("hybridForm") or 3) if isinstance(d, dict) else 3
+    except (TypeError, ValueError):
+        form = 3
+    return 1 if form == 1 else 3
+
+
 def _state(film="film.json", work="work", out=""):
     """给 next/fix 用的一行判定：返回 dict(step, why, cmd, detail)。"""
-    if not _has(film):
-        return dict(step="script", why="没有 %s（工程里唯一需要手写的文件）" % film,
-                    cmd='python <SKILL_DIR>/scripts/make.py new --title "一句话说清这条片子"',
-                    detail="骨架生成后，把 lines[].text（口语旁白）/ sub（字幕）/ kind 填成真内容")
+    # 问诊定稿为 footage/hybrid 后，工程根本不需要 film.json（形态 1 的混合线除外，但同样先
+    # 走本分支给对命令）：必须在"没有 film.json -> 先写剧本"之前分流，否则素材线用户会被
+    # 要求新建一份零素材线的 film.json，next 永远停在 script、auto 也进不了问诊/素材线。
+    _mode = _intake_mode(work)
+    if _mode in ("footage", "hybrid") and _intake_state(work)[0] == "finalized":
+        _cmds = _side_line_cmds(_mode, work, film, out)
+        return dict(step=_mode,
+                    why="问诊已定稿：走%s（不走零素材线的 propose/render）"
+                        % ("素材剪辑线" if _mode == "footage" else "混合线形态 %d" % _hybrid_form(work)),
+                    cmd="\n".join(_cmds),
+                    detail="素材线契约见 references/footage.md；混合线见 references/hybrid-overlay.md")
     film_data = _json(film)
     if not isinstance(film_data, dict) or not (film_data.get("lines") or []):
         return dict(step="script", why="%s 读不出或没有 lines" % film,
@@ -377,6 +417,33 @@ def _state(film="film.json", work="work", out=""):
         return dict(step="repair", why="成片与 QC 报告都在，但 work/ 里缺 timeline.json（review/签核要用）",
                     cmd="python <SKILL_DIR>/scripts/render.py --stage tts,layout",
                     detail="重建 timeline 后再跑 make.py verify --review；不想重渲画面就别动 out/")
+    # 结构化审片回执：只有存在闭环文件时才启用，不影响没有 REVIEW/SCORE/LOOP 的旧工程。
+    # 闭环未通过（或过期）优先于人工签核；next 只读，不代评审填写或修改台账。
+    rvdir = os.path.join(work, "review")
+    if any(os.path.isfile(os.path.join(rvdir, n)) for n in ("REVIEW.json", "SCORE.json", "LOOP.json")):
+        try:
+            import reviewloop as _RL
+            rv = _RL.status(work=work, film=film, out=out_path)
+            rv_state = str(rv.get("state") or "")
+            if rv_state in ("scored-fail", "stale"):
+                nxt = rv.get("next") or {}
+                cmd = str(nxt.get("command") or "").replace("skills/video-studio/scripts/", "<SKILL_DIR>/scripts/")
+                return dict(step="review-fix", why="审片回执闭环未通过（%s）：%s" % (rv_state, rv.get("message") or ""),
+                            cmd=cmd or "python <SKILL_DIR>/scripts/reviewloop.py prepare --work %s --json" % work,
+                            detail="先处理 SCORE.json 的 codes/errors/ledger 阻断项；修后重出评审包并 prepare 下一轮。审片未过不能凭人工签核绕过；detail=%s" % (rv.get("codes") or [])[:6],
+                            review=rv)
+            if rv_state == "template":
+                return dict(step="review", why="评审回执模板已发放、尚未完成独立评审与复算：%s" % (rv.get("message") or ""),
+                            cmd="派独立评审者填好 work/review/REVIEW.json 后运行：python <SKILL_DIR>/scripts/reviewloop.py score --work %s --json" % work,
+                            detail="保留模板的 loop 绑定块；没有视觉证据就不能给 visual 打分。回执未复算通过前不要签核。",
+                            review=rv)
+            if rv_state == "no-receipt":
+                return dict(step="review", why="已有评审包但未发放结构化回执模板：%s" % (rv.get("message") or ""),
+                            cmd="python <SKILL_DIR>/scripts/reviewloop.py prepare --work %s --json" % work,
+                            detail="prepare 会刷新证据包并发放绑定当前材料的 REVIEW.json；之后交独立评审者填写并 score。",
+                            review=rv)
+        except Exception as _e:                              # noqa: BLE001
+            pass
     n_sign, gates = _signoff_summary(work)
     if n_sign >= len(gates):
         return dict(step="done", why="成片、QC 报告与 %d 道人工签核都齐了" % n_sign,
@@ -428,6 +495,9 @@ def _intake_mode(work):
 # ---------------------------------------------------------------- 子命令
 def cmd_next(a):
     info = _state(a.script, a.work, a.out)
+    plat = _platform_next_info(a.script, a.work)
+    if plat is not None:
+        info = dict(info, platform=plat)
     if a.json:
         print(json.dumps(info, ensure_ascii=False))
         return 0
@@ -435,6 +505,8 @@ def cmd_next(a):
     print("  " + info["cmd"])
     if info.get("detail"):
         print("  " + info["detail"])
+    if plat is not None:
+        print("  " + _platform_next_line(plat))
     return 0
 
 
@@ -517,6 +589,43 @@ def _gate_summary(text, work="work", out=""):
     elif len(skips) < want:
         skips.append("另有 %d 项未逐条列出（见 QC-REPORT.md）" % (want - len(skips)))
     return counts, fails, skips
+
+
+def _platform_next_info(film="film.json", work="work"):
+    """make next 的平台摘要：只读 film.json 与 work/intake.json（不跑 check_delivery）。"""
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import platformcheck as PLT
+        data = _json(film)
+        film_data = data if isinstance(data, dict) else {}
+        resolved = PLT.resolve_platform(film=film_data, intake=PLT.load_intake(work))
+    except Exception:                                   # noqa: BLE001
+        return None
+    out = {"id": resolved.get("id"), "origin": resolved.get("origin"),
+           "inferred": bool(resolved.get("inferred")),
+           "declared": bool(resolved.get("declared"))}
+    if resolved.get("id"):
+        try:
+            spec = PLT.P.spec_for(resolved["id"])
+            out["name"] = spec.get("name")
+            out["spec_source"] = spec.get("source")
+        except Exception:                               # noqa: BLE001
+            pass
+    return out
+
+
+def _platform_next_line(plat):
+    if not plat or not plat.get("id"):
+        return "平台：未指定（G17 记 n/a / skipped，不等于通过；要查就加 --platform 或写 film.json 的 platform）"
+    bits = "%s（%s）" % (plat.get("name") or plat["id"], plat["id"])
+    if plat.get("inferred"):
+        bits += " · 来自 intake 推断（未显式确认）"
+    elif plat.get("origin") == "film":
+        bits += " · film.json 声明"
+    if plat.get("spec_source"):
+        bits += " · 规格来源 %s" % plat["spec_source"]
+    return "平台：%s（交付时 --stage qa 执行 G17）" % bits
 
 
 def _note(a, msg):
@@ -640,7 +749,7 @@ def _ensure_intake(a, brief):
     rc, tail, out = _run("intake.py", ["--work", a.work, "--finalize"], "intake-finalize", work=a.work)
     if rc == 2:
         # 还缺必答题：把缺的题名点出来（这是"要用户回答"，不是错误）
-        m = re.search(r"还没答完（\\d+）：([^\\n]+)", out)
+        m = re.search(r"还没答完（\d+）：([^\n]+)", out)
         _missing_hint = m.group(1) if m else "见日志"
         _next = ('python <SKILL_DIR>/scripts/make.py auto --brief "<一句话>" '
                  '--set topic:<答案> [--set duration:30s ...]')
@@ -699,9 +808,32 @@ def _proposal_candidates(work):
     return ids
 
 
+def _confirmed_candidate(work):
+    """已确认方案当前记录的候选 id（proposal.json.chosen）；读不到返回空串。"""
+    d = _json(os.path.join(str(work), "proposal.json"))
+    if isinstance(d, dict) and d.get("chosen"):
+        return str(d.get("chosen"))
+    return ""
+
+
 def _ensure_proposal(a, brief):
     pst, pdetail = _proposal_state(a.work)
     if pst == "confirmed":
+        chosen = _confirmed_candidate(a.work)
+        # 已确认 A 后再传 --candidate B：不能静默当作已确认（那会拿 A 出片、用户以为选了 B）。
+        # 换候选要走 propose.py --confirm --candidate <id>（会重新冻结 design.json）；这里明确停 2。
+        if a.candidate and chosen and str(a.candidate).strip() != chosen:
+            why = ("已确认的候选是 %s（%s）；传入的 --candidate %s 与之不同 —— 不会静默切换。"
+                   "要换候选请重跑 propose.py --work %s --script %s --confirm --candidate %s"
+                   % (chosen, pdetail, a.candidate, a.work, a.script, a.candidate))
+            if a.json:
+                print(json.dumps(dict(ok=False, need="confirm", why=why, chosen=chosen,
+                                      requested=str(a.candidate),
+                                      cmd="python <SKILL_DIR>/scripts/propose.py --work %s --script %s --confirm --candidate %s"
+                                          % (a.work, a.script, a.candidate)), ensure_ascii=False))
+            else:
+                print("[propose] " + why)
+            return 2
         return 0
     if pst in ("draft", "broken"):
         if not a.candidate:
@@ -760,17 +892,15 @@ def _forward_side_line(a, work, film, out):
     mode = _intake_mode(work)
     if mode not in ("footage", "hybrid") or _intake_state(work)[0] != "finalized":
         return False
-    tool = "footage.py" if mode == "footage" else "hybrid.py"
-    cmd = ("python <SKILL_DIR>/scripts/%s --work %s " % (tool, work)
-           + ("--footage footage.json " if mode == "footage" else "--script " + film + " ")
-           + "--out " + out + " --stage all")
+    cmd = "\n".join(_side_line_cmds(mode, work, film, out))
     msg = dict(ok=False, need=mode, why="问诊选的产线是 %s，不是零素材线" % mode,
-               cmd=cmd, detail="素材线契约见 references/footage.md 与 references/hybrid-overlay.md")
+               cmd=cmd, detail="素材线契约见 references/footage.md；混合线形态 3 走 compose.py、形态 1 才走 hybrid.py（references/hybrid-overlay.md）")
     if a.json:
         print(json.dumps(msg, ensure_ascii=False))
     else:
         print("[make] 问诊选的产线是 %s —— 这条线不走 propose/render：" % mode)
-        print("  " + cmd)
+        for _line in cmd.splitlines():
+            print("  " + _line)
         print("  " + msg["detail"])
     return True
 
@@ -781,7 +911,26 @@ def cmd_auto(a):
                          " VMAF/ASR，只能选一个（默认就是快速档，不需要 --qa-quick）")
     film, work, out = _paths(a)
     info = _state(film, work, out)
+    if info["step"] in ("footage", "hybrid"):
+        # 已定稿为侧线：不要求 film.json，直接给对应脚本命令（footage.py / compose.py / hybrid.py）。
+        if _forward_side_line(a, work, film, out):
+            return 2
     if info["step"] == "script":
+        # --json-questions 只问诊、不写剧本：还没 film.json 时也必须先把 8 道题交出来，
+        # 不能因为"缺剧本"就只回一句先写 film.json（调用方就拿不到题目去问用户）。
+        if getattr(a, "json_questions", False) and not (a.sets or a.brief):
+            rc, _ = _ensure_intake(a, "")
+            return rc or 2
+        # 没有 film.json 但给了问诊输入：先把问诊答完并定稿——产线可能因此变成 footage/hybrid
+        # （不需要 film.json）；只有定稿为 draw 才继续要求先写剧本。
+        if not _has(film) and (a.sets or a.brief) and _intake_state(work)[0] != "finalized":
+            rc, _ = _ensure_intake(a, a.brief or "")
+            if rc:
+                return rc
+            info = _state(film, work, out)
+            if info["step"] in ("footage", "hybrid"):
+                if _forward_side_line(a, work, film, out):
+                    return 2
         if a.json:
             print(json.dumps(dict(ok=False, need="script", why=info["why"], cmd=info["cmd"]),
                              ensure_ascii=False))
@@ -838,6 +987,8 @@ def cmd_auto(a):
     # 并行度：单进程渲一万帧是每改一句话都要等的那笔开销，把它接出来（render.py 本来就有）。
     if int(getattr(a, "jobs", 0) or 0) > 0:
         args += ["--jobs", str(int(a.jobs))]
+    if getattr(a, "platform", ""):
+        args += ["--platform", str(a.platform)]
     # 透传放在**最后**：argparse 后出现的值覆盖前面的，所以用户手写的 --render-arg
     # 能盖掉上面的默认档（例如 --render-arg=--vmaf=sample 做半量 VMAF 试跑）。
     # 编排参数（--script/--work/--out/--stage/--layout）不在白名单里，盖不掉。
@@ -917,6 +1068,8 @@ def cmd_verify(a):
         args.append("--qa-quick")
     if int(getattr(a, "jobs", 0) or 0) > 0:
         args += ["--jobs", str(int(a.jobs))]
+    if getattr(a, "platform", ""):
+        args += ["--platform", str(a.platform)]
     # 透传最后追加（同上：用户显式给的覆盖默认档）。
     args += _render_extra(a)
     rc, tail, text = _run("render.py", args, "qa", tail=30, work=work)
@@ -935,6 +1088,8 @@ def cmd_verify(a):
         print("  日志：work/logs/qa.log")
         return 1
     print("  报告：%s" % os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md"))
+    for _ln in _qc_platform_lines(out):
+        print("  " + _ln)
     return 0
 
 
@@ -976,12 +1131,33 @@ def cmd_report(a):
     keep = []
     for ln in txt.splitlines():
         s = ln.strip()
-        if s.startswith("| 门禁合计") or s.startswith("| 内容指纹") or s.startswith("| 引擎"):
+        if (s.startswith("| 门禁合计") or s.startswith("| 内容指纹") or s.startswith("| 引擎")
+                or s.startswith("| 目标平台") or s.startswith("| 平台结论")
+                or s.startswith("| 平台缺口") or s.startswith("| `G17`")):
             keep.append(s.replace("**", ""))
     print("交付摘要（照抄 out/QC-REPORT.md，不要自己编数字）：")
-    for k in keep[:14]:
+    for k in keep[:18]:
         print("  " + k)
     return 0
+
+
+def _qc_platform_lines(out, max_lines=4):
+    """从 QC-REPORT.md 里摘平台交付规格的关键行（只读；报告缺失返回空）。"""
+    qc = os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md")
+    try:
+        with open(qc, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    keys = ("| 目标平台", "| 平台来源", "| 规格来源", "| 平台结论", "| 平台缺口")
+    rows = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith(keys):
+            rows.append(s.replace("**", ""))
+        if len(rows) >= max_lines:
+            break
+    return rows
 
 
 def main(argv=None):
@@ -1007,6 +1183,8 @@ def main(argv=None):
                                  "先过 make.py 顶部的白名单；拼错直接报错并列允许列表")
         parser.add_argument("--jobs", type=int, default=0,
                             help="渲染并行度（0=自动，传 render.py --jobs）")
+        parser.add_argument("--platform", default="",
+                            help="显式目标平台 id/别名（G17；缺省读 film.json.platform / work/intake.json 推断）")
         parser.add_argument("--qa-quick", action="store_true", dest="qa_quick",
                             help="快速档：G11 VMAF / G12 ASR 记 skipped（交付前别用）")
 

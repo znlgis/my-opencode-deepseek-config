@@ -314,7 +314,7 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 | `spec-workflow` | 轻量规约驱动变更：proposal → delta specs → tasks → update 三问决策树 → verify → archive |
 | `verify-with-docs` | 编码前核对 API 文档，检索优先，防幻觉 |
 | `vision-prep` | 大图/PDF 送入视觉模型前的预处理：大图切块、PDF 栅格化，规避 DeepSeek 视觉约 1300×1300 等效自动降采样（每图上限 1024 tokens）损失 |
-| `video-studio` | 用代码生成中文视频：有素材就按文案剪（`footage.py`，F1–F9 + 许可治理），没素材才逐帧画（`render.py`）；混合用 `compose.py`（形态 3，默认）或 `hybrid.py`（形态 1，显式）。共用问诊 → 提案 → 设计冻结 → TTS 实测排轴 → 采样级混音 → Tier 0 静态预检 + 全量门禁 + 独立终检；`make.py` 低 token 主路径、G16 成本门禁、`seal.py` 交付冻结；脚本自包含（ffmpeg + numpy/Pillow/edge-tts） |
+| `video-studio` | 用代码生成中文视频：有素材就按文案剪（`footage.py`，F1–F9 + 许可治理），没素材才逐帧画（`render.py`）；混合用 `compose.py`（形态 3，默认）或 `hybrid.py`（形态 1，显式）。共用问诊 → 提案 → 设计冻结 → TTS 实测排轴 → 采样级混音 → Tier 0 静态预检 + 全量门禁 + 独立终检（含审片回执闭环 `reviewloop.py` / 只读证据包 `evidencepack.py`、平台交付规格 G17 `platformcheck.py`）；`make.py` 低 token 主路径、G16 成本门禁、`seal.py` 交付冻结、受控修改实验 `changekit.py`；脚本自包含（ffmpeg + numpy/Pillow/edge-tts） |
 | `grilling` | 需求对齐访谈：一次一问、多选优先，歧义收敛后再动手；并含「消息完全没听懂 → 一句话重述确认」与「领域术语模糊 → 协同 `domain-modeling` 锐化」两条分支（已合并原 `wait-what`/`grill-with-docs`） |
 | `writing-for-agents` | 写给 agent 看的文档（skill/AGENTS.md/指针文档）的写作杠杆 |
 | `to-tickets` | 把 spec/plan 拆解为可追踪的 GitHub issue（每单一个可独立完成+验收的单元，带验收标准） |
@@ -323,7 +323,7 @@ OpenCode 通过原生 `skill` 工具按需暴露技能——Agent 只在需要�
 | `codebase-design` | 架构词汇表：module/interface/depth/seam/adapter/leverage/locality，删除测试、深度测试，评估模块边界是否合理 |
 | `domain-modeling` | 主动领域建模：维护 CONTEXT.md 术语表（仅词汇，不含实现细节），会话中挑战/锐化模糊术语，仅在必要时提议 ADR；含重复解释触发——同一概念被反复解释时落一条术语 |
 
-> **`video-studio` 的前置条件**：ffmpeg（PATH 或 `FILMKIT_FFMPEG`）、缺依赖时 `pip install -r opencode/skills/video-studio/requirements.txt`（必需：numpy / Pillow / edge-tts；强烈建议：opencv-python-headless；可选：scipy、playwright；本机已装齐，Pillow 13 实测通过），旁白合成需要联网（素材本身可全本地）。脚本留在技能目录直接执行：零素材线只需要一个 `film.json`，素材线只需要一个 `footage.json`。上游为 [dsh-video-studio-skill](https://github.com/znlgis/dsh-video-studio-skill) **3.9.3**（MIT），差异与重新 vendor 步骤见 `opencode/skills/video-studio/VENDOR.md`。
+> **`video-studio` 的前置条件**：ffmpeg（PATH 或 `FILMKIT_FFMPEG`）、缺依赖时 `pip install -r opencode/skills/video-studio/requirements.txt`（必需：numpy / Pillow / edge-tts；强烈建议：opencv-python-headless；可选：scipy、playwright；本机已装齐，Pillow 13 实测通过），旁白合成需要联网（素材本身可全本地）。脚本留在技能目录直接执行：零素材线只需要一个 `film.json`，素材线只需要一个 `footage.json`。上游为 [dsh-video-studio-skill](https://github.com/znlgis/dsh-video-studio-skill) **4.1.0**（MIT），差异与重新 vendor 步骤见 `opencode/skills/video-studio/VENDOR.md`。
 
 > **`office-docs` / `vision-prep` 前置条件**：`office-docs` 需要 `python-docx` / `openpyxl`；`vision-prep` 需要 PyMuPDF / Pillow（本机已装）。两者都不引入 npm 依赖。
 

@@ -388,11 +388,13 @@ SCRIPT_SPEC = {
             # map / default 是设备 -> edge voice id 的映射表，内容自由：
             "map": {"t": "dict", "open": "dict"},
             "default": {"t": "str"},
-            "auto": {"t": "bool"},
-            "jitter": {"t": "num", "min": 0.0},
-            "max_distinct": {"t": "int", "min": 1, "max": 8},
-            "rate_range": {"t": "list", "len": 2},
-            "cps_band": {"t": "list", "len": 2},
+            # 顶层 voice 的策略字段目前没有消费者：voice_plan 只读 style_plan.voice.policy
+            # （design.audio.voice.*）。标 inert 让「写了不生效」在预检时可见，类型/长度仍照查。
+            "auto": {"t": "bool", "inert": "顶层 voice.auto 不生效；语气策略来自 design.audio.voice（用 propose.py 提案确认）"},
+            "jitter": {"t": "num", "min": 0.0, "inert": "顶层 voice.jitter 不生效；请改 work/design.json 的 audio.voice.jitter（或重新提案）"},
+            "max_distinct": {"t": "int", "min": 1, "max": 8, "inert": "顶层 voice.max_distinct 不生效；请改 work/design.json 的 audio.voice.max_distinct"},
+            "rate_range": {"t": "list", "len": 2, "inert": "顶层 voice.rate_range 不生效；voice_plan 目前不接收该策略"},
+            "cps_band": {"t": "list", "len": 2, "inert": "顶层 voice.cps_band 不生效；voice_plan 目前不消费该字段"},
         }},
         "rate": {"t": "str", "pattern": RATE_RE, "example": "+6%"},
         "pitch": {"t": "str", "pattern": PITCH_RE, "example": "+0Hz"},
@@ -475,6 +477,9 @@ SCRIPT_SPEC = {
             "out_width": {"t": "int", "min": 2},
             "out_height": {"t": "int", "min": 2},
             "fps": {"t": "int", "min": 1, "max": 120}}},
+        # 目标投放平台（可选）：platformcheck.py 的 G17 据此读取；空串/不写 = 未指定（n/a，不套 generic）。
+        # 合法 id/别名由 check_cross 调 platforms.py 判定（单一真源），这里只声明类型。
+        "platform": {"t": ("str", "null")},
         # 合成参数（可选）：true_peak_db 覆盖 mux 的 loudnorm 真峰目标（默认 -1.5 dBTP）
         "mux": {"t": "dict", "props": {
             "true_peak_db": {"t": "num", "max": -0.1}}},
@@ -886,6 +891,20 @@ def check_cross(script, script_path, rep, ctx):
                      "video_partial")
 
     # ---- sfx.cues[].at 引用的场景 id 必须在 lines 里 ----
+    # ---- platform：只接受 platforms.py 认识的 id/别名；空串/None 等价于未指定（不回落 generic） ----
+    _plat = script.get("platform")
+    if isinstance(_plat, str) and _plat.strip():
+        try:
+            import platforms as _P
+        except Exception:                               # noqa: BLE001
+            rep.warn("platform", "找不到 platforms.py：platform 字段的 id 合法性未校验",
+                     "platform_partial")
+        else:
+            try:
+                _P.canonical_id(_plat)
+            except ValueError as e:
+                rep.err("platform", "%s" % e, "bad_platform")
+
     sfx = script.get("sfx") if isinstance(script.get("sfx"), dict) else {}
     cues = sfx.get("cues") if isinstance(sfx.get("cues"), list) else []
     for i, cue in enumerate(cues):

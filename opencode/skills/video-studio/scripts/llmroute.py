@@ -51,11 +51,14 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
 
 SCHEMA = 1
+# costGate 数值只收十进制数字或十进制字符串（与 JS COST_NUMBER_RE 对齐：拒绝 nan/inf/1e3/true）。
+_COST_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(HERE)                       # skills/video-studio
@@ -417,8 +420,9 @@ def _validate_routing(raw, skill_dir=None):
     """
     if not isinstance(raw, dict):
         raise ValueError("路由配置必须是对象")
-    if int(raw.get("schema") or 0) != SCHEMA:
-        raise ValueError("路由配置 schema 必须是 %d（收到 %r）" % (SCHEMA, raw.get("schema")))
+    _schema_val = raw.get("schema")
+    if isinstance(_schema_val, bool) or not isinstance(_schema_val, (int, float)) or _schema_val != SCHEMA:
+        raise ValueError("路由配置 schema 必须是 %d（收到 %r）" % (SCHEMA, _schema_val))
     tiers = raw.get("tiers")
     if not isinstance(tiers, dict):
         raise ValueError("路由配置缺 tiers 对象")
@@ -432,6 +436,13 @@ def _validate_routing(raw, skill_dir=None):
         for i, im in enumerate(impls):
             if not isinstance(im, dict) or not str(im.get("id") or "").strip():
                 raise ValueError("档位 %r 的第 %d 个 impl 缺 id" % (tid, i + 1))
+            caps = im.get("capabilities")
+            # 能力值可以是布尔（vision）、字符串枚举（structured_output）或 null（未声明）；
+            # 只拒绝嵌套对象/数组等无法静态比较的声明。
+            if caps is not None and (not isinstance(caps, dict)
+                                     or any(not (v is None or isinstance(v, (bool, str)))
+                                            for v in caps.values())):
+                raise ValueError("档位 %r 的第 %d 个 impl 的 capabilities 必须是布尔/字符串/null 字典" % (tid, i + 1))
     for key, val in _walk_items(raw):
         if _looks_secret(key):
             raise ValueError("路由配置里不该出现凭证类键 %r（凭证走 OpenCode provider 配置，"
@@ -464,11 +475,17 @@ def _validate_routing(raw, skill_dir=None):
                 if not isinstance(val, bool):
                     raise ValueError("costGate.staleIsFail 必须是布尔值")
             else:
-                try:
+                # 与 JS costGateNumber 同口径：只收有限十进制数字或十进制字符串；
+                # bool / NaN / inf / 科学计数法在 JS 侧被拒，Python 以前 float() 全收。
+                if isinstance(val, bool):
+                    raise ValueError("costGate.%s 必须是数字（收到 %r）" % (key, val))
+                if isinstance(val, (int, float)):
                     f = float(val)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("costGate.%s 必须是数字（收到 %r）" % (key, val)) from exc
-                if f < 0 or (key == "cacheHitMin" and f > 1):
+                elif isinstance(val, str) and _COST_NUMBER_RE.match(val):
+                    f = float(val)
+                else:
+                    raise ValueError("costGate.%s 必须是数字（收到 %r）" % (key, val))
+                if not math.isfinite(f) or f < 0 or (key == "cacheHitMin" and f > 1):
                     raise ValueError("costGate.%s 越界（%r）" % (key, val))
     return raw
 
@@ -520,12 +537,29 @@ def resolve_stage(stage, routing):
                              % (stage, pinned, tier))
         impls = chosen + [im for im in impls if im.get("id") != pinned]
     first = impls[0]
+    # 能力卡是“声明”，不是探测：未声明的实现不推定为支持，也不自动判为不支持。
+    # 真正可用与否由 OpenCode 当前模型目录/实际会话决定；本模块只帮助发现路由与阶段要求不一致。
+    caps = first.get("capabilities")
+    caps = dict(caps) if isinstance(caps, dict) else None
+    needed = ["vision"] if st.get("multimodal") and not st.get("human") else []
+    unknown = []
+    missing = []
+    if caps is None:
+        unknown = list(needed)
+    else:
+        for cap in needed:
+            if cap not in caps or caps.get(cap) is None:
+                unknown.append(cap)
+            elif not caps.get(cap):
+                missing.append(cap)
     return dict(
         stage=st["id"], title=st["title"], tier=tier,
         impl=str(first.get("id") or ""),
         provider=str(first.get("provider") or ""),
         model=str(first.get("model") or first.get("id") or ""),
         fallbacks=[str(im.get("id") or "") for im in impls[1:]],
+        capabilities=caps, requiredCapabilities=needed,
+        missingCapabilities=missing, unknownCapabilities=unknown,
         rule_first=bool(st["rule_first"]), human=bool(st["human"]),
         multimodal=bool(st["multimodal"]), cache=st["cache"], outputs=st["outputs"],
         required=bool(st["required"]),
@@ -967,6 +1001,16 @@ def routing_table(routing, as_json=False):
                     "是" if r["rule_first"] else "否",
                     "%s（契约 %d tok）" % (r["cache"],
                                            int(stage_contract(r["stage"]).get("tokens") or 0))))
+        if r.get("requiredCapabilities"):
+            if r.get("missingCapabilities"):
+                L.append("      [能力声明不匹配] 缺 %s；视觉评审请走支持图像输入的模型，或人工/文本降级"
+                         % "、".join(r["missingCapabilities"]))
+            elif r.get("unknownCapabilities"):
+                L.append("      [能力未声明] %s；未声明不等于支持，须由 OpenCode 模型目录/实际调用确认"
+                         % "、".join(r["unknownCapabilities"]))
+            else:
+                L.append("      [能力声明] 需要 %s，配置声明支持"
+                         % "、".join(r["requiredCapabilities"]))
     L.append("")
     L.append("稳定前缀：%d token，sha %s" % (pf.get("tokens") or 0, (pf.get("sha") or "")[:12]))
     L.append("G16 阈值：缓存命中 ≥ %.0f%% · output 预算 %d + %d/分钟 · 旧记录 %s"
@@ -1035,6 +1079,33 @@ def selftest():
             check(False, "未知阶段/档位必须被拒绝")
         except ValueError:
             check(True, "未知阶段/档位被拒绝")
+    # 与 JS costGateNumber / schema 校验同口径（同一份配置双侧结论一致）
+    for bad_cost in (True, False, "nan", "inf", "1e-1", "-1", None, [], "abc"):
+        try:
+            _validate_routing({**r, "costGate": {"cacheHitMin": bad_cost}})
+            check(False, "非法 costGate 值必须被拒绝：%r" % (bad_cost,))
+        except ValueError:
+            check(True, "非法 costGate 值被拒绝：%r" % (bad_cost,))
+    for good_cost in (0.8, "0.8", 0, "0"):
+        try:
+            _validate_routing({**r, "costGate": {"cacheHitMin": good_cost}})
+            check(True, "合法 costGate 值被接受：%r" % (good_cost,))
+        except ValueError:
+            check(False, "合法 costGate 值被误拒：%r" % (good_cost,))
+    for bad_schema in ([1], True, "1", 2, None):
+        try:
+            _validate_routing({**r, "schema": bad_schema})
+            check(False, "非数值 1 的 schema 必须被拒绝：%r" % (bad_schema,))
+        except ValueError:
+            check(True, "非数值 1 的 schema 被拒绝：%r" % (bad_schema,))
+    for bad_caps in ([], {"vision": {"nested": True}}):
+        _r = json.loads(json.dumps(r))
+        _r["tiers"]["fast"]["impls"][0]["capabilities"] = bad_caps
+        try:
+            _validate_routing(_r)
+            check(False, "非法 capabilities 必须被拒绝：%r" % (bad_caps,))
+        except ValueError:
+            check(True, "非法 capabilities 被拒绝：%r" % (bad_caps,))
     check(estimate_tokens("abcdefgh") == 2, "ASCII 4 字符/token")
     check(estimate_tokens("中文中文") == 4, "中文 1 字符/token")
     d = tempfile.mkdtemp(prefix="llmroute-selftest-")

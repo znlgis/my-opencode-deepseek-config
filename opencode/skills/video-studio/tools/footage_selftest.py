@@ -504,6 +504,88 @@ def main():
                 raise AssertionError("未知阶段没报错")
             return "多阶段归一与未知阶段报错都正确"
 
+        def t_f6_silence():
+            """F6 不能把整轨静音判成 pass；只有旁白正常、间隙静音时才可 pass。"""
+            import numpy as np
+            import filmkit, footageqa
+            # filmkit.wav_write 固定 48000 Hz，6 秒信号必须按 48000 长度构造。
+            sr = 48000
+            n = sr * 6
+            tl = {"lines": [{"id": "l1", "start": 0.5, "end": 3.5, "shot_start": 0.0, "shot_end": 6.0}]}
+            w = Path(tmp) / "f6_probe"
+            w.mkdir(exist_ok=True)
+            cases = {
+                "silent": np.zeros(n, dtype=np.float32),
+                # 旁白窗口 0.5–3.5s 是 440Hz 正弦，前后间隙全静默（总长仍是 6 秒）。
+                "gap_only": np.concatenate([np.zeros(sr // 2, dtype=np.float32),
+                                            (0.3 * np.sin(2 * np.pi * 440 * np.arange(sr * 3) / sr)).astype(np.float32),
+                                            np.zeros(sr * 5 // 2, dtype=np.float32)]),
+            }
+            tone = (0.3 * np.sin(2 * np.pi * 440 * np.arange(n) / sr)).astype(np.float32)
+            cases["voiced"] = tone
+            res = {}
+            for k, sig in cases.items():
+                p = w / (k + ".wav")
+                filmkit.wav_write(str(p), sig)
+                res[k] = footageqa.f6_voice_dominance({}, w, p, tl, {}, {})
+            assert res["silent"]["status"] == "fail", "全静音应 fail：%r" % (res["silent"],)
+            assert res["gap_only"]["status"] == "pass", "仅旁白段有声应 pass：%r" % (res["gap_only"],)
+            assert res["voiced"]["status"] == "fail", "整轨都有声（背景盖旁白）应 fail：%r" % (res["voiced"],)
+            return "全静音 fail / 仅间隙静音 pass / 背景盖旁白 fail"
+
+        def t_f3_bad_decl_without_visible():
+            """可见区未知时，坏水印声明/自相矛盾仍必须 fail，不能被 skipped 掩盖。"""
+            import footageqa
+            w = Path(tmp) / "f3_probe"
+            w.mkdir(exist_ok=True)
+            bad = {"sources": [{"id": "a", "path": "nope.mp4", "license_note": "x",
+                                "watermark": {"x": "bad", "y": 0, "w": 10, "h": 10}}]}
+            r = footageqa.f3_watermark(bad, w, w / "missing.mp4", {}, {}, {})
+            assert r["status"] == "fail", "坏水印声明并被可见区未知掩盖了：%r" % (r,)
+            contra = {"sources": [{"id": "a", "path": "nope.mp4", "license_note": "x",
+                                   "watermark": {"x": 1, "y": 1, "w": 5, "h": 5},
+                                   "clean": {"watermark": True, "why": "x"}}]}
+            r2 = footageqa.f3_watermark(contra, w, w / "missing.mp4", {}, {}, {})
+            assert r2["status"] == "fail", "自相矛盾的水印声明被掩盖了：%r" % (r2,)
+            r3 = footageqa.f3_watermark({"sources": [{"id": "a", "path": "nope.mp4"}]},
+                                        w, w / "missing.mp4", {}, {}, {})
+            assert r3["status"] == "skipped", "没有声明且看不到可见区时应 skipped：%r" % (r3,)
+            return "坏声明/矛盾 fail 先于可见区 skipped"
+
+        def t_strict_general_errors():
+            """--strict-qa 必须把通用质检的 errors 与 qa_report 执行失败算作失败。"""
+            import filmkit, footageqa
+            w = Path(tmp) / "strict_probe"
+            w.mkdir(exist_ok=True)
+            out = w / "x.mp4"
+            out.write_bytes(b"x")
+            orig = (footageqa.GATES, footageqa.make_contact_sheet, filmkit.qa_report, footageqa.write_report)
+            try:
+                footageqa.GATES[:] = []
+                footageqa.make_contact_sheet = lambda *a, **k: str(w / "sheet.png")
+                footageqa.write_report = lambda *a, **k: str(w / "QC.md")
+                filmkit.qa_report = lambda *a, **k: {"errors": ["分辨率 640x360 != 1920x1080"], "warnings": []}
+                payload = footageqa.run_all({}, w, out, {"lines": []}, {"shots": []}, strict=False)
+                assert payload["general"]["errors"], "非 strict 的 payload 仍应带出通用质检 errors"
+                try:
+                    footageqa.run_all({}, w, out, {"lines": []}, {"shots": []}, strict=True)
+                except SystemExit as e:
+                    assert "通用质检 error" in str(e), "strict 拒绝理由没点名通用质检：%s" % e
+                else:
+                    raise AssertionError("strict=True 没把通用质检 errors 当失败")
+                def _boom(*a, **k):
+                    raise RuntimeError("qa_report unavailable")
+                filmkit.qa_report = _boom
+                try:
+                    footageqa.run_all({}, w, out, {"lines": []}, {"shots": []}, strict=True)
+                except SystemExit as e:
+                    assert "通用质检执行失败" in str(e), "qa_report 抛错未被 strict 拦：%s" % e
+                else:
+                    raise AssertionError("qa_report 抛错在 strict 下未失败")
+            finally:
+                footageqa.GATES, footageqa.make_contact_sheet, filmkit.qa_report, footageqa.write_report = orig
+            return "通用质检 errors 与执行失败在 strict 下均被拒"
+
         for name, fn in (("治理干净的素材 F2/F3 通过", t_clean),
                          ("未治理的素材 F2/F3 都能抓到", t_dirty),
                          ("只去水印时 F2/F3 判据独立", t_partial),
@@ -519,7 +601,10 @@ def main():
                         ("按源 treatment 合并与未知键报错", t_treatment_merge),
                         ("静帧运动预设（推/拉/平移）", t_motion_presets),
                         ("clean 声明三态门禁", t_clean_declaration),
-                        ("--stage 多值归一", t_stage_list)):
+                        ("--stage 多值归一", t_stage_list),
+                        ("F6 整轨静音不判 pass", t_f6_silence),
+                        ("F3 坏声明先于 skipped", t_f3_bad_decl_without_visible),
+                        ("strict 计入通用质检错误", t_strict_general_errors)):
             check(name, fn)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

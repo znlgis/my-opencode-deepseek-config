@@ -20,6 +20,7 @@
 ----
     python precheck.py                    # 先找 cwd/film.json，再找 design.json
     python precheck.py film.json --design work/design.json
+    python precheck.py film.json --platform douyin --work work   # 显式平台优先；缺省读 film.json.platform / work/intake.json
     python precheck.py film.json --json   # 机读输出（stdout 只有 JSON）
 
 退出码
@@ -411,6 +412,79 @@ def check_craft(script, design, rows):
     return bigs
 
 
+def check_platform(script, rows, *, work_dir, explicit="", intake_path=None):
+    """平台交付规格（与 render.py 的 G17 同源 platformcheck.py）：真的调 check_delivery。
+
+    - 平台来源优先级：--platform > film.json.platform > intake.json.platform（推断会 warn）
+    - 静态预检没有 probe：尺寸取 film.video / 当前画布；时长只取 work/timeline.json 的 total，
+      没有就明确记 duration_unverified（skipped != 通过），不按字数猜时长。
+    - 无平台 -> platform 块 status=n/a + platform_absent 警告（不默认 generic、不冒充通过）。
+    - 认不出平台 id / check_delivery fail -> error 行（退出码 1）；其余提醒进 warns。
+    返回 platform 块（失败时可能为 None）。
+    """
+    try:
+        import platformcheck as PLT
+    except Exception as e:                                # noqa: BLE001
+        _warn(rows, "platform", "platformcheck.py 不可用（%s）：平台交付规格没查（不等于通过）" % e,
+              "platform_check_unavailable")
+        return None
+    if intake_path is not None:
+        ip = Path(intake_path).expanduser()
+        try:
+            intake = json.loads(ip.read_text(encoding="utf-8")) if ip.is_file() else None
+        except (OSError, json.JSONDecodeError):
+            intake = None
+    else:
+        intake = PLT.load_intake(work_dir)
+    workload = Path(work_dir)
+    width, height = PLT.delivery_size_from_film(script)
+    duration, duration_source = None, "unknown"
+    tl_candidates = [workload / "timeline.json"]
+    try:
+        cwd_tl = Path.cwd() / workload / "timeline.json"
+        if cwd_tl.resolve() not in [x.resolve() for x in tl_candidates]:
+            tl_candidates.append(cwd_tl)
+    except OSError:
+        pass
+    for tlp in tl_candidates:
+        if tlp.is_file():
+            try:
+                _tj = json.loads(tlp.read_text(encoding="utf-8"))
+                _total = float(_tj.get("total")) if isinstance(_tj, dict) else 0.0
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                _total = 0.0
+            if _total > 0:
+                duration, duration_source = _total, "timeline"
+                break
+    try:
+        resolved = PLT.resolve_platform(explicit=explicit, film=script, intake=intake)
+    except ValueError as e:
+        film_raw = str((script or {}).get("platform") or "").strip()
+        raw = explicit.strip() if explicit else film_raw
+        origin = (PLT.ORIGIN_EXPLICIT if explicit else
+                  (PLT.ORIGIN_FILM if film_raw else PLT.ORIGIN_INTAKE))
+        block = PLT.invalid_block(str(e), raw=raw, origin=origin)
+    else:
+        if resolved.get("id") is None:
+            block = PLT.no_platform_block(resolved)
+        else:
+            safe, sub, lsize = (PLT.layout_safe_for(width, height) if width and height
+                                else (None, None, None))
+            block = PLT.check(resolved["id"], resolved=resolved, width=width, height=height,
+                              duration_s=duration, duration_source=duration_source,
+                              size_source=("film" if width and height else "unknown"),
+                              layout_safe=safe, layout_sub_band=sub, layout_size=lsize)
+    if block.get("status") == "n/a":
+        _warn(rows, "platform", block.get("detail") or "未指定平台：平台规格检查 n/a（未执行）",
+              "platform_absent")
+    else:
+        for f in block.get("fails") or []:
+            _err(rows, "platform", f.get("message"), "platform_" + str(f.get("code")))
+        for w in block.get("warns") or []:
+            _warn(rows, "platform", w.get("message"), "platform_" + str(w.get("code")))
+    return block
+
+
 def main(argv=None):
     _setup_stdio()
     ap = argparse.ArgumentParser(
@@ -425,6 +499,10 @@ def main(argv=None):
     # 而 stdout 会被 make.py 吞掉/转发。--out 与 --json 写的是**同一份** payload（单一口径）。
     ap.add_argument("--out", dest="out_json", default="",
                     help="把机读结果同时写到这个路径（如 work/precheck.json）")
+    ap.add_argument("--platform", default="",
+                    help="显式目标平台 id/别名（优先级高于 film.json.platform 与 intake.json 推断）")
+    ap.add_argument("--work", default="", help="work 目录（读 intake.json / timeline.json；缺省用 --design 的同级目录或 cwd/work）")
+    ap.add_argument("--intake", default="", help="intake.json 路径（缺省 <work>/intake.json）")
     args = ap.parse_args(argv)
     if getattr(args, "scenes", ""):
         # 契约层（filmcheck）的容量/采集口径必须与**实际渲染用的** scenes.py 一致。
@@ -507,6 +585,16 @@ def main(argv=None):
     check_count_payload(script, rows)     # 标题数量词 vs 实际条目数：0 帧静态查
     bigs = check_craft(script, design if isinstance(design, dict) else None, rows)
 
+    # ---- 4) 平台交付规格（G17 静态侧）：真正执行 platforms.check_delivery；没确认就记 skipped/n/a ----
+    if args.work:
+        work_dir = Path(args.work).expanduser()
+    elif dpath is not None:
+        work_dir = dpath.parent
+    else:
+        work_dir = Path("work")
+    platform_block = check_platform(script, rows, work_dir=work_dir, explicit=args.platform,
+                                    intake_path=(args.intake or None))
+
     errors = [r for r in rows if r["level"] == "error"]
     warns = [r for r in rows if r["level"] == "warn"]
     failed = bool(errors) or (bool(args.strict) and bool(warns))
@@ -514,6 +602,7 @@ def main(argv=None):
     payload = {
         "ok": not failed, "file": str(path), "design": str(dpath) if dpath else "",
         "design_state": design_state, "dark": bool(dark), "bigs": bigs,
+        "platform": platform_block,
         "errors": errors, "warnings": warns,
         "counts": {"errors": len(errors), "warnings": len(warns)},
     }
@@ -530,6 +619,9 @@ def main(argv=None):
         print("[precheck] %s" % path)
         if design_state == "loaded":
             print("   设计：%s（%s）" % (dpath, "深色主题" if dark else "浅色主题"))
+        if isinstance(platform_block, dict) and platform_block.get("status") not in (None, "n/a"):
+            print("   平台：%s（%s）" % (platform_block.get("name") or platform_block.get("id"),
+                                      platform_block.get("status")))
         for r in errors:
             print("  [ERROR] %s: %s" % (r["path"], r["message"]))
         for r in warns:

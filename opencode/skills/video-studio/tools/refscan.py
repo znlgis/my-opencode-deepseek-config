@@ -165,6 +165,10 @@ def build_shots(video, cuts, duration, outdir, samples=3, width=480):
                           dur=round(en - st, 3), motion=mob,
                           luma=lk["luma"], sat=lk["sat"],
                           frames=pngs, sample_t=[round(t, 3) for t in times]))
+    # 抽帧全部失败时不能返回“每镜 motion/luma/sat=0、frames=[]”的假指标：那是检测器没跑成，
+    # 不是视频真的全黑/静止。调用方（main）据此失败退出，不把缺失证据伪装成测量结果。
+    if shots and not any(s.get("frames") for s in shots):
+        raise RuntimeError("ffmpeg 抽帧全部失败：检测器不可用或输出目录不可写，本次没有可用的镜头指标")
     return shots
 
 
@@ -277,8 +281,14 @@ def main(argv=None):
     outdir = os.path.abspath(a.out or os.path.join("work", "refscan"))
     os.makedirs(outdir, exist_ok=True)
     cuts = scene_cuts(video, threshold=a.threshold)
-    shots = build_shots(video, cuts, float(info["duration"]), outdir,
-                        samples=a.samples, width=a.width)
+    try:
+        shots = build_shots(video, cuts, float(info["duration"]), outdir,
+                            samples=a.samples, width=a.width)
+    except RuntimeError as _e:
+        print("[失败] %s" % _e, file=sys.stderr if a.json else sys.stdout)
+        if a.json:
+            print(json.dumps(dict(ok=False, error=str(_e), outdir=outdir), ensure_ascii=False))
+        return 2
     shots, cuts, truncated = truncate(shots, cuts, a.max_shots)
     sheet = write_sheet(shots, outdir)
     mdp = os.path.join(outdir, "REVERSE.md")

@@ -101,7 +101,7 @@ def media_dur(path):
 
 
 def _run(cmd, cwd=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=cwd)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
     if p.returncode != 0:
         raise SystemExit("[compose] ffmpeg 失败（exit=%d）：\n%s\n%s"
                          % (p.returncode, " ".join(str(c) for c in cmd[:12]),
@@ -358,19 +358,34 @@ def st_silent(work, footage, force=False):
             "  若 cut.json 是旧版（没有 frames 字段），必须先重切。"
             % (have, want_frames, have - want_frames, (have - want_frames) / fps))
     dst = work / "silent.mp4"
+    side = work / "silent.json"
+    # 复用 silent.mp4 的前提是「拼接输入没变」：只比目标时长会让换素材/改 cut.json 后的
+    # 新工程继续复用旧底片（新音频配旧画面）。指纹含每段 resolved 路径、size/mtime、帧数。
+    want = {
+        "fps": round(fps, 6),
+        "want_frames": want_frames,
+        "segments": [{"video": Path(r["video"]).resolve().as_posix(),
+                      "frames": int(r.get("frames") or 0),
+                      "len": round(float(r.get("len") or 0), 6),
+                      "sig": _stat_sig(Path(r["video"]).resolve())} for r in cut],
+        "out_sig": _stat_sig(dst),
+    }
+    cached = _load_json(side)
     if dst.exists() and not force:
         d = media_dur(dst)
-        if d > 0:
-            log("  [silent] 复用 %s（%.3fs）" % (dst.name, d))
+        if d > 0 and cached == want:
+            log("  [silent] 复用 %s（%.3fs；拼接输入未变）" % (dst.name, d))
             return str(dst)
+        log("  [silent] 不复用 %s：%s；重拼" % (dst.name, "没有 sidecar" if not isinstance(cached, dict) else "拼接输入/产物已变化"))
     lst = work / "concat_compose.txt"
-    lst.write_text("\n".join("file '%s'" % Path(r["video"]).resolve().as_posix()
-                             for r in cut) + "\n", encoding="utf-8")
+    lst.write_text("".join(K._concat_quote(r["video"]) for r in cut), encoding="utf-8")
     _run([K.FFMPEG, "-hide_banner", "-v", "error", "-y", "-f", "concat", "-safe", "0",
           "-i", str(lst), "-c", "copy", str(dst)])
     d = media_dur(dst)
     if d <= 0:
         raise SystemExit("[compose] 拼接后读不到时长，拼接失败")
+    want["out_sig"] = _stat_sig(dst)
+    _write_json(side, want)
     log("  [silent] %d 镜 -> %.3fs（%d 帧，时间轴 %d 帧）" % (len(cut), d, have, want_frames))
     return str(dst)
 

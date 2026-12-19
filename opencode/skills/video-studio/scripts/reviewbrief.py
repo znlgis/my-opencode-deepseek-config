@@ -39,6 +39,13 @@ Q1..Q5 各一段，每条附证据
 
 缺证据的项写「无法验证」并说明缺什么。不要写「整体感觉不错」。
 时限建议：15 分钟。超时先交结论，把没看的项写进「无法验证」。
+
+## 结构化回执（可选但推荐；reviewloop 闭环）
+
+- 派评审的人运行 `python <SKILL_DIR>/scripts/reviewloop.py prepare --work work --json`，会刷新 `EVIDENCE.json/.md` 并发放绑定当前材料的 `REVIEW.json` 模板（不要覆盖已存在且未评分的模板）。
+- 评审者按模板填 `dimensions`（八维评分 + 证据）、`issues`、`claimed`；**保留 `loop` 块**，不改材料与回执。证据可引用帧/文件名、时间码或 `EVIDENCE.json` 条目编号；看不到图或没证据就写 null/无法验证，别编。
+- 不要让评审者自己把问题写成 VERIFIED：问题生命周期由 `reviewloop.py score --work work --json` 按既有台账与修复版本复算，未过阻断项与格式错误不写台账。
+- 纯文本回执仍是兼容入口；结构化回执必须由独立评审者填写，制作方不能自证放行。
 """
 
 

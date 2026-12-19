@@ -59,7 +59,6 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 
 ## 目录（**卡住/要改这一块时**才读；一行一篇）
 
-> 体积：最重的三篇 `frame-qa`(~14k) / `audio`(~10k) / `delivery-gates`(~9k) 都比整份 SKILL.md 大。
 > 先 `llmroute.py --budget` 看账、**只挑一篇**读；能靠 `make.py next`、脚本报错、`--help` 解决的不翻文档。
 
 | 何时读 | reference |
@@ -83,7 +82,7 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 | 某段多长/字幕放哪/配什么音效 | [shot-cards.md](references/shot-cards.md) |
 | 交给人在剪映里改 / 用了外部素材 | [export-handoff.md](references/export-handoff.md) |
 | 音乐卡点 / 动作语言不统一 | [beat-sync.md](references/beat-sync.md) |
-| 交付前独立终检 / 评审怎么不流于形式 | [final-review.md](references/final-review.md) |
+| 终检/回执/受控修改 | [final-review.md](references/final-review.md) · [review-loop.md](references/review-loop.md) · [change-experiment.md](references/change-experiment.md) |
 | 字幕按词折行 / cue 打到某个词 / 词级异常 | [word-timeline.md](references/word-timeline.md) |
 | 改了字段不知道要重跑什么 | [change-impact.md](references/change-impact.md) |
 | 怪问题（抖动/音轨断/字幕丢/越跑越慢） | [pitfalls.md](references/pitfalls.md) |
@@ -111,7 +110,7 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 
 **门禁三档语义**：`pass` 真查了且过；`fail` 查了没过（非 0 退出）；`skipped` 本次没执行（默认不计失败、退出码 0；`--strict-gates` 下算失败）。**skipped ≠ 通过**，报告必须逐条说明。
 PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_REQUIRE_SYNC=1` 把"没查"升级成 error。
-阈值清单、G0/G10–G16 判据与交付话术见 [delivery-gates.md](references/delivery-gates.md) / [quality-gates.md](references/quality-gates.md) / [frame-qa.md](references/frame-qa.md)。
+阈值清单、G0/G10–G17 判据与交付话术见 [delivery-gates.md](references/delivery-gates.md) / [quality-gates.md](references/quality-gates.md) / [frame-qa.md](references/frame-qa.md)。
 
 **画幅/批量/预览**：`film.json` 写 `"video": {"width":1280,"height":720,"fps":24}`（默认 1920x1080@30）；竖屏 1080x1920 加 `--layout portrait`（experimental）；`--batch films.json`（≤100 条，开跑前全量预检、预检不过一条都不跑；开跑后单条失败不阻断其余）；`--preview 15`；`--run-id hero-v3`（`work/runs/<id>/`）。**上采样直接报错**。
 

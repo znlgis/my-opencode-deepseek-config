@@ -1025,7 +1025,8 @@ def have_ytdlp():
     """
     for cmd in (["yt-dlp", "--version"], [sys.executable, "-m", "yt_dlp", "--version"]):
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60)
             if p.returncode == 0 and (p.stdout or "").strip():
                 return " ".join(cmd)
         except Exception:
@@ -1124,7 +1125,7 @@ def _fetch_uncached(footage, src, *, force=False, format_sel=None):
         args += ["--user-agent", headers["User-Agent"]]
     args.append(url)
     log("  [yt-dlp] %s ..." % " ".join(args[:6]))
-    p = subprocess.run(args, capture_output=True, text=True)
+    p = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         raise SystemExit("yt-dlp 失败（exit=%d）：\n%s"
                          % (p.returncode, (p.stderr or "")[-1500:]))

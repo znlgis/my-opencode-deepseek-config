@@ -196,7 +196,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage styl
 | `palette` | 11 个颜色角色 | **连续色相空间**里的一点（`hsv` 求解），每套都必须过 `theme_lint` 对比度体检 |
 | `family` | `sans` / `serif` / `kai` / `round` | 字族 |
 | `typography` | `tracking` / `line_gap` / `number`（8 种编号写法）/ `ratio` / `align` | 排版 |
-| `lines[].midcap` | 卡片中部标签（可选） | 写了就画中部，`sub` 仍走底部字幕带（同一句不会出现两遍）；不写回退 `sub`，老剧本逐像素不变 |
+| `lines[].midcap` | 卡片中部标签（可选） | 写了就画中部，`sub` 仍走底部字幕带（同一句不会出现两遍）；**不写则中部不画副标**，不再回退 `sub`（旧版回退会让同一句在中部与底部各出现一遍） |
 | `motif` | 9 种装饰母题 × 密度（默认 `plain`） | `plain` 是**素净**：装饰层整层不画、底纹为 none、卡片无描边——默认设计不带任何细线。其余 8 种才是显式选择：`brackets` / `hairlines` / `handdrawn` / `slabs` / `minimal` / `letterbox` / `signal` / `rays`（brief 点名「括角 / 细线 / 手绘 / 色块 / 极简 / 遮幅 / 信号 / 放射」即可采到） |
 | `transition` | 6 种段界转场 + 时长 | `dip` / `wash` / `paper` / `wipe` / `cut` / `iris` |
 | `motion` | `ease`（4 档）/ `enter` / `push` / `breathe_hz` | 入场与**背景**镜头缓推。默认 `push=0`（不推）：慢速推镜在整数光栅上必然变成 1px 台阶抖动，所以前景永远锁定、只有背景板缩放 |

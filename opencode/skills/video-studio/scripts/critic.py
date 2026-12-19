@@ -330,7 +330,8 @@ def _run_vlm(cmd, paths):
     prompt = _vlm_prompt(paths)
     argv = shlex.split(cmd)
     try:
-        p = subprocess.run(argv, input=prompt, capture_output=True, text=True, timeout=600)
+        p = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
     except Exception as e:                                        # noqa: BLE001
         return {"ok": False, "error": "VLM 命令执行失败：%s" % e}
     if p.returncode != 0:

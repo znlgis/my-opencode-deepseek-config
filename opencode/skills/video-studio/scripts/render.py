@@ -589,8 +589,33 @@ def _print_style(plan):
 
 
 # ---------------------------------------------------------------- TTS
+def _voice_arg(script):
+    """传给 tts_batch 的全局 voice 参数必须是字符串（schema 允许顶层 voice 为 {default,map} 对象）。
+
+    voicekit 正常时会给出逐句 plan，全局参数只在 legacy/空计划时用；解析失败时若把整个 dict
+    传给 TTS，错误会变成晦涩的 "unhashable type: 'dict'"，所以这里先解出字符串或明确报错。
+    """
+    v = script.get("voice") if isinstance(script, dict) else None
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    if isinstance(v, dict):
+        d = v.get("default")
+        if isinstance(d, str) and d.strip():
+            return d.strip()
+        raise SystemExit("[voice] script.voice 是对象但没有字符串 default，无法传给 TTS：%r"
+                         % (v,))
+    if v is None:
+        return "zh-CN-YunxiNeural"
+    raise SystemExit("[voice] script.voice 必须是字符串或 {default,map} 对象：%r" % (v,))
+
+
 def _voice_plan(script, plan):
-    """声线计划（voicekit）。缺 voicekit 时返回 None -> tts_batch 走单声线路径。"""
+    """声线计划（voicekit）。缺 voicekit 时返回 None -> tts_batch 走单声线路径。
+
+    只有**模块缺失/导入失败**才允许回退单声线；voicekit 在场但解析失败（非法声线、坏映射、
+    旧结构）是配置错误，必须带可读原因失败关闭——吞掉异常回退后会把 dict 形态的 voice 直接
+    传给 edge-tts，错误信息离真正原因很远。
+    """
     try:
         import voicekit as VK
     except Exception as e:                                  # noqa: BLE001
@@ -599,8 +624,8 @@ def _voice_plan(script, plan):
     try:
         vp = VK.voice_plan(script, plan)
     except Exception as e:                                  # noqa: BLE001
-        print("   [WARN] voicekit 解析失败，退回单声线：%s" % e)
-        return None
+        raise SystemExit("[voice] 声线计划解析失败：%s（检查 design.audio.voice / lines[].voice；"
+                         "参考 references/audio.md）" % e) from e
     return vp
 
 
@@ -609,7 +634,7 @@ def st_tts(script, work, force=False):
     plan = resolve_style(script, work)
     print("== TTS (%d 句)" % len(lines))
     if plan["legacy"]:
-        print("   声线: 兼容模式（单一声线 %s）" % script.get("voice", "zh-CN-YunxiNeural"))
+        print("   声线: 兼容模式（单一声线 %s）" % _voice_arg(script))
         vp = None
     else:
         vp = _voice_plan(script, plan)
@@ -623,7 +648,7 @@ def st_tts(script, work, force=False):
         shutil.rmtree(os.path.join(work, "tts"), ignore_errors=True)
     want_words = bool(script.get("words", True))
     done = K.tts_batch(lines, work,
-                       voice=script.get("voice", "zh-CN-YunxiNeural"),
+                       voice=_voice_arg(script),
                        rate=script.get("rate", "+0%"),
                        pitch=script.get("pitch", "+0Hz"),
                        workers=int(script.get("tts_workers", 4)),
@@ -974,43 +999,40 @@ def _apply_type_hold(tl, script, plan):
     scenes = tl.get("scenes") or []
     if not scenes:
         return tl
-    shift = 0.0
-    applied = {}
+    # 先按原始时长决定每段的逐类停留（必要时整体按比例缩到上限），再**单趟**统一平移
+    # 所有绝对时间（start/end/voice_start/voice_end/words_abs）。上限：逐类停留总共不超过
+    # 片长的 6%（也至少 3 秒），防止长片被拖成慢节奏。
+    # 以前先平移完整 hold、再单独重排 start/end，没同步 voice_*/words_abs：竖屏 10 段
+    # chart 触发上限时，后面几段的旁白/字幕会早于场景起点、最后两段 voice_end 越出场景。
+    raw_holds = {}
+    total_extra = 0.0
     for s in scenes:
-        if shift:
-            _shift_scene(s, shift)
         stype = str(s.get("scene_type") or "")
         extra = float(_PORTRAIT_TYPE_HOLD.get(stype) or 0.0)
         if extra > 0:
-            s["end"] = round(float(s["end"]) + extra, 4)
-            s["hold_type"] = round(extra, 3)
-            applied[s["id"]] = (stype, round(extra, 3))
-            shift += extra
-    if not applied:
+            raw_holds[s["id"]] = (stype, extra)
+            total_extra += extra
+    if not raw_holds:
         return tl
-    # 上限：逐类停留总共不超过片长的 6%（也至少 3 秒），防止长片被拖成慢节奏。
-    # 为什么给上限：逐类停留是按段累加的，55 段的片子会自动涨到十几秒，
-    # 那时该改的是台词节奏，不是继续加停顿。
+    _k = 1.0
     _base = float(tl.get("total") or 0.0)
     if _base > 0:
         _cap = max(3.0, _base * 0.06)
-        if shift > _cap:
-            _k = _cap / shift
-            shift = 0.0
-            for s in scenes:
-                h = float(s.get("hold_type") or 0.0)
-                if h > 0:
-                    s["hold_type"] = round(h * _k, 3)
-                    s["end"] = round(float(s["end"]) - h + h * _k, 4)
-            shift = round(sum(float(s.get("hold_type") or 0.0) for s in scenes), 3)
-            # 重排一次，保持首尾相接
-            _t = 0.0
-            for s in scenes:
-                _dur = float(s["end"]) - float(s["start"])
-                s["start"] = round(_t, 4)
-                s["end"] = round(_t + _dur, 4)
-                _t = float(s["end"])
-            tl["total"] = round(_t, 4)
+        if total_extra > _cap:
+            _k = _cap / total_extra
+    shift = 0.0
+    applied = {}
+    for s in scenes:
+        if s["id"] in raw_holds:
+            stype, extra = raw_holds[s["id"]]
+            # 与旧实现同序的舍入：先 round(extra*_k, 3) 得 hold_type，再累计。
+            h = round(extra * _k, 3) if _k < 1.0 else extra
+            if shift:
+                _shift_scene(s, shift)
+            s["end"] = round(float(s["end"]) + h, 4)
+            s["hold_type"] = round(h, 3)
+            applied[s["id"]] = (stype, round(h, 3))
+            shift += h
     tl["total"] = round(float(scenes[-1]["end"]), 4)
     fps = int(tl.get("fps") or 30)
     tl["frames"] = int(round(tl["total"] * fps))
@@ -1029,6 +1051,11 @@ def _music_path(script, work):
     为什么允许后者：本技能的配乐是参数化现场编排的，很多片子根本没有"源文件"——
     它由 --stage score 生成。只认 audio.music.file 会让卡点功能对自家配乐完全失效。
     """
+    # music.mode=file 时以 music.file（film.json 顶层或 design 冻结进 script.music）为准；
+    # 与 filmkit.music_plan 同源解析，避免音频阶段读的是外部文件、卡点阶段却去读 work/music.wav。
+    external = K.music_file_path(script, work)
+    if external:
+        return external
     audio = script.get("audio") or {}
     music = audio.get("music") or {}
     cand = [music.get("file"), music.get("path"), audio.get("file"),
@@ -1151,7 +1178,12 @@ def st_cues(script, work, tl, engine="pil", deterministic=False):
     else:
         beat_data = None
     bus = K.CueBus(tl["scenes"], tl["total"], beat_data=beat_data)
+    # enabled=false 必须关掉全部提示点来源（film.json / scenes.py cues() / 页面导出），
+    # 否则关开关只挡住 film.json 的 cues，钩子和旧 sfx.wav 仍会出声。
+    if not isinstance(script.get("_style"), dict):
+        resolve_style(script, work, verbose=False)
     sfx_cfg = script.get("sfx") or {}
+    sfx_enabled = sfx_cfg.get("enabled", True) is not False
     skipped = []
 
     def _extend_safe(items, src):
@@ -1223,6 +1255,11 @@ def st_cues(script, work, tl, engine="pil", deterministic=False):
             n_web += 1
         events = from_web.get("events") or []
         print("   页面导出 %d 个提示点 / %d 个视觉事件" % (n_web, len(events)))
+
+    if not sfx_enabled:
+        print("   音效已关闭（sfx.enabled=false）：跳过 film.json / scenes.py / 页面导出的全部提示点")
+        payload = bus.write(os.path.join(work, "cues.json"), duration=tl["total"], events=events)
+        return payload
 
     if skipped:
         print("   [WARN] %d 条提示点被跳过（场景 id 对不上，通常是改了剧本没同步 film.json）：" % len(skipped))
@@ -1456,6 +1493,14 @@ def st_sfx(script, work, tl):
     段落边界前的转场音效自动让位（不与配乐过门撞车）。
     """
     print("== SFX")
+    if not isinstance(script.get("_style"), dict):
+        resolve_style(script, work, verbose=False)
+    if (script.get("sfx") or {}).get("enabled", True) is False:
+        stale = os.path.join(work, "sfx.wav")
+        if os.path.exists(stale):
+            os.remove(stale)
+        print("   音效已关闭（sfx.enabled=false）：不出音效轨，已清理旧 sfx.wav")
+        return None
     cues_path = os.path.join(work, "cues.json")
     if not os.path.exists(cues_path):
         print("   没有 cues.json（先跑 --stage cues），本次不出音效轨")
@@ -1556,8 +1601,10 @@ def st_audio(tl, work, script):
     elif plan in ("missing-file", "missing-bpm", "unknown-mode"):
         raise SystemExit("[audio] " + why)
     elif plan in ("file", "score"):
-        music, _ = K.wav_read(music_path)
-        print("   配乐: music.wav（%s）" % why)
+        # 外部 file（design.audio.music.file / film.json music.file）优先于 work/music.wav
+        _mp = (K.music_file_path(script, work) if plan == "file" else "") or music_path
+        music, _ = K.wav_read(_mp)
+        print("   配乐: %s（%s）" % (os.path.basename(_mp), why))
     elif plan == "none":
         print("   配乐: " + why)
     if plan == "score" and music is None:
@@ -1567,7 +1614,10 @@ def st_audio(tl, work, script):
 
     sfx = None
     sfx_path = os.path.join(work, "sfx.wav")
-    if os.path.exists(sfx_path):
+    sfx_enabled = (script.get("sfx") or {}).get("enabled", True) is not False
+    if not sfx_enabled:
+        print("   音效: 已关闭（sfx.enabled=false），不混入 sfx.wav，也不启用旧版 whoosh")
+    elif os.path.exists(sfx_path):
         sfx, _ = K.wav_read(sfx_path)
         print("   音效: sfx.wav（按 cues.json 合成）")
     elif script.get("whoosh", True) and not os.path.exists(os.path.join(work, "cues.json")):
@@ -1885,6 +1935,11 @@ def st_frames(tl, work, scenes_mod, script, jobs=1, resume=True, engine="pil",
               deterministic=False, reset_segments=False,
               segments=None, only_stale=False):
     print("== Frames（engine=%s）" % engine)
+    # 给了 --segments / --only-stale 就意味着"其余段要复用"，所以它们是隐含 --resume。
+    # CLI 总是显式把 a.resume（默认 False）传进来；不归一化的话，--segments 3 没写 --resume
+    # 会把其余段判成不可复用直接报错，--only-stale 会把全部段当 stale 全量重渲。
+    if segments is not None or only_stale:
+        resume = True
     # ---- 选择性重渲的前置条件 ----
     # 这两条都是"参数与执行模式不匹配"，要在干活之前报出来：跑到一半才发现
     # "单进程没有分块可挑" 等于白渲一遍。
@@ -2448,23 +2503,39 @@ def _qa_gates(lg, rep, deep, tl, work):
         nf = len(deep.get("flicker") or [])
         nb = len(deep.get("black_windows") or [])
         ns = len(deep.get("sync") or [])
-        judged = (deep.get("sync_info") or {}).get("judged")
-        # 子项状态要如实进 detail：同步"没判"时整行仍是 pass（闪烁/空窗确实查了），
-        # 但报告读者必须一眼看出这一项没查过——旧文案与 pass 并列时容易被读成"都查了"。
-        sync_note = ("同步查了 %s 条" % judged) if judged is not None else "同步 n/a（没写 visual_at）"
-        # 门禁要按 **deep.errors** 判，而不是按 flicker 条数。
-        # qa_frames 会把"块内像素有增有减"（文字入场/母题动画/镜头缓推）的候选从
-        # flicker 降级进 warnings（见 FLICKER_AGREE_MIN），此时 flicker 仍非空但已不成问题；
-        # 按条数判会让降级形同虚设（零拷贝首片实测：降级后仍判 fail）。
-        # errors 里同时也包含空窗与同步超差，所以只看 errors 不会漏判。
+        si = deep.get("sync_info") if isinstance(deep.get("sync_info"), dict) else {}
+        judged = si.get("judged")
+        n_cues = int(si.get("cues") or 0)
+        # 子项状态要如实进 detail：同步一条都没判时绝不能写成「同步超差 0」冒充通过。
+        if judged is None:
+            sync_note = "同步未判（没有 sync_info）"
+        elif n_cues > 0 and int(judged or 0) <= 0:
+            sync_note = "同步未判（%d 条 cue 中 0 条可判定：缺 visual_at/events）" % n_cues
+        else:
+            sync_note = "同步实判 %s/%s 条" % (judged, n_cues) if n_cues else ("同步查了 %s 条" % judged)
+        # 门禁要按 **deep.errors** 判（空窗/同步超差都在 errors 里）；flicker 候选按符号一致度降级。
         n_err = len([e for e in (deep.get("errors") or []) if e])
+        w_list = [str(w) for w in (deep.get("warnings") or []) if w]
+        warn_note = ""
+        if w_list:
+            # R-04 的教训：warnings 只 print 在终端、G9 detail / QC 报告不写 -> 交付凭据里看不到
+            # 六段长静止与同步 0 条判定。这里把告警条数与摘要写进账本（完整清单见 deep.json）。
+            brief = "；".join(w[:90] for w in w_list[:3])
+            warn_note = "；deep 告警 %d 条（逐条见 work/qa/deep.json）：%s%s" % (
+                len(w_list), brief, "…" if len(w_list) > 3 else "")
         ok9 = n_err == 0
         detail9 = "问题 %d 条（闪烁候选 %d 已按符号一致度分档）· 空窗 %d · 同步超差 %d（%s）" % (
-            n_err, nf, nb, ns, sync_note)
-        if ok9 and not judged and os.environ.get("QA_REQUIRE_SYNC"):
+            n_err, nf, nb, ns, sync_note) + warn_note
+        sync_unjudged = (n_cues > 0 and int(judged or 0) <= 0) or judged is None
+        if ok9 and sync_unjudged and os.environ.get("QA_REQUIRE_SYNC"):
             # 与 SKILL 的 QA_REQUIRE_SYNC 同义：要求"真的查过"，而不是"没报错"
             lg.fail("G9", "帧级深检（闪烁/空窗/同步超差）",
                     detail9 + "；QA_REQUIRE_SYNC=1 要求同步必须被判过")
+        elif ok9 and sync_unjudged:
+            # 没判不等于通过：深检的其余子项（闪烁/空窗）跑了，但同步没查 -> 整个 G9 记 skipped，
+            # 不冒充 pass。要它 pass：给 cue 写数值 visual_at，或页面导出同名 events。
+            lg.skip("G9", "帧级深检（闪烁/空窗/同步超差）",
+                    detail9 + "；音画同步未判定 -> 本项按未查计（skipped != 通过）")
         else:
             (lg.ok if ok9 else lg.fail)("G9", "帧级深检（闪烁/空窗/同步超差）", detail9)
 
@@ -2879,7 +2950,7 @@ def _qa_asr_gate(lg, film, work, script, tl=None, cfg=None, skip=False):
 
 
 def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=False,
-          engine="pil"):
+          engine="pil", platform=""):
     print("== QA")
     th = _theme_for(script, work) if script is not None else None
     shots, refs = [], []             # refs: [(frac 下标, PIL 原图)]
@@ -2993,6 +3064,9 @@ def st_qa(film, tl, work, scenes_mod=None, script=None, vmaf_mode="", asr_skip=F
                           routing_path=getattr(st_qa, "_llm_routing", ""),
                           cache_min=getattr(st_qa, "_llm_cache_min", None),
                           output_budget=getattr(st_qa, "_llm_output_budget", None))
+        # G17 平台交付规格：读取显式 --platform / film.json.platform / work/intake.json 的推断平台，
+        # 用 probe 实测宽高与时长真正执行 platforms.check_delivery；无平台/未确认项记 skipped。
+        _qa_platform_gate(lg, rep, tl, script, work, platform=platform)
         # ASR 回读最便宜（模板片 6 s），放最后跑：前面已经 fail 的片没必要再花这 6 秒。
         _qa_asr_gate(lg, film, work, script, tl, cfg=((script or {}).get("qa") or {}),
                      skip=bool(asr_skip))
@@ -3056,6 +3130,79 @@ def _qa_llm_cost_gate(lg, work, tl, script=None, routing_path="", cache_min=None
                        thresholds=res.get("thresholds") or {},
                        durationSec=res.get("durationSec"), records=res.get("records"))
     return res
+
+
+def _qa_platform_gate(lg, rep, tl, script, work, platform=""):
+    """G17 平台交付规格：按实测成片执行 platforms.check_delivery（单一真源）。
+
+    平台来源：显式 --platform > film.json.platform > work/intake.json 的推断值。
+    三档口径：fail（尺寸/比例/时长超限或未知平台）-> lg.fail；有未确认项（时长未知 /
+    时长上限未核对 / 尺寸未知）或无平台（n/a）-> lg.skip；否则 lg.ok（规格来源与安全区
+    提醒仍写进 detail 与 work/platform.json / gates.json 的 platform 块）。
+    """
+    title = "平台交付规格（画幅 / 比例 / 时长 / 安全区经验值）"
+    pc = _try_module("platformcheck")
+    if pc is None:
+        lg.skip("G17", title, "没有 platformcheck.py（平台交付规格没查，skipped != 通过）")
+        return None
+    pr = (rep or {}).get("probe") or {}
+    streams = pr.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"), {}) or {}
+    fmt = pr.get("format") or {}
+    width, height = v.get("width"), v.get("height")
+    dur_raw = fmt.get("duration")
+    try:
+        duration = float(dur_raw) if dur_raw is not None else None
+    except (TypeError, ValueError):
+        duration = None
+    if duration is not None and duration <= 0:
+        duration = None
+    try:
+        intake = pc.load_intake(work)
+    except Exception:                                   # noqa: BLE001
+        intake = None
+    try:
+        resolved = pc.resolve_platform(explicit=platform, film=script, intake=intake)
+    except ValueError as e:
+        _film_raw = str((script or {}).get("platform") or "").strip() if isinstance(script, dict) else ""
+        _raw = str(platform or "").strip() or _film_raw
+        _origin = (pc.ORIGIN_EXPLICIT if str(platform or "").strip() else
+                   (pc.ORIGIN_FILM if _film_raw else pc.ORIGIN_INTAKE))
+        block = pc.invalid_block(str(e), raw=_raw, origin=_origin)
+    else:
+        if resolved.get("id") is None:
+            block = pc.no_platform_block(resolved)
+        else:
+            safe, sub, lsize = (tuple(getattr(K, "SAFE", ())) or None,
+                                tuple(getattr(K, "SUB_BAND", ())) or None,
+                                (int(getattr(K, "W", 0)), int(getattr(K, "H", 0))))
+            try:
+                block = pc.check(resolved["id"], resolved=resolved,
+                                 width=width, height=height, duration_s=duration,
+                                 duration_source=("probe" if duration is not None else "unknown"),
+                                 size_source="probe",
+                                 layout_safe=safe, layout_sub_band=sub, layout_size=lsize)
+            except Exception as e:                      # noqa: BLE001
+                lg.fail("G17", title, "门禁自身失败：%s" % e)
+                print("   [FAIL][G17]", e)
+                return None
+    lg.platform = dict(block)
+    try:
+        pc.write_artifact(work, block)
+    except Exception as e:                              # noqa: BLE001
+        print("   [WARN] work/platform.json 没写成（报告仍由 gates.json 承载）：%s" % e)
+    status = block.get("status")
+    detail = str(block.get("detail") or "")
+    if status == "fail":
+        lg.fail("G17", title, detail)
+        print("   [FAIL][G17] " + detail)
+    elif status == "pass":
+        lg.ok("G17", title, detail)
+        print("   [platform] " + detail)
+    else:
+        lg.skip("G17", title, detail)
+        print("   [WARN][G17] %s（skipped != 通过）" % detail)
+    return block
 
 
 def _qa_transition_windows(tl, plan):
@@ -3329,7 +3476,11 @@ def st_review(tl, work, script, out_mp4, report_path=""):
     except Exception as e:                                  # noqa: BLE001
         gjd = {}
         print("   [WARN] gates.json 读不了（门禁摘要会缺）：%s" % e)
-    items = [x for x in (gjd.get("items") or []) if isinstance(x, dict)]
+    # 评审包的门禁摘要只列**机器质检门禁**：R1 由本回执的评分结果派生、signoff 是后续
+    # 人工签核、stale/proposal 随阶段重跑变化，把它们写进包的快照会在刷新 R1 后自相矛盾
+    # （PACKET 记「R1 fail 83.0」而权威 QC 已 pass 85.6），也会让包内容随签核漂移使回执过期。
+    items = [x for x in (gjd.get("items") or [])
+             if isinstance(x, dict) and str(x.get("id") or "") not in ("R1", "signoff", "stale", "proposal")]
     if items:
         cnt = {"pass": 0, "fail": 0, "skipped": 0}
         for x in items:
@@ -3357,25 +3508,46 @@ def st_review(tl, work, script, out_mp4, report_path=""):
         generated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     pj = os.path.join(outdir, "packet.json")
-    with open(pj, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, ensure_ascii=False, indent=1)
     md = os.path.join(outdir, "PACKET.md")
     brief = os.path.join(outdir, "REVIEWER-BRIEF.md")
-    with open(md, "w", encoding="utf-8") as fh:
-        fh.write(RP.packet_markdown(
-            manifest,
-            report_path=(os.path.relpath(rep, outdir) if os.path.exists(rep) else ""),
-            sheet_path=(os.path.relpath(sheet, outdir) if sheet else ""),
-            frames_dir="frames"))
-    try:
-        import reviewbrief as RB
-        with open(brief, "w", encoding="utf-8") as fh:
-            fh.write(RB.brief_markdown(manifest))
-        print("   任务单:", brief, "（评审范围 + 5 问 + 时限，派评审时直接发它）")
-    except Exception as e:                              # noqa: BLE001
-        print("   [WARN] REVIEWER-BRIEF.md 写不出来：%s" % e)
+    # 幂等：同一份成片 + 同一机器门禁状态重跑 review 阶段（例如评分通过后刷新 R1）时，
+    # 不再重写 packet/PACKET/BRIEF（否则仅一个 generatedAt 时间戳就让评审回执的
+    # bundleSha256 失效，刚通过的回执又变 stale，被迫多评一轮）。已有包与本次内容一致
+    # 就沿用旧的 generatedAt/字节。
+    prev_packet = _read_json_quiet(pj) or {}
+    same_core = False
+    if isinstance(prev_packet, dict):
+        _a = dict(manifest); _b = dict(prev_packet)
+        _a.pop("generatedAt", None); _b.pop("generatedAt", None)
+        same_core = (_a == _b)
+    if same_core:
+        manifest = prev_packet
+        print("   [review] 评审包内容未变：复用 packet.json / PACKET.md（不重写时间戳）")
+    else:
+        with open(pj, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=1)
+        with open(md, "w", encoding="utf-8") as fh:
+            fh.write(RP.packet_markdown(
+                manifest,
+                report_path=(os.path.relpath(rep, outdir) if os.path.exists(rep) else ""),
+                sheet_path=(os.path.relpath(sheet, outdir) if sheet else ""),
+                frames_dir="frames"))
+        try:
+            import reviewbrief as RB
+            with open(brief, "w", encoding="utf-8") as fh:
+                fh.write(RB.brief_markdown(manifest))
+            print("   任务单:", brief, "（评审范围 + 5 问 + 时限，派评审时直接发它）")
+        except Exception as e:                              # noqa: BLE001
+            print("   [WARN] REVIEWER-BRIEF.md 写不出来：%s" % e)
     print("   评审包:", md)
     print("   清单  :", pj)
+    # 结构化审片证据包（只读收集原产物，仅新增 work/review/EVIDENCE.json/.md）；失败不阻断评审包生成。
+    try:
+        import evidencepack as _EP
+        _ev = _EP.build(work=work)
+        print("   证据包:", os.path.join(outdir, "EVIDENCE.json"), "（state=%s）" % _ev.get("state"))
+    except Exception as _e:                              # noqa: BLE001
+        print("   [WARN] 证据包生成失败（不影响评审包）：%s" % _e)
     # ---- 评审回执复算（reviewscore.py）----
     # 独立评审最容易腐化的地方是"模型自己给的分数/结论直接当真"。这里只做一件事：
     # 如果评审已经把回执写成 work/review/REVIEW.json，就按固定权重**复算**一遍，
@@ -3386,23 +3558,67 @@ def st_review(tl, work, script, out_mp4, report_path=""):
     receipt = os.path.join(outdir, "REVIEW.json")
     score_note = "未评审（没有 work/review/REVIEW.json）：复算本次 skipped"
     score_payload = None
-    if os.path.exists(receipt):
+    auto_prepared = False
+    if not os.path.exists(receipt):
+        # 评审包刚生成/刷新完就顺手发放带 loop 绑定的回执模板：以前要人工补跑 reviewloop prepare，
+        # 漏掉后各个只读入口只能看到 no-receipt。prepare 只写模板与证据包，不评分。
+        try:
+            import reviewloop as RL
+            _prep = RL.prepare(work=work, out=out_mp4)
+            auto_prepared = bool(_prep.get("ok"))
+            if auto_prepared:
+                score_note = ("第 %s 轮回执模板已发放（%s）：待独立评审填写后运行 reviewloop.py score"
+                              % (_prep.get("round"), os.path.join(work, "review", "REVIEW.json")))
+                print("   回执模板:", os.path.join(work, "review", "REVIEW.json"),
+                      "（round %s，待评审填写）" % _prep.get("round"))
+            else:
+                score_note = "回执模板发放失败：%s" % _prep.get("message")
+                print("   [WARN]", score_note)
+        except Exception as e:                              # noqa: BLE001
+            score_note = "回执模板发放失败：%s" % e
+            print("   [WARN]", score_note)
+    if (not auto_prepared) and os.path.exists(receipt):
         try:
             import reviewscore as RS
             with open(receipt, encoding="utf-8") as fh:
                 payload = json.load(fh)
-            score_payload = RS.evaluate(payload)
-            with open(score_json, "w", encoding="utf-8") as fh:
-                json.dump(score_payload, fh, ensure_ascii=False, indent=1)
-            if score_payload.get("passed"):
-                score_note = "复算通过（%s 分，阻断 %d 条）-> %s" % (
-                    score_payload.get("weighted_score"), len(score_payload.get("blocking") or []),
-                    score_json)
+            _dims0 = payload.get("dimensions") if isinstance(payload, dict) and isinstance(payload.get("dimensions"), dict) else {}
+            _is_template = (isinstance(payload, dict) and not isinstance(payload.get("claimed"), dict)
+                            and not (payload.get("issues") or [])
+                            and all((not isinstance(v, dict)) or v.get("score") is None for v in _dims0.values()))
+            use_loop = os.path.exists(os.path.join(outdir, "LOOP.json")) \
+                or (isinstance(payload, dict) and isinstance(payload.get("loop"), dict))
+            if _is_template:
+                score_note = "回执模板已发放、尚未评分（评审者填写 dimensions/claimed 后再运行 score）"
+                print("   [note]", score_note)
+                score_payload = None
+            elif use_loop:
+                # 闭环回执经由 reviewloop 复算/归档/更新台账；SCORE.json 也由它写，防止这里用裸分数覆盖。
+                # 若它拒绝（过期/未发放/已评后篡改），返回 passed=false；status 会提示 prepare 新一轮。
+                import reviewloop as RL
+                score_payload = RL.score(work=work)
+                codes = score_payload.get("codes") or []
+                if not score_payload.get("passed"):
+                    score_note = "闭环复算不通过（%s 分，阻断 %s，codes=%s）-> %s" % (
+                        score_payload.get("weighted_score"),
+                        (score_payload.get("blocking") or ["无"])[:3], codes[:4], score_json)
+                else:
+                    score_note = "闭环复算通过（%s 分，轮 %s）-> %s" % (
+                        score_payload.get("weighted_score"), score_payload.get("round"), score_json)
             else:
-                score_note = "复算**不通过**（%s 分，阻断 %s）-> %s" % (
-                    score_payload.get("weighted_score"),
-                    (score_payload.get("blocking") or ["无"])[:3], score_json)
-            print("   评审复算:", score_note)
+                score_payload = RS.evaluate(payload)
+                with open(score_json, "w", encoding="utf-8") as fh:
+                    json.dump(score_payload, fh, ensure_ascii=False, indent=1)
+            if score_payload is not None:
+                if score_payload.get("passed"):
+                    score_note = "复算通过（%s 分，阻断 %d 条）-> %s" % (
+                        score_payload.get("weighted_score"), len(score_payload.get("blocking") or []),
+                        score_json)
+                else:
+                    score_note = "复算**不通过**（%s 分，阻断 %s）-> %s" % (
+                        score_payload.get("weighted_score"),
+                        (score_payload.get("blocking") or ["无"])[:3], score_json)
+                print("   评审复算:", score_note)
         except Exception as e:                              # noqa: BLE001
             score_note = "评审回执读不了/复算失败：%s" % e
             print("   [WARN]", score_note)
@@ -3779,6 +3995,12 @@ def _reload_ledger_from_disk(work, ledger):
         if isinstance(b, dict) and b.get("what"):
             ledger.bypassed.append(dict(what=str(b["what"]), why=str(b.get("why") or ""),
                                         at=float(b.get("at") or time.time())))
+    # 非条目摘要（G17 平台块 / G16 成本摘要）也要随旧账本一起恢复：accept 等独立命令不跑 qa，
+    # 只搬 items 会让报告里的平台专节与成本修复建议消失。仅在同指纹时走到这里。
+    for attr, key in (("platform", "platform"), ("llm_cost", "llmCost")):
+        old = d.get(key)
+        if getattr(ledger, attr, None) is None and isinstance(old, dict):
+            setattr(ledger, attr, dict(old))
     return n
 
 
@@ -4031,16 +4253,18 @@ def run_batch(a):
         # --layout 必须透传：父进程的 _early_layout 只作用于父进程，子进程是独立进程，
         # argv 里没有 --layout 就按横屏渲——批量出竖屏片会静默全变横屏。
         cmd += ["--layout", a.layout] if a.layout else []
+        cmd += ["--platform", a.platform] if a.platform else []
         # 逐条也成立的开关必须透传：父进程解析完就丢，等于用户写了 --jobs 4 却按单进程
         # 跑、写了 --force-tts 却复用旧旁白。
-        if int(a.jobs or 0) != 1:
-            cmd += ["--jobs", str(a.jobs)]
+        # 必须始终透传：a.jobs 在 main() 里已归一化（0→自动并行度），显式 --jobs 1 若被
+        # 条件过滤掉，子进程会按自动并行跑，批量串行语义静默丢失。
+        cmd += ["--jobs", str(a.jobs)]
         # --segments / --only-stale 是"帧阶段"的选择器：批量时不能让父进程解析完就丢，
         # 否则 --batch 下集体会退回全量重渲（用户以为只动了某几段）。
         if getattr(a, "segments", None):
             cmd += ["--segments", ",".join(str(int(x)) for x in a.segments)]
-        if getattr(a, "only_stale", False):
-            cmd.append("--only-stale")
+        if getattr(a, "segments", None) or getattr(a, "only_stale", False):
+            cmd.append("--resume")
         for _flag, _on in (("--resume", a.resume),
                            ("--force-tts", a.force_tts),
                            ("--force-music", a.force_music),
@@ -4325,6 +4549,8 @@ def main():
                     help="覆盖 G16 的可缓存前缀占比/命中率下限（缺省 0.80）")
     ap.add_argument("--llm-output-budget", type=int, default=None,
                     help="覆盖 G16 的输出 token 预算基数（缺省 8000，另加 2500/分钟）")
+    ap.add_argument("--platform", default="",
+                    help="显式目标平台 id/别名（G17 平台交付规格；缺省读 film.json 的 platform，再退到 work/intake.json 的推断值）")
     ap.add_argument("--no-cost", action="store_true",
                     help="不写 work/cost.jsonl（默认写：每个 stage 一行实测耗时，事后归因靠它）")
     # ---- 批量 / 画质门禁 ----
@@ -4404,7 +4630,12 @@ def main():
                 if isinstance(_v, bool):
                     _argv.append(_flag)
                 elif isinstance(_v, list):
-                    _argv.extend([_flag] + [str(x) for x in _v])
+                    if _k == "segments":
+                        # --segments 是单值逗号列表（argparse 只收一个值）；归一化成 ["3","7"]
+                        # 后再逐项展开会变成 --segments --segments 3 7，重入直接 argparse exit 2。
+                        _argv.extend([_flag, ",".join(str(x) for x in _v)])
+                    else:
+                        _argv.extend([_flag] + [str(x) for x in _v])
                 else:
                     _argv.extend([_flag, str(_v)])
             _argv.extend(["--stage", _st, "--jobs", str(a.jobs)])
@@ -4794,6 +5025,15 @@ def main():
         print("没有发现过时的阶段（按 work/manifest.json 判断）。")
         return 0
 
+    # ---- 提案闸提前：--stage all 会依次跑 style/tts/score/cues/audio，旧位置在 frames
+    # 分支里，提案 stale 时 TTS/配乐/混音全部白跑后才失败（实测多花一整轮）。
+    # 放在 explain（只读）与 preview 之后，只拦真正进入出片阶段的 all / frames。
+    _proposal_gate_done = False
+    if stage in ("all", "frames") and not a.preview:
+        _proposal_gate_done = True
+        if not _proposal_gate(a):
+            return 1
+
     # ---- accept：人工签核一道闸（写 work/signoff.json，绑内容指纹）----
     if stage == "accept":
         if not a.gate:
@@ -5031,7 +5271,8 @@ def main():
         st_qa._llm_output_budget = a.llm_output_budget
         errs = st_qa(a.out, tl, a.work, scenes_mod=mod, script=script,
                      vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
-                     asr_skip=bool(a.qa_quick or a.no_asr), engine=engine)
+                     asr_skip=bool(a.qa_quick or a.no_asr), engine=engine,
+                     platform=a.platform)
         _stage_end("qa", _t0)
         _check_signoff("qa")
         rc = _finish_gates(a)
@@ -5040,7 +5281,7 @@ def main():
     if stage in ("all", "frames", "mux"):
         # ---- 提案闸：出片前必须先有已确认的设计 ----
         # 放在最前面（before ensure_tl/preflight/st_frames）：渲完再拦等于白渲。
-        if stage in ("all", "frames"):
+        if stage in ("all", "frames") and not _proposal_gate_done:
             if not _proposal_gate(a):
                 return 1
         tl = tl if stage == "all" else ensure_tl()
@@ -5091,7 +5332,8 @@ def main():
                 st_qa._llm_output_budget = a.llm_output_budget
                 errs = st_qa(film, tl, a.work, scenes_mod=mod, script=script,
                              vmaf_mode=("off" if a.qa_quick and not a.vmaf else a.vmaf),
-                             asr_skip=bool(a.qa_quick or a.no_asr), engine=engine)
+                             asr_skip=bool(a.qa_quick or a.no_asr), engine=engine,
+                             platform=a.platform)
                 _stage_end("qa", _t0)
                 rc = _finish_gates(a)
                 if errs or rc:

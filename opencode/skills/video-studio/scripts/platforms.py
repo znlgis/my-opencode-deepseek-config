@@ -226,6 +226,11 @@ def _canonical(platform_id):
     return key
 
 
+def canonical_id(platform_id):
+    """公开的规范化入口：别名/大小写 -> 规范 id；None/空串 -> None；未知 -> ValueError。"""
+    return _canonical(platform_id)
+
+
 # ---------------------------------------------------------------- 平台识别
 
 def score_platforms(text):

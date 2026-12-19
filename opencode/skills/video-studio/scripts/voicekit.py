@@ -883,7 +883,7 @@ def calibrate_voice(voice_id, cache_path=None, text=None):
         try:
             r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", mp3,
                                 "-ac", "1", "-ar", "24000", "-sample_fmt", "s16", wav],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0:
                 raise RuntimeError((r.stderr or "")[-200:])
             m = _measure_wav(wav, text)

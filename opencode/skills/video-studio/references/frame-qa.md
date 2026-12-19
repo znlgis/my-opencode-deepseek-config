@@ -109,7 +109,7 @@ G13 的判据是"对同一场景取若干关键帧、渲染并比对文字框"�
 自检 #98 用"复刻旧算法的伪渲染器"做负例：采样窗口一旦回退，这条立刻红。
 
 同一模块还多了一条**同帧重复文字**判据（归一化后相同 → warning）：它不是几何压盖，
-而是"同一句话在屏幕上出现两遍"（典型成因：中部标签缺省回退 `sub`），旧判据一条都不报。
+而是"同一句话在屏幕上出现两遍"（旧版中部标签缺省回退 `sub` 是典型成因），旧判据一条都不报。
 
 ### 2.2 `flicker_scan` — 单帧闪烁
 
@@ -279,8 +279,10 @@ drift[t] = max over 8x8 blocks of mean |F[t] - F[t-lag]| * 255     (lag = FLAT_L
    "`sync` 一条都没判"从 warning 升级为 error。`render.py` 的 `qa` stage 调 `report()` 时
    自动继承该环境变量，所以 CI 里设一次就够。
 
-`deep.json` 里现在还有一份 `sync_info`（`anchors / same / judged / blockers`），用来看
+`deep.json` 里现在还有一份 `sync_info`（`anchors / same / judged / judged_any / blockers`），用来看
 "到底判了几条"。**`sync: []` + `judged: 0` 就是"没在查"**，不要读成"零超差"。
+`judged` 只统计 cue 自带 `visual_at` 锚点与同 kind（mode=same）配对；异 kind 的容差内 near
+命中只计入 `judged_any` 作诊断佐证，不冲抵 `judged`，因此不会让 `require_sync` 误以为已判定。
 
 两条路任选：
 

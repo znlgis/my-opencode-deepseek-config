@@ -287,7 +287,15 @@ def evaluate(payload):
                                    "issues[%d] 必须是对象 {id, severity, status, dimension, evidence}，"
                                    "收到 %r" % (index, issue)))
             continue
-        issue_id = str(issue.get("id") or ("issues[%d]" % index))
+        raw_id = issue.get("id")
+        issue_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not issue_id:
+            # 缺 id 的问题无法跨轮追踪/写台账。schema 一直要求 id 必填；执行器旧实现用
+            # issues[i] 兜底，导致 schema 拒绝的回执被 reviewscore 判 ok。这里与 schema 对齐：
+            # error（不再兜底放行），后续字段检查仍用一个临时名以便报告可读。
+            errors.append(_finding("ISSUE_ID_REQUIRED:issues[%d]" % index,
+                                   "issues[%d] 缺 id（必须是非空字符串）：台账/跨轮追踪靠 id 定位，不能匿名" % index))
+            issue_id = "issues[%d]" % index
         severity = issue.get("severity")
         status = issue.get("status")
         if issue_id in seen_ids:

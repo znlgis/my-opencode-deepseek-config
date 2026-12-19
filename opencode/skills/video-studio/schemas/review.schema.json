@@ -1,0 +1,464 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/znlgis/dsh-video-studio-skill/schemas/review.schema.json",
+  "title": "video-studio REVIEW.json（独立审片回执契约）",
+  "description": "审片回执 REVIEW.json 的字段契约（draft-07 现行风格，$schema 为 http 方言）。真正的判定器只有一份：skills/video-studio/scripts/reviewscore.py 的 evaluate()；闭环扩展（材料绑定、过期、视觉证据、跨轮台账）的判定器是 scripts/reviewloop.py，本文件只是给人与编辑器看的字段说明，不是执行器。schema 层不重写加权/门槛/自证一致性这些跨字段规则——它们只有 reviewscore 能查。兼容口径：只把 reviewscore 会判为 error 的结构写成硬约束（dimensions 必填且为对象；issues 每项 severity/status 合法、RESOLVED 要 fix_revision；claimed 为对象时四项类型要对）；reviewscore 只是 warning 的（claimed 缺失/字段不全、阻断问题缺 evidence）不在此判死。dimension 的 score 可省略（等价于 null/未评，由 reviewscore 记入 skipped_dimensions 并照常判核心维度）；issue.id 必须是非空字符串——缺 id 时 reviewscore 报 ISSUE_ID_REQUIRED，不再用 issues[i] 兜底放行。额外的 loop / _instructions 等扩展键允许存在：reviewscore 忽略它们，reviewloop 用 loop 块验证回执由本工具发放、绑定的是当前材料。",
+  "type": "object",
+  "required": [
+    "dimensions"
+  ],
+  "properties": {
+    "dimensions": {
+      "type": "object",
+      "description": "8 个固定维度的评分与证据。score ∈ 0..100 的数字或 null；null 不计入分母，但权重 >= 2.0 的核心维度（story / visual）为 null 时 reviewscore 报 REVIEW_CORE_DIMENSION_UNSCORED，整份评审不成立。非 null 维度必须给非空 evidence，否则 MISSING_EVIDENCE:<dim>。缺某个维度键等价于 null。",
+      "properties": {
+        "story": {
+          "$ref": "#/definitions/dimension"
+        },
+        "visual": {
+          "$ref": "#/definitions/dimension"
+        },
+        "audio": {
+          "$ref": "#/definitions/dimension"
+        },
+        "pace": {
+          "$ref": "#/definitions/dimension"
+        },
+        "subtitle": {
+          "$ref": "#/definitions/dimension"
+        },
+        "consistency": {
+          "$ref": "#/definitions/dimension"
+        },
+        "platform": {
+          "$ref": "#/definitions/dimension"
+        },
+        "delivery": {
+          "$ref": "#/definitions/dimension"
+        }
+      },
+      "additionalProperties": true
+    },
+    "issues": {
+      "type": "array",
+      "description": "本轮发现的问题（可含上轮带入的 carried=true 项）。severity ∈ CRITICAL/MAJOR/MINOR；status ∈ OPEN/IN_PROGRESS/RESOLVED/VERIFIED/WONT_FIX（全大写）。reviewscore 口径：severity 为 CRITICAL/MAJOR 且 status != VERIFIED 的问题都算阻断（RESOLVED、WONT_FIX 也算）。标 RESOLVED 必须带非空 fix_revision；否则 ISSUE_REPAIR_ARTIFACT_REQUIRED。owner_stage 是默认按 dimension 映射的角色（story→script、visual→visual、audio→audio、pace→editing、subtitle→subtitle、consistency→design、platform→platform、delivery→delivery），显式写了优先；台账里的责任角色跨轮不可变（OWNER_CHANGED）。fix_revision 是修复版本；VERIFIED 需要上轮台账已是 RESOLVED 且当前 revision（fix_revision 或 --revisions 的 owner_stage 值）与修复版本一致，否则 VERIFY_BEFORE_FIX。",
+      "items": {
+        "$ref": "#/definitions/issue"
+      }
+    },
+    "claimed": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "评审者自填的四项汇总，reviewscore 逐项与复算值比对：不一致 -> REVIEW_*_MISMATCH 且 passed 强制 false。模板初始为 null；声称通过必须填全并与复算一致。weighted_score 为数字或 null；blocking_issue_count 为整数（布尔不算）；passed / delivery_allowed 必须是 JSON 布尔。",
+      "properties": {
+        "weighted_score": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "blocking_issue_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "delivery_allowed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "weighted_score",
+        "blocking_issue_count",
+        "passed",
+        "delivery_allowed"
+      ],
+      "additionalProperties": true
+    },
+    "loop": {
+      "type": "object",
+      "description": "reviewloop.py 发放模板时写入的闭环绑定块。评审者必须原样保留；reviewloop.py score 校验 receiptId 是否本工具发放、轮次是否当前轮、bundleSha256/contentHash 是否与发放时及当前材料一致，任何不符都判过期/不可信且不写台账。status 命令也会检查。没有该块的手写/旧式回执不能由 reviewloop 放行（reviewscore 仍按原规则单独复算，行为不变）。",
+      "required": [
+        "schema",
+        "receiptId",
+        "round",
+        "bundleSha256",
+        "contentHash",
+        "binding"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "receiptId": {
+          "type": "string",
+          "minLength": 8,
+          "pattern": "^[0-9a-fA-F]+$"
+        },
+        "round": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issuedAt": {
+          "type": "string"
+        },
+        "bundleSha256": {
+          "$ref": "#/definitions/sha256"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "binding": {
+          "$ref": "#/definitions/binding"
+        },
+        "evidence": {
+          "type": "object",
+          "description": "prepare 时 evidencepack 的摘要（非绑定材料，仅提示）",
+          "properties": {
+            "fingerprint": {
+              "$ref": "#/definitions/sha256OrNull"
+            },
+            "state": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "_instructions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "发给评审者的填写说明（非判定输入）"
+    }
+  },
+  "definitions": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sha256OrNull": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "textOrEmpty": {
+      "type": [
+        "string",
+        "array",
+        "object",
+        "number",
+        "boolean",
+        "null"
+      ]
+    },
+    "dimension": {
+      "type": "object",
+      "required": [
+        "evidence"
+      ],
+      "properties": {
+        "score": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100,
+          "description": "0–100 的数字或 null；**可省略**（等价于 null/未评，执行器按跳过该维处理并记入 skipped_dimensions）。全维度都未评或核心维度 story/visual 未评仍会报错，不能靠省略绕过。"
+        },
+        "evidence": {
+          "description": "评分依据（帧文件名、时间码、报告行、原文摘录）。score 非 null 时必须非空（字符串去空白/数组/对象非空），否则 reviewscore 报 MISSING_EVIDENCE:<dim>。"
+        }
+      },
+      "additionalProperties": true
+    },
+    "issue": {
+      "type": "object",
+      "required": [
+        "id",
+        "severity",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "跨轮追踪用的唯一 id（重复只在 reviewscore 里 warning，但会让台账适配拒绝写回）"
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "CRITICAL",
+            "MAJOR",
+            "MINOR"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "OPEN",
+            "IN_PROGRESS",
+            "RESOLVED",
+            "VERIFIED",
+            "WONT_FIX"
+          ]
+        },
+        "dimension": {
+          "type": "string",
+          "description": "所属维度 id（story/visual/audio/pace/subtitle/consistency/platform/delivery）或自由标签；新问题缺 owner_stage 时用它取默认责任角色"
+        },
+        "evidence": {
+          "description": "证据（帧号/时间码/文件名/原文）。阻断问题缺 evidence 在 reviewscore 里是 warning，但报告应补。"
+        },
+        "fix_revision": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "修复后的 revision（RESOLVED 必填；VERIFIED 时也作为 revision 证据之一）"
+        },
+        "owner_stage": {
+          "type": "string",
+          "description": "责任角色标签，需与 --revisions 的键一致；老问题不可变更"
+        },
+        "closed_by": {
+          "type": "string",
+          "description": "关闭/验证人（可选）"
+        },
+        "carried": {
+          "type": "boolean",
+          "description": "true = 由 reviewloop.prepare 从上轮台账种子带入的未闭合项；不是本轮已验收的凭据"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "RESOLVED"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "fix_revision"
+            ],
+            "properties": {
+              "fix_revision": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": true
+    },
+    "material": {
+      "type": "object",
+      "required": [
+        "role",
+        "path",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "description": "packet.json / PACKET.md / REVIEWER-BRIEF.md / _source.json / _sheet.png / frame:<实际文件名>"
+        },
+        "path": {
+          "type": "string",
+          "description": "项目相对路径（正斜杠）；在项目外时为绝对路径"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "$ref": "#/definitions/sha256"
+        }
+      },
+      "additionalProperties": false
+    },
+    "binding": {
+      "type": "object",
+      "description": "发放模板时对评审包实际存在材料的打包快照：packet.json、PACKET.md、REVIEWER-BRIEF.md、_source.json、_sheet.png 与 frames/ 下实际存在的帧文件。任何一张材料变化/增删都会改变 bundleSha256。",
+      "required": [
+        "schema",
+        "bundleSha256",
+        "contentHash",
+        "materials",
+        "expectedFrames",
+        "foundFrames",
+        "sheet",
+        "visualAvailable",
+        "packetComplete"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1
+        },
+        "bundleSha256": {
+          "$ref": "#/definitions/sha256"
+        },
+        "contentHash": {
+          "type": "string"
+        },
+        "packetSha256": {
+          "$ref": "#/definitions/sha256OrNull"
+        },
+        "materials": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/definitions/material"
+          }
+        },
+        "expectedFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "foundFrames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sheet": {
+          "type": "boolean"
+        },
+        "visualAvailable": {
+          "type": "boolean"
+        },
+        "packetComplete": {
+          "type": "boolean"
+        },
+        "missingMaterials": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "frameSource": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "examples": [
+    {
+      "schema": 1,
+      "_comment": "模板状态：8 维都是 null + 空证据，尚未评审；直接交 score 会得到 passed=false（REVIEW_NO_SCORED_DIMENSIONS / REVIEW_CORE_DIMENSION_UNSCORED）。",
+      "dimensions": {
+        "story": {
+          "score": null,
+          "evidence": ""
+        },
+        "visual": {
+          "score": null,
+          "evidence": ""
+        },
+        "audio": {
+          "score": null,
+          "evidence": ""
+        },
+        "pace": {
+          "score": null,
+          "evidence": ""
+        },
+        "subtitle": {
+          "score": null,
+          "evidence": ""
+        },
+        "consistency": {
+          "score": null,
+          "evidence": ""
+        },
+        "platform": {
+          "score": null,
+          "evidence": ""
+        },
+        "delivery": {
+          "score": null,
+          "evidence": ""
+        }
+      },
+      "issues": [],
+      "claimed": null
+    },
+    {
+      "_comment": "不带 loop 的最小已填回执（例如旧流程或 reviewscore 单测）：reviewscore 可复算；reviewloop 要求先 prepare 发放绑定模板，否则判 RECEIPT_BINDING_MISSING。",
+      "dimensions": {
+        "story": {
+          "score": 88,
+          "evidence": "film.json lines 与 storyboard 对照"
+        },
+        "visual": {
+          "score": 86,
+          "evidence": "work/review/_sheet.png；frames/01_c2_settle_12.30s.png"
+        },
+        "audio": {
+          "score": 90,
+          "evidence": "out/QC-REPORT.md 响度/真峰实测行"
+        },
+        "pace": {
+          "score": 85,
+          "evidence": "work/timeline.json 各段 hold"
+        },
+        "subtitle": {
+          "score": 90,
+          "evidence": "frames/ 字幕带截图"
+        },
+        "consistency": {
+          "score": 87,
+          "evidence": "work/design.json 配色对照"
+        },
+        "platform": {
+          "score": 90,
+          "evidence": "成片 1080x1920 实测"
+        },
+        "delivery": {
+          "score": 84,
+          "evidence": "out/QC-REPORT.md skipped 项说明"
+        }
+      },
+      "issues": [
+        {
+          "id": "C1",
+          "severity": "MAJOR",
+          "status": "OPEN",
+          "dimension": "visual",
+          "evidence": "frames/01_c2_settle_12.30s.png 标题压住中部标签（s2@12.30s）"
+        }
+      ],
+      "claimed": {
+        "weighted_score": 87.41,
+        "blocking_issue_count": 1,
+        "passed": false,
+        "delivery_allowed": false
+      }
+    }
+  ]
+}

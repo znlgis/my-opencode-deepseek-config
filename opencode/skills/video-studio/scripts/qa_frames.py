@@ -1112,20 +1112,26 @@ def _sync_coverage(cues, events, tol=SYNC_TOL) -> dict:
         typ = str(c.get("type") or "").strip().lower()
         if typ in {_event_kind(e) for e in compat}:
             same += 1
-        matched = _match_cue(c, compat, tol)[1] is not None
+        ev, dt, mode = _match_cue(c, compat, tol)
+        matched = ev is not None and dt is not None
         if matched:
             judged_any += 1
-        # 只有"同名 kind 配对成功"才算按约定判过（锚点上面已单独计入）
-        if matched and any(_event_kind(e) == typ for e in compat):
+        # 只有"同名 kind 配对成功"（mode == "same"）才算按约定判过（锚点上面已单独计入）。
+        # 不能拿"存在同名 kind 且 _match_cue 命中了某个异 kind"当依据：near 只是异 kind
+        # 在容差内的巧合佐证，同名事件可能远在搜索窗外——那会让 judged 虚高、require_sync 失效。
+        if matched and mode == "same":
             judged += 1
     return {"cues": len(cues), "anchors": anchors, "same": same,
             "judged": judged, "judged_any": judged_any, "src_skipped": src_skipped}
 
 
 def _load_shots(shots_json) -> list:
-    """镜头切点（秒）。支持三种写法：
-      ["s04","s05"] 或 [{"id":"s04"}, ...]  —— 从 timeline.json 的同目录 work/ 里查，
-      或直接给秒数 [12.5, 33.1]。
+    """镜头切点（秒）。支持这几种写法：
+      [12.5, 33.1]                          —— 直接给秒数；
+      [{"t": 12.5}, {"start": 33.1}]        —— 带时间字段的条目；
+      {"shots": [12.5, 33.1]}               —— 只带 shots 秒数列表的 JSON；
+      timeline.json（`scenes[].shot_start` / `start`）—— 与 CLI --help 一致，按场景切点推导。
+    数组里的段落 id 字符串（["s04","s05"]）忽略：交给调用方传秒数更可靠，避免猜错时间轴。
     查不到就返回空表（**不报错**）：白名单是"少一次误报"的优化，不该让质检跑不起来。
     """
     if not shots_json:
@@ -1133,19 +1139,46 @@ def _load_shots(shots_json) -> list:
     try:
         if isinstance(shots_json, (list, tuple)):
             data = list(shots_json)
+        elif isinstance(shots_json, dict):
+            data = shots_json
         else:
             with open(str(shots_json), "r", encoding="utf-8") as fh:
                 data = json.load(fh)
     except (OSError, ValueError):
         return []
+    rows = None
+    if isinstance(data, dict):
+        # 顶层对象（timeline.json 或 {"shots": [...]}）：不是可迭代的切点表，必须显式取字段；
+        # 旧实现直接 for item in data，把键名字符串逐个跳过，切点白名单静默失效。
+        if isinstance(data.get("shots"), list):
+            rows = data.get("shots")
+        elif isinstance(data.get("scenes"), list):
+            rows = data.get("scenes")
+            out = []
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                for k in ("shot_start", "start"):
+                    v = item.get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        out.append(float(v))
+                        break
+            return sorted(set(round(x, 3) for x in out if x > 0))
+        else:
+            return []
+    elif isinstance(data, (list, tuple)):
+        rows = data
+    if not isinstance(rows, (list, tuple)):
+        return []
     out = []
-    for item in data or []:
-        if isinstance(item, (int, float)):
+    for item in rows:
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
             out.append(float(item))
         elif isinstance(item, dict):
             for k in ("t", "start", "at"):
-                if isinstance(item.get(k), (int, float)):
-                    out.append(float(item[k])); break
+                v = item.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    out.append(float(v)); break
         elif isinstance(item, str):
             # 段落 id：交给调用方传秒数更可靠，这里忽略（避免猜错时间轴）
             continue
@@ -1261,9 +1294,10 @@ def _load_cues(cues_json):
                    "或把某个 cue 故意改错 0.3 s 重跑做反证。" % (len(cue_types), len(ev_kinds)))
             warns.append(msg)
             info["blockers"].append(msg)
-        elif cov["judged"] == 0 and cov.get("judged_any", 0) == 0:
-            # 同名 kind 有，但一条 dt 都算不出来：事件全落在 SYNC_SAME_WIN 搜索窗之外，
-            # 或全被 src 过滤掉了。sync_check 同样"零超差"通过——必须让人看见。
+        elif cov["judged"] == 0:
+            # 同名 kind 有或只有异 kind 佐证，但一条同 kind 的 dt 都算不出来：同名事件全落在
+            # SYNC_SAME_WIN 搜索窗之外，或全被 src 过滤掉了。near 佐证不能顶替同 kind 判定；
+            # sync_check 同样"零超差"通过——必须让人看见，require_sync 时升级成 error。
             msg = ("音画同步检查可能没生效：%d 条 cue 里没有一条能判定 dt"
                    "（同名事件都不在 %.1f s 搜索窗内，或 src 时间基准不同）。"
                    "sync 为空不代表同步正确——请核对 events 的时间基准与时刻，"
@@ -2219,7 +2253,28 @@ def selftest() -> int:
                 return False, "require_sync 没把'没查'升级成 error：%s" % (rep_rs_bad["errors"],)
             if any("没有 events 字段" in w for w in rep_rs_bad["warnings"]):
                 return False, "升级为 error 后 warning 没有去重：%s" % (rep_rs_bad["warnings"],)
-            return True, "visual_at 锚点自校验（dt=+0.3 报错）；require_sync 升级/去重正确"
+            # 同 kind 窗外 + 异 kind 近命中：near 只是佐证，不能把 judged 冲抵成 1（require_sync 必须报未判）。
+            near_only = {"cues": [{"t": 0.5, "type": "impact"}],
+                         "events": [{"t": 100.0, "type": "impact", "src": "pil"},
+                                    {"t": 0.52, "type": "flash", "src": "pil"}]}
+            cov_near = _sync_coverage(near_only["cues"], near_only["events"])
+            if cov_near.get("judged") != 0:
+                return False, "异 kind 近命中把 judged 冲抵成非 0：%s" % (cov_near,)
+            rep_near = report(bad_mp4, cues_json=near_only, require_sync=True)
+            if not any("音画同步门禁未执行" in e for e in rep_near["errors"]):
+                return False, "同 kind 窗外 + 近异 kind 时 require_sync 没有报未判：%s" % (rep_near["errors"],)
+            # timeline.json 直接作为 --shots 时必须读出场景切点，而不是静默空表
+            tl_shots = os.path.join(tmp, "shots_timeline.json")
+            with open(tl_shots, "w", encoding="utf-8") as fh:
+                json.dump({"fps": 30, "total": 10.0, "scenes": [
+                    {"id": "s1", "start": 0.0, "end": 4.0},
+                    {"id": "s2", "start": 4.0, "end": 8.5}]}, fh)
+            # 切点是场景边界（跳过 0 起点与片尾结束点）：两个场景只在 4.0s 处切换。
+            if _load_shots(tl_shots) != [4.0]:
+                return False, "timeline.json 的切点没被 --shots 读出：%r" % (_load_shots(tl_shots),)
+            if _load_shots({"shots": [1.0, 2.5]}) != [1.0, 2.5]:
+                return False, "shots 对象形式的切点没被读出"
+            return True, "visual_at 锚点自校验（dt=+0.3 报错）；require_sync 升级/去重正确；异 kind 佐证不冲抵 judged；timeline.json 切点可读"
 
         def c_fastflash():
             """快速运动段 + 单帧白闪：不允许静默放过，至少进 warning 或 error。"""

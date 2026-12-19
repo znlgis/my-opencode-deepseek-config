@@ -1,7 +1,7 @@
-# 账本门禁：渲前预检 / VMAF / ASR / 卡点 / 时长下限 / 独立终检
+# 账本门禁：渲前预检 / VMAF / ASR / 卡点 / 时长下限 / 平台交付规格 / 独立终检
 
 > 本页讲账本里的这几行：`G0` 渲前预检 · `G11` 全片 VMAF · `G12` ASR 回读 ·
-> `G14` 卡点网格 · `G15` 时长下限 · `R1` 独立终检。`G10` 词级时间戳在
+> `G14` 卡点网格 · `G15` 时长下限 · `G17` 平台交付规格 · `R1` 独立终检。`G10` 词级时间戳在
 > [word-timeline.md](word-timeline.md)；`G13` 版式文字冲突在 [frame-qa.md](frame-qa.md)；
 > 方法论与可复制代码（G0–G8）在 [quality-gates.md](quality-gates.md)。
 
@@ -15,6 +15,7 @@
 | `scripts/qavmaf.py` | `G11` | `qa` 收尾，全片逐帧 | 29 s 片 **14.2 s**（同机负载高时 28.8 s） | `--vmaf off` / `"qa": {"vmaf": {"mode": "off"}}` |
 | `scripts/beatgrid.py` | `G14` | `qa` 收尾（只读 beat_data.json + cues.json） | 不跑 ffmpeg，毫秒级 | 本片没有 `beat:`/`bar:` 锚点 → `skipped`（判锚点，不看有没有 music.wav） |
 | `scripts/qaasr.py` | `G12` | `qa` 收尾，转写成片音轨 | 29 s 片 **8.7 s**（faster-whisper small / CPU） | `"qa": {"asr": {"enabled": false}}` |
+| `scripts/platformcheck.py` | `G17` | `qa` 收尾（读 probe 实测宽高/时长） | 纯标准库，毫秒级 | 无平台 -> `skipped`（n/a）；显式 `--platform` / `film.json.platform` / `work/intake.json` 推断 |
 
 ---
 
@@ -426,7 +427,63 @@ stills 也照出，但画的是旧图。
 
     [layout] 这些改动**影响声音**，work/tts.json 是旧的，画面对不上旁白：
        text/kind 改了：l05
-       修法：重跑 --stage tts（没改的句子命中缓存，只补改动的）
+    修法：重跑 --stage tts（没改的句子命中缓存，只补改动的）
+
+## 3.11 G17：平台交付规格（--stage qa）
+
+### 3.11.1 为什么单独一条
+
+`platforms.py` 早就有规格矩阵与 `check_delivery()`，但预检与 `qa` 从未调用它——成片可以 16:9
+横屏发抖音、也可以超过时长上限，直到上传后才发现。G17 只做**接入**：判定数字全部来自
+`platforms.py`（不编造官方数值、不联网核对最新规则、不自动上传发布）。
+
+### 3.11.2 平台从哪来 / 什么时候跑
+
+优先级：显式 `--platform` > `film.json` 的 `platform` 字段 > `work/intake.json` 的 `platform`
+（`intake.detect_platform` 的关键词推断，带 `platform_inferred` 提醒，不当显式确认）。
+都没有 -> 平台块 `status=n/a`、G17 记 `skipped`（**不默认 generic、不冒充通过**）。
+
+- `render.py --stage qa`（`all` 收尾同样调用）：用 probe 的实测视频流宽高与 `format.duration`。
+- `make.py verify --platform ...` / `auto --platform ...` 透传；`make.py next` 打印当前解析到的
+  平台（只读，不跑 check_delivery）；`make.py report` 摘 QC 报告的 `| 目标平台 |` 与 `| 平台结论 |`。
+- `precheck.py` 的 G17 静态侧见 [precheck.md](precheck.md)：尺寸取 `film.video`，时长只取
+  `work/timeline.json` 的 total，没有就 `skipped`。
+
+### 3.11.3 判据与三档状态
+
+| 情况 | 平台块 status | 账本 G17 |
+|---|---|---|
+| 没有目标平台 | `n/a` | `skipped`（文案写明 n/a，不是通过） |
+| 未知平台 id / 类型不是字符串 | `fail`（`unknown_platform`） | `fail` |
+| `check_delivery` 的 fails：尺寸 / 比例差 >2% / 超时长上限 | `fail` | `fail`（阻断） |
+| 交付尺寸未知 / 时长未知 / 平台时长上限未核对（视频号、小红书） | `skipped`（`unverified` 列出未确认项） | `skipped` |
+| 以上都没有 | `pass`（提醒仍保留） | `pass` |
+
+提醒（`warns`，不改变 check_delivery 的 ok，但写进 detail / 报告；不影响退出码，`--strict-gates`
+只把 skipped 当失败）：
+
+- `spec_observed_not_official`：规格来源 `observed`（生产规格表快照，非官方逐条核对）；
+- `spec_inferred`：规格来源 `inferred`（如视频号 / generic，不能当官方规格引用）；
+- `duration_limit_unverified`：`max_duration_s=None` 且平台在未核对名单（None ≠ 无上限）；
+- `platform_inferred`：目标平台来自 intake 关键词推断；
+- `orientation_mixed`：画幅方向不一致；
+- `safe_area_layout_exceeds` / `safe_area_subtitle_exceeds`：当前布局的正文安全区 / 字幕带超出
+  平台**经验**安全区（仅当画布尺寸与平台规格一致时比较）。
+
+安全区：`platforms.py` 的百分比是排版经验值，报告照抄来源三档与 `verified_at`，并给出参考像素
+矩形；不要把它当平台官方数值。
+
+### 3.11.4 输出在哪
+
+- `work/gates.json`：`items` 里一条 id=`G17`（状态为 pass/fail/skipped），另存 `platform` 块；
+- `work/platform.json`：同一份平台块（`--stage qa` 写出）；
+- `out/QC-REPORT.md`：顶部 `| 目标平台 |` 行 + 「三·六、平台交付规格（G17）」专节（目标平台 /
+  平台来源 / 规格来源与快照 / 规格依据 / 安全区经验值 / 实测 / 平台结论 / 平台缺口 / 缺口与建议）；
+- `python platformcheck.py --film ... --work ... [--platform ...] [--out out/PLATFORM-CHECK.md]`：
+  独立的平台交付规格检查单（不自动上传发布，不声称官方最新）。
+
+退出码延续账本口径：G17 fail 让命令非 0；skipped 默认 0、`--strict-gates` 下非 0。`make.py`
+的汇总与 `verify` 都按同一份日志/报告显示，不另算一套。
 
 ## 4. 三道门禁一起关掉会怎样
 

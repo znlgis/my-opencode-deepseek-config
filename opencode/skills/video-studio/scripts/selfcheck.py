@@ -505,6 +505,31 @@ def t_music_plan():
     assert K.music_plan({}, True)[0] == "file", "缺省时外部 music.wav 兼容链断了"
     assert K.music_plan({}, False)[0] == "none", "缺省且什么都没有时应判 none"
     assert K.music_plan({"music": {"chords": [[220.0, 261.6]]}}, False)[0] == "bed", "和弦床兼容链断了"
+    # design.audio.music.file / film.json 顶层 music.file 必须真的流到渲染判定：
+    # 以前校验接受 file 却只认 work/music.wav，合法设计到出片被判 missing-file。
+    import tempfile as _tf2
+    import render as _R2
+    import designkit as _DK2
+    _d2 = _tf2.mkdtemp()
+    _bgm = os.path.join(_d2, "外部 配乐.wav")
+    with open(_bgm, "wb") as _fh2:
+        _fh2.write(b"RIFF")
+    assert K.music_plan({"music": {"mode": "file", "file": _bgm}}, False)[0] == "file", \
+        "music.file 指向存在的文件仍被判 missing-file"
+    _miss = K.music_plan({"music": {"mode": "file", "file": os.path.join(_d2, "不存在.wav")}}, False)
+    assert _miss[0] == "missing-file" and "不存在.wav" in _miss[1], "缺文件时应报 missing-file 并点名路径：%r" % (_miss,)
+    _design2 = json.loads(json.dumps(json.load(open(os.path.join(os.path.dirname(HERE), "assets", "design_fixture.json"),
+                                                     encoding="utf-8"))))
+    _design2["audio"]["music"]["mode"] = "file"
+    _design2["audio"]["music"]["file"] = _bgm
+    assert not _DK2.validate_design(_design2), "带 music.file 的合法设计不该报错"
+    _plan2 = _DK2.design_to_plan(_design2)
+    assert _plan2["music"].get("file") == _bgm, "design_to_plan 没把 music.file 带进计划"
+    _sc2 = {"title": "t", "lines": [{"id": "l1", "text": "x"}]}
+    _R2._apply_audio_overrides(_sc2, _plan2)
+    assert (_sc2.get("music") or {}).get("file") == _bgm, "_apply_audio_overrides 没把 music.file 写进 script"
+    assert _R2._music_path(_sc2, os.path.join(_d2, "work")) == _bgm, "卡点分析没认 music.file"
+    assert K.music_plan({"_style": _plan2}, False)[0] == "file", "仅 design 计划的 mode=file 被判 missing-file"
 
     # 2) 端到端：st_audio 在 mode=off 下不得混入 work/music.wav
     try:
@@ -786,7 +811,26 @@ def t_voice_plan():
     ovp = VK.voice_plan(one, op)
     assert len(ovp) == 1, "单句片应只给一行计划，收到 %d" % len(ovp)
     assert ovp[0]["voice"].endswith("Neural"), "声线应是 edge voice id：%r" % (ovp[0]["voice"],)
-    return ("%d 句 / 默认 1 把声音（max_distinct=1）/ %d 档语气；点名多人对话 -> %d 把声音"
+    # voicekit 在场但解析失败时必须带 [voice] 原因失败关闭（不能吞异常后把 dict 传给 edge-tts）。
+    import render as R
+    _orig_vp = VK.voice_plan
+    try:
+        def _boom(*_a, **_k):
+            raise ValueError("bad voice policy stub")
+        VK.voice_plan = _boom
+        try:
+            R._voice_plan({"voice": {"default": "zh-CN-YunxiNeural", "auto": True},
+                           "lines": [{"id": "l01", "text": "hello"}]}, {"legacy": False})
+        except SystemExit as _e:
+            assert "[voice]" in str(_e) and "bad voice policy stub" in str(_e), \
+                "voicekit 失败没有带 [voice] 原因：%s" % _e
+        else:
+            raise AssertionError("voicekit 解析失败被吞掉，回退单声线会把 dict 传给 TTS")
+    finally:
+        VK.voice_plan = _orig_vp
+    assert R._voice_arg({"voice": {"default": "zh-CN-YunxiNeural", "map": {}}}) == "zh-CN-YunxiNeural", \
+        "对象形态的 script.voice 没解出 default 字符串"
+    return ("%d 句 / 默认 1 把声音（max_distinct=1）/ %d 档语气；点名多人对话 -> %d 把声音；voicekit 失败带 [voice] 原因"
             % (len(vp), len(tones), len({r["voice"] for r in mvp})))
 
 
@@ -2155,7 +2199,7 @@ def t_removed_apis_fail_closed():
     # ② stylekit CLI 三个动作必须非零退出（不许假绿/NameError traceback）
     for flag in ("--list", "--lint"):
         p = _sp.run([sys.executable, os.path.join(HERE, "stylekit.py"), flag],
-                    capture_output=True, text=True, timeout=60)
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         assert p.returncode == 2, "stylekit.py %s 应 exit 2（能力已移除），实际 %d" % (flag, p.returncode)
         assert "Traceback" not in (p.stderr or ""), "stylekit.py %s 不该抛 traceback" % flag
     # ③ filmkit 的静默回落必须改成明确报错
@@ -2169,7 +2213,7 @@ def t_removed_apis_fail_closed():
             raise AssertionError("%s 在无设计时静默返回了兜底主题（模板残留）" % fn.__name__)
     # ④ designkit 的配色采样示例不许崩（--list-palettes 曾 KeyError: family）
     p = _sp.run([sys.executable, os.path.join(HERE, "designkit.py"), "--list-palettes", "--json"],
-                capture_output=True, text=True, timeout=120)
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     assert p.returncode == 0, "designkit.py --list-palettes 崩了：%s" % (p.stderr or p.stdout)[:200]
     return "resolve_script_style/CLI/filmkit 全部 fail-closed；--list-palettes 可跑"
 
@@ -2204,8 +2248,24 @@ def t_audio_overrides():
     R._apply_audio_overrides(s2, plan)
     assert s2["music"]["gain_db"] == -1.0 and s2["sfx"]["enabled"] is True, \
         "film.json 的显式值被 design 覆盖了：%r" % (s2,)
-    return "design.audio -> plan -> script 贯通；film.json 显式值优先"
-
+    # 设计说 sfx.enabled=false 时，不能只挡 film.json 的 cues：scenes.py/页面钩子与旧 sfx.wav
+    # 也都必须被拦下，否则用户关掉开关仍能听见音效（静默无效）。
+    with tempfile.TemporaryDirectory() as tmpd:
+        work = os.path.join(tmpd, "work")
+        os.makedirs(work)
+        with open(os.path.join(work, "design.json"), "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        film = {"title": "停用音效", "lines": [{"id": "l01", "text": "测试旁白。", "kind": "hook"}],
+                "sfx": {"cues": [{"at": "l01", "type": "impact"}]}}
+        tl = {"total": 3.0, "fps": 30, "scenes": [{"id": "l01", "start": 0.0, "end": 3.0, "type": "statement"}]}
+        cues = R.st_cues(dict(film), work, tl, engine="pil")
+        assert not cues.get("cues"), "sfx.enabled=false 时 film.json 的 cues 仍被登记：%r" % (cues,)
+        stale = os.path.join(work, "sfx.wav")
+        with open(stale, "wb") as fh:
+            fh.write(b"stale")
+        R.st_sfx(dict(film), work, tl)
+        assert not os.path.exists(stale), "sfx.enabled=false 时旧 sfx.wav 没被清理（音频阶段会继续混入）"
+    return "design.audio -> plan -> script 贯通；film.json 显式值优先；sfx.enabled=false 不出 cues/sfx"
 
 def t_design_ledger():
     """66 片间去重台账：确认过的设计要记住，下次提案主动避开；可关可查。
@@ -2425,6 +2485,13 @@ def t_duration_target():
         got = PP.parse_duration(text)
         assert got is not None and abs(got - want) < 1e-6, \
             "时长解析 %r 得到 %r，期望 %r" % (text, got, want)
+    # 中文数字的“百”必须结转进高位：以前 section 被覆盖，一百二十秒 -> 20s、一百零五秒 -> 5s。
+    for cn_text, cn_want in (("一百二十秒", 120.0), ("一百零五秒", 105.0), ("一百八十秒", 180.0),
+                             ("两百秒", 200.0), ("九十秒", 90.0)):
+        assert PP.parse_duration(cn_text) == cn_want, (
+            "%s 解析成 %r，应为 %r" % (cn_text, PP.parse_duration(cn_text), cn_want))
+    assert PP.parse_duration_spec("一百二十秒的科普片") == (120.0, "exact"), \
+        "中文百位时长在 spec 里仍错：%r" % (PP.parse_duration_spec("一百二十秒的科普片"),)
     assert PP.parse_duration("深蓝科技解说") is None, "没有时长时不该硬凑"
     assert PP.parse_duration("两小时") is None, "超出 3–1800s 契约范围应拒绝"
     # ASCII 单位：README / SKILL / intake 三处文档的示例都写 --set duration:45s，
@@ -3425,7 +3492,36 @@ def t_portrait_type_scale_and_hold():
     land_tl = R._apply_type_hold(_mk(), {}, {"legacy": False})
     assert land_tl["total"] == 20.0 and "type_hold" not in land_tl, \
         "横屏被逐类停留改了：%r" % (land_tl.get("type_hold"),)
-    return "横屏 1.0 / 竖屏 0.68（大于几何缩放 %.3f）；横屏 timeline 未被逐类停留改动" % geo
+    # 竖屏逐类停留触发上限（10 段 chart，累计 4.5s > max(3.0, 34*6%)）时，缩放 hold 后必须
+    # 同步平移 voice_start/voice_end/words_abs：每段的开口提前量/收尾余量应保持不变，不能越界。
+    import layoutkit as _LK
+    old_wh = (_LK.W, _LK.H)
+    try:
+        _LK.W, _LK.H = 1080, 1920
+        port_scenes = []
+        for _i in range(10):
+            port_scenes.append({
+                "id": "l%02d" % (_i + 1), "start": 3.4 * _i, "end": 3.4 * (_i + 1),
+                "voice_start": 3.4 * _i + 0.55, "voice_end": 3.4 * _i + 2.55,
+                "words_abs": [{"start": 3.4 * _i + 0.55, "end": 3.4 * _i + 1.0}],
+                "scene_type": "chart"})
+        port_tl = {"fps": 30, "total": 34.0, "frames": 1020, "scenes": port_scenes}
+        import io as _io
+        import contextlib as _cl
+        with _cl.redirect_stdout(_io.StringIO()):
+            out_tl = R._apply_type_hold(port_tl, {}, {"legacy": False})
+        assert abs(out_tl["total"] - 37.0) < 1e-6, "上限缩放后总长应为 34+3=37：%r" % out_tl["total"]
+        for s in out_tl["scenes"]:
+            assert abs((s["voice_start"] - s["start"]) - 0.55) < 1e-6, \
+                "竖屏 hold 上限后旁白起点漂移：%s start=%s voice_start=%s" % (s["id"], s["start"], s["voice_start"])
+            # hold 加在段尾：原夹具 tail=0.85，缩放后每段 0.30 → 余量 1.15（每段一致）
+            assert abs((s["end"] - s["voice_end"]) - 1.15) < 1e-6, \
+                "竖屏 hold 上限后旁白结尾越出/漂移：%s end=%s voice_end=%s" % (s["id"], s["end"], s["voice_end"])
+            w0 = s["words_abs"][0]
+            assert abs((w0["start"] - s["start"]) - 0.55) < 1e-6, "竖屏 hold 上限后 words_abs 没同步平移"
+    finally:
+        _LK.W, _LK.H = old_wh
+    return "横屏 1.0 / 竖屏（大于几何缩放 %.3f）；横屏零改动；竖屏 hold 上限后各段旁白/词级时间戳不越界" % geo
 
 def t_asr_offset_uncertain():
     """85 ASR 偏移：ASR 片段在期望开口处没有覆盖 -> 判「不可判」并说出来。
@@ -4475,6 +4571,17 @@ def t_cards_handoff():
     # 不认识的授权 -> 报错（不默认放行）
     errs, _w = AL.check_entry(dict(ok, license="weird-1.0"))
     assert errs, "未知授权应报错"
+    # commercial 必须是真布尔：字符串 "false"/"no" 不得被 bool() 当成可商用
+    for _badc in ("false", "no", 1):
+        errs, _w = AL.check_entry(dict(ok, license="other:grant", commercial=_badc))
+        assert errs, "other 授权的 non-bool commercial=%r 应被拒" % (_badc,)
+        assert AL.can_commercial({"license": "other:grant", "commercial": _badc}) is False, \
+            "non-bool commercial=%r 不得判可商用" % (_badc,)
+    assert AL.can_commercial({"license": "other:grant", "commercial": True}) is True
+    # 畸形 assets/film 必须结构化报错，不 AttributeError 崩掉
+    for _mal in ({"assets": "x"}, {"assets": [1]}, ["not-a-dict"]):
+        _rm = AL.check_film(_mal)
+        assert _rm["ok"] is False and _rm["errors"], "畸形 film/assets 应报错：%r" % (_mal,)
     # 缺作者 -> 报错
     errs, _w = AL.check_entry({k: v for k, v in ok.items() if k != "author"})
     assert errs, "缺 author 应报错"
@@ -4772,8 +4879,12 @@ def t_make_state_machine():
         "定稿后 --set 仍被跳过（改答案会静默无效）"
     # ③ 问诊定稿后必须**重新**判定产线：本次 auto 才把 mode=footage 写进 intake.json 时，
     #    问诊前那次读到的还是空串，不重查就会把素材片骗进零素材线。
-    assert src.count("if _forward_side_line(") == 2, \
+    assert src.count("if _forward_side_line(") >= 2, \
         "auto 只在问诊前判了产线，定稿后没重判（素材/hybrid 会被骗进 propose→render）"
+    # 定稿后的重判必须真的排在 _ensure_intake 之后（计数够 ≠ 顺序对）
+    _after_intake = src.split("rc, brief2 = _ensure_intake(a, brief)", 1)[-1]
+    assert "if _forward_side_line(" in _after_intake, \
+        "_ensure_intake 之后没有重判产线：本次 auto 定稿成素材/hybrid 会被骗进 propose→render"
     cwd2 = os.getcwd()
     with tempfile.TemporaryDirectory() as d2:
         try:
@@ -4791,6 +4902,26 @@ def t_make_state_machine():
                 "intake 定稿为 footage 时必须转发到素材线"
             assert mod._forward_side_line(_A(), "nope", "film.json", "out/film.mp4") is False, \
                 "没有问诊时必须返回 False（继续零素材线）"
+            # 素材/hybrid 定稿后不需要零素材线的 film.json：next 不能再把用户拦回写剧本，
+            # 且 hybrid 默认形态 3 的命令是 footage.py → compose.py，只有形态 1 才是 hybrid.py。
+            st_side = mod._state("film.json", "work", "out/film.mp4")
+            assert st_side["step"] == "footage" and "footage.py" in st_side["cmd"], \
+                "footage 定稿后没有 film.json 时 next 应指向素材线：%r" % (st_side,)
+            with open(os.path.join("work", "intake.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema": 2, "answers": {"topic": "城市街景", "mode": "hybrid"},
+                           "mode": {"chosen": "hybrid", "resolved": "hybrid"},
+                           "hybridForm": 3, "status": "complete"}, fh)
+            st_side3 = mod._state("film.json", "work", "out/film.mp4")
+            assert st_side3["step"] == "hybrid" and "footage.py" in st_side3["cmd"] \
+                and "compose.py" in st_side3["cmd"] and "hybrid.py" not in st_side3["cmd"], \
+                "hybrid 默认形态 3 应走 footage.py → compose.py：%r" % (st_side3,)
+            with open(os.path.join("work", "intake.json"), "w", encoding="utf-8") as fh:
+                json.dump({"schema": 2, "answers": {"topic": "城市街景", "mode": "hybrid"},
+                           "mode": {"chosen": "hybrid", "resolved": "hybrid"},
+                           "hybridForm": 1, "status": "complete"}, fh)
+            st_side1 = mod._state("film.json", "work", "out/film.mp4")
+            assert "hybrid.py" in st_side1["cmd"] and "compose.py" not in st_side1["cmd"], \
+                "hybrid 形态 1 应走 hybrid.py：%r" % (st_side1,)
         finally:
             os.chdir(cwd2)
     # ---- 四条"主路径静默错"的回归（v3.9.1）------------------------------------
@@ -4860,7 +4991,11 @@ def t_make_state_machine():
     #    换了题材也换不掉旧答案，而且报的错还是上一轮那句（用户以为改的没生效）。
     assert "本次 --brief 只作补充" in src, \
         "定稿后改了 --brief 却没有提示（静默按旧答案走）"
-    return "无剧本指 script / 有剧本指 intake / 门禁摘要保留 fail+skipped / 定稿后 --set 与产线重判"
+    # ⑦ 缺必答题的提示正则曾被双重转义（r"...\\d+" 匹配字面反斜杠），永远解析不到题名，
+    #    --json 的 missing 恒为“见日志”。上游实际输出：还没答完（2）：mode / voice。
+    m = re.search(r"还没答完（\d+）：([^\n]+)", "还没答完（2）：mode / voice")
+    assert m and m.group(1) == "mode / voice", "缺题提示正则又坏了：解析不到题名"
+    return "无剧本指 script / 有剧本指 intake / 门禁摘要保留 fail+skipped / 定稿后 --set 与产线重判 / 缺题名可解析"
 
 
 def t_ffmpeg_priority_order():
@@ -5193,12 +5328,13 @@ def t_hybrid_normalize_spec():
 
 
 def t_midcap_fallback():
-    """120 midcap 中部标签：写了画中部、sub 仍走字幕带；不写回退 sub（老剧本不变）。"""
+    """120 midcap 中部标签：写了画中部、sub 仍走字幕带；不写**不再**回退 sub（防同屏两遍）。"""
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "..", "assets", "scenes.py"), encoding="utf-8").read()
     assert 'scene.get("midcap")' in src, "scenes.py 没读 midcap"
-    assert src.count('scene.get("midcap") or scene.get("sub")') >= 2, \
-        "midcap 回退 sub 的分支数不对"
+    assert not __import__("re").search(r'get\("midcap"\)\s+or\s+scene\.get\("sub"\)', src), \
+        "midcap 缺省仍回退 sub：同一句会在中部与底部字幕各画一遍"
+    assert src.count('scene.get("midcap") or') >= 4, "midcap 读取点少于 4 处"
     import importlib.util as _ilu
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "filmcheck.py")
     spec = _ilu.spec_from_file_location("filmcheck_probe", p)
@@ -5257,7 +5393,7 @@ def t_midcap_fallback():
     assert _base > 0, "_text_advance 返回 0：推进量函数没生效"
     assert abs((_tracked - _base) - 7.0 * 4) < 0.01, \
         "字距没进推进量：推进量必须逐字累加（字宽 + tracking），否则淡入字会压前一个字"
-    return "midcap 可画、可回退、契约认识；重复文字报警；显现期不重排/不压盖"
+    return "midcap 可画、缺省不回退 sub（不重复）、契约认识；重复文字报警；显现期不重排/不压盖"
 
 
 def t_qa_quick_skips():
@@ -6081,6 +6217,19 @@ def t_module_selftests():
             skipped.append(name)
         else:
             passed.append(name)
+    # 141 附带：子进程文本模式必须显式 UTF-8 + errors=replace。Windows 中文 locale 的默认
+    # 编码是 GBK，读含非 GBK 字节（中文路径 ffmpeg 输出 / UTF-8 Python 错误信息）的子进程
+    # stdout 时 reader 线程会抛 UnicodeDecodeError，p.stdout 直接变 None（returncode 仍为 0，
+    # 静默丢输出，重则管道堵死）。ci_check 用 AST 扫全仓；这里真跑一次证明替换路径能读回。
+    probe = ("import sys; sys.stdout.buffer.write(b'\\xe4\\xb8\\xad\\x80\\xff')")
+    try:
+        p = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30)
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError("子进程 UTF-8 文本模式失败：%s" % exc) from None
+    assert p.returncode == 0, "子进程文本探针退出码 %r" % p.returncode
+    assert p.stdout and "中" in p.stdout, \
+        "非 UTF-8 字节把 stdout 整段吃掉了（应为 UTF-8 + errors=replace）：%r" % (p.stdout,)
     if failed:
         raise AssertionError("；".join(failed[:4]))
     detail = "%d/%d 模块自测通过（%s）" % (len(passed), len(mods), "/".join(passed))
@@ -6118,7 +6267,29 @@ def t_segments_selector():
         except SystemExit:
             continue
         raise AssertionError("%s 没有报错（会被静默接受）：%r" % (why, raw))
-    return "1-based 解析 / 去重保序 / 中文逗号 / 五类非法输入均报错"
+    # --segments / --only-stale 必须隐含 --resume（只给选择器、不给 --resume 时其余段仍可复用）
+    import inspect as _inspect
+    frames_src = _inspect.getsource(R.st_frames)
+    head = frames_src.split("# ---- 选择性重渲的前置条件 ----")[0]
+    assert "if segments is not None or only_stale:" in head and "resume = True" in head, \
+        "st_frames 没把 --segments/--only-stale 归一化成隐含 --resume"
+    src = open(R.__file__, encoding="utf-8").read()
+    assert 'cmd += ["--jobs", str(a.jobs)]' in src, "batch 仍会吞掉显式 --jobs 1"
+    assert 'if _k == "segments":' in src and ','.join(['",".join(str(x) for x in _v)']) in src, \
+        "多阶段重入仍把 --segments 展开成重复选项"
+    # 真实重建一次多阶段 argv：把 --segments 3,7 交给 make._expand_render_args 再按 render.main 规则重组
+    import make as _MK
+    toks = _MK._expand_render_args(["--segments 3,7"])
+    assert toks == ["--segments", "3,7"], "make 展开结果变了：%r" % (toks,)
+    rebuilt = []
+    for _i in range(0, len(toks), 2):
+        _flag, _val = toks[_i], toks[_i + 1]
+        if _flag == "--segments":
+            rebuilt.extend([_flag, ",".join(_val.split(","))])
+        else:
+            rebuilt.extend([_flag, _val])
+    assert rebuilt == ["--segments", "3,7"], "重入重建后 --segments 不是单值逗号列表：%r" % (rebuilt,)
+    return "1-based 解析 / 去重保序 / 中文逗号 / 五类非法输入均报错；隐含 resume、batch jobs、重入 segments 已守住"
 
 
 def t_per_shot_vmaf():

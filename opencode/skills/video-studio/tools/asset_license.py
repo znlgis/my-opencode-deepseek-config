@@ -80,10 +80,14 @@ def check_entry(entry, idx=0):
         if not str(entry.get(k) or "").strip():
             errors.append("#%d 缺 %s" % (idx, k))
     lic = norm_license(entry.get("license"))
+    # commercial 必须是真布尔：字符串 "false" / "no" 在 bool() 下都是 True，会把不可商用
+    # 错判成可商用（授权台账放行错误比少一个字段更危险）。
+    if entry.get("commercial") is not None and not isinstance(entry.get("commercial"), bool):
+        errors.append("#%d commercial 必须是 true/false 布尔值（收到 %r）" % (idx, entry.get("commercial")))
     if lic.startswith("other:"):
         if entry.get("commercial") is None:
             errors.append("#%d 授权是 other:<说明>，必须同时写 commercial: true/false" % idx)
-        else:
+        elif isinstance(entry.get("commercial"), bool):
             warns.append("#%d 自定义授权 %s（按声明 commercial=%s 处理）"
                          % (idx, lic, entry.get("commercial")))
     elif lic and lic not in LICENSES:
@@ -106,10 +110,13 @@ def needs_credit(entry):
 
 
 def can_commercial(entry):
+    if not isinstance(entry, dict):
+        return False
     lic = norm_license(entry.get("license"))
     if lic in LICENSES:
         return bool(LICENSES[lic][0])
-    return bool(entry.get("commercial"))
+    # 自定义授权：只有明确写 True 才算可商用；"false"/"no"/1 等一律按不可商用。
+    return entry.get("commercial") is True
 
 
 def check_film(film, base_dir=""):
@@ -119,11 +126,19 @@ def check_film(film, base_dir=""):
     剧本里写 `assets/sfx/rain.wav` 是相对工程目录的，而从仓库根/技能根跑工具是常态，
     按 cwd 解析会把每条都误报成「文件不存在」。
     """
-    assets = (film or {}).get("assets") or {}
+    bad = lambda msg: dict(ok=False, errors=[msg], warnings=[], entries=[], needs_credit=[], files=[])  # noqa: E731
+    if film is None:
+        film = {}
+    if not isinstance(film, dict):
+        return bad("film 必须是对象（收到 %s）" % type(film).__name__)
+    assets = film.get("assets")
+    if assets is None:
+        assets = {}
+    if not isinstance(assets, dict):
+        return bad("assets 必须是对象（收到 %s）" % type(assets).__name__)
     audio = assets.get("audio") or []
     if not isinstance(audio, list):
-        return dict(ok=False, errors=["assets.audio 必须是数组"], warnings=[],
-                    entries=[], needs_credit=[], files=[])
+        return bad("assets.audio 必须是数组")
     errors, warns, ok_entries, creds, files = [], [], [], [], []
     for i, e in enumerate(audio):
         errs, w2 = check_entry(e, i)
@@ -168,7 +183,7 @@ def ledger_markdown(result, film=None):
     out = []
     out.append("# 外部音频素材台账")
     out.append("")
-    out.append("> 机器生成（tools/asset_license.py）。每年至少复核一次授权：CC 条款会变，站点也会下架。")
+    out.append("> 机器生成（<SKILL_DIR>/tools/asset_license.py）。每年至少复核一次授权：CC 条款会变，站点也会下架。")
     out.append("")
     if not rows:
         out.append("本片没有登记外部音频素材（全部由 sfxkit / musicgen 现场合成）。")

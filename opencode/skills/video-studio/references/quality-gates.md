@@ -17,10 +17,10 @@ Agent 看不见画面、听不见声音，所以**验收必须脚本化 + 静帧
 > | G4 成片门禁（容器/时长/锐度/字幕/黑帧） | `G4` 容器 · `G5` 响度 · `G6` 锐度比 · `G7` 字幕条数 · `G8` 黑帧 | 账本把 G4 拆成 5 行 |
 > | G7 时间层门禁（闪烁/空窗/同步） | `G9` 帧级深检 | **同名不同义**：账本 G9 才是时间层 |
 > | G8 页面层门禁（web 文字重叠/出画） | web 引擎 qa_text 结果 | 只有 `--engine web` 才有 |
-> | — | `G10` 词级时间戳 · `G11` VMAF/SSIM · `G12` ASR 回读 · `G13` 版式文字冲突 · `G14` 卡点网格 · `G15` 时长下限 · `R1` 独立终检评审包 | 详见 [delivery-gates.md](delivery-gates.md)、[word-timeline.md](word-timeline.md)、[frame-qa.md](frame-qa.md)（G13）与 `SKILL.md` §7 |
+> | — | `G10` 词级时间戳 · `G11` VMAF/SSIM · `G12` ASR 回读 · `G13` 版式文字冲突 · `G14` 卡点网格 · `G15` 时长下限 · `G17` 平台交付规格 · `R1` 独立终检评审包 | 详见 [delivery-gates.md](delivery-gates.md)、[word-timeline.md](word-timeline.md)、[frame-qa.md](frame-qa.md)（G13）与 `SKILL.md` §7 |
 > | — | `S13` 跨设计剪影可区分（**离线检查，不进账本**） | 不是账本 id：`tools/silhouette_qa.py` 渲合成剧本比设计骨架，由 CI 与 selfcheck 第 55 条守判据 |
 >
-> 一句话记法：**本页 G0–G8 是"查什么"，账本 G0 + G4–G15（另 R1 独立终检）是"哪一行判"**；`S13` 是离线检查编号，
+> 一句话记法：**本页 G0–G8 是"查什么"，账本 G0 + G4–G17（另 R1 独立终检）是"哪一行判"**；`S13` 是离线检查编号，
 > 永远不进账本（早期文档把剪影写成 G13，与账本 G13 版式文字冲突撞车，v2.7.3 起统一为 S13）。
 > 账本里**没有** `G1`/`G2`/`G3`：`G0` 之后直接从 `G4` 开始（容器），人工目检走 `signoff` 的 `stills` 闸，不进 gate matrix。
 

@@ -532,7 +532,7 @@ def main(argv=None):
     ap.add_argument("--keywords", default="", help="locate 用：逗号分隔的关键词")
     ap.add_argument("--n", type=int, default=12, help="locate 返回的候选条数")
     ap.add_argument("--strict-edl", action="store_true", help="EDL 有问题直接失败")
-    ap.add_argument("--strict-qa", action="store_true", help="F 门禁有 fail 直接失败")
+    ap.add_argument("--strict-qa", action="store_true", help="F 门禁 fail/skipped、帧级深检失败或通用质检 error 直接失败")
     ap.add_argument("--allow-sparse-sources", action="store_true",
                     help="素材数低于硬下限也继续（会在 QC 报告里记 F8 fail 的旁路说明）")
     ap.add_argument("--allow-missing-sources", action="store_true",

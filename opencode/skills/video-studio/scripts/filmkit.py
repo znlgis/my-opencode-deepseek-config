@@ -1732,6 +1732,28 @@ def mix_film(voice, music=None, sfx=None, total=None, sr=SR,
 
 
 # ---------------------------------------------------------------- 配乐来源判定
+def music_file_path(script, work=None):
+    """script.music.file 指定的外部配乐解析后的绝对路径；没指定或文件不存在返回空串。
+
+    相对路径基准是 film.json 所在目录（script['_dir'] 存在时）否则是 work 的父目录，
+    与 film.json 里其它素材路径的口径一致；绝对路径原样使用。
+    """
+    mus = script.get("music") if isinstance(script, dict) and isinstance(script.get("music"), dict) else {}
+    plan_mus = ((script.get("_style") or {}).get("music") or {}) if isinstance(script, dict) else {}
+    raw = mus.get("file") if mus.get("file") not in (None, "") else plan_mus.get("file")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    p = raw.strip()
+    if not os.path.isabs(p):
+        base = ""
+        if isinstance(script.get("_dir"), str) and script.get("_dir"):
+            base = script["_dir"]
+        elif work:
+            base = os.path.dirname(os.path.abspath(str(work)))
+        p = os.path.normpath(os.path.join(base or "", p))
+    return p if os.path.isfile(p) else ""
+
+
 def music_plan(script, has_music_file: bool = False):
     """统一判定"这次配乐从哪来"，返回 (plan, 说明)。
 
@@ -1782,8 +1804,17 @@ def music_plan(script, has_music_file: bool = False):
     if raw in ("file", "external", "provided"):
         if has_music_file:
             return "file", "music.mode=file：外部 work/music.wav"
+        # design.audio.music.file / film.json music.file：真正被渲染器消费（以前只校验不读，
+        # 合法设计到出片必报缺 work/music.wav）。显式 file 存在时优先，不存在则明确报缺哪个路径。
+        explicit = mus.get("file")
+        if isinstance(explicit, str) and explicit.strip():
+            resolved = music_file_path(script)
+            if resolved:
+                return "file", "music.mode=file：外部配乐 %s" % explicit.strip()
+            return "missing-file", ("music.mode=file 指定的配乐文件不存在：%s"
+                                    "（放回该文件、改成存在的路径，或拷成 work/music.wav）" % explicit.strip())
         return "missing-file", ("music.mode=file 但 work/music.wav 不存在"
-                                "（把外部配乐拷成 work/music.wav，或删掉 mode=file）")
+                                "（把外部配乐拷成 work/music.wav，或在 music.file 指定文件）")
     if raw in ("score", "programmatic"):
         if bpm in (None, ""):
             return "missing-bpm", "music.mode=score 但没有 bpm（配乐引擎需要 bpm）"

@@ -3454,7 +3454,7 @@ def selftest() -> int:
             ours = integrated_loudness(sig)
             r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", path,
                                 "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace")
             vals = _re.findall(r"I:\s+(-?\d+\.\d) LUFS", r.stderr or "")
             if not vals:
                 return "跳过（ffmpeg 输出无法解析）"

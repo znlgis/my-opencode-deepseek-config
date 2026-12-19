@@ -406,11 +406,14 @@ def _cn_number(text):
     total, section = 0.0, 0
     for ch in s:
         if ch in _CN_DIGITS:
-            section = _CN_DIGITS[ch]
+            # “零”只占位（一百零五 / 一百零九）：清空当前数位段，不覆盖已累加的高位。
+            section = 0 if ch == "零" else _CN_DIGITS[ch]
         elif ch == "十":
-            section = (section or 1) * 10
+            total += (section or 1) * 10.0
+            section = 0
         elif ch == "百":
-            section = (section or 1) * 100
+            total += (section or 1) * 100.0
+            section = 0
         else:
             return None
     return float(total + section)

@@ -38,7 +38,7 @@
         "string",
         "object"
       ],
-      "description": "声线策略。**字符串形态已废弃**：voicekit.voice_plan 对顶层单值 voice 直接报错（声线事实来源只有 design.audio.voice 或 lines[].voice），写了到 TTS 阶段才炸；filmcheck.py 只校验类型、不告警。请写对象形态：map 按 kind 映射音色、auto、jitter、max_distinct、rate_range、cps_band（此时忽略 rate/pitch 的单值覆盖语义）。",
+      "description": "声线映射。**字符串形态已废弃**：voicekit.voice_plan 对顶层单值 voice 直接报错。请写对象形态：default 是全片主声线，map 按 kind 映射 edge voice id；lines[].voice 可逐句覆盖。注意：顶层 auto / jitter / max_distinct / rate_range / cps_band 目前没有消费者（只校验、不生效，filmcheck 报 inert_key WARN）；声线策略请改 work/design.json 的 audio.voice（单声线）或逐句 voice。",
       "properties": {
         "map": {
           "type": "object",
@@ -884,6 +884,13 @@
           "description": "帧率，缺省 30。候选值见 enum（= filmkit.VIDEO_FPS_ALLOWED）；执行者另外兜底 1–120"
         }
       }
+    },
+    "platform": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "目标投放平台 id 或别名（可选）：douyin / wechat-channels / xiaohongshu / bilibili / kuaishou / generic，也接受中文别名（抖音/视频号/小红书/B站/快手/通用）。空串或 null = 未指定，platformcheck.py 会退到 work/intake.json 的推断值，仍没有就记 n/a（不默认 generic）。有它时 render.py --stage qa 与 precheck.py 会真正执行 platforms.check_delivery，并把 G17 写进 QC-REPORT / precheck 结果；规格来源 observed/inferred 的不确定性保留在报告里。显式 --platform 优先于本字段。"
     },
     "mux": {
       "type": "object",

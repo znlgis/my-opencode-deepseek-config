@@ -500,7 +500,7 @@ D 组构造"有人声段 + 间隙"，量人声段旁白/背景响度差。任何
 | 层 | 谁做 | 落盘 | 说明 |
 |---|---|---|---|
 | 旁白 | `filmkit.tts`（edge-tts） | `work/tts/*.mp3` | **唯一的时长权威**：时间轴由它反推 |
-| 配乐 | `musicgen.py`（参数化编排） | `work/music.wav` | 按设计里的 bpm/key/scale/mood/seed + 编排参数现场生成；**没有现成曲风可挑** |
+| 配乐 | `musicgen.py`（参数化编排）或外部配乐 | `work/music.wav` / `music.mode=file` 的 `music.file` | params 按设计里的 bpm/key/scale/mood/seed + 编排参数现场生成（**没有现成曲风可挑**）；`mode=file` 时 `design.audio.music.file` 或 film.json 顶层 `music.file`（相对 film.json 目录或绝对路径）真正被 `music_plan`/`st_audio`/`_music_path` 读取；未给 file 时沿用 `work/music.wav`；file 不存在明确报 `missing-file` 并点名路径 |
 | 音效 | `sfxkit.py`（物理建模） | `work/sfx.wav` | 按 `cues.json` 里登记的提示点逐条合成 |
 
 三条总线在 `--stage audio` 里合成：**音效响起时配乐自动让位**（`duck_db` 默认 4 dB，

@@ -180,7 +180,7 @@ def _has_audio(path):
     try:
         p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
                             "-show_entries", "stream=index", "-of", "csv=p=0", path],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
         return p.returncode == 0 and bool((p.stdout or "").strip())
     except Exception:                                       # noqa: BLE001
         return False
@@ -189,7 +189,8 @@ def _has_audio(path):
 def _duration(path):
     try:
         p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "csv=p=0", path], capture_output=True, text=True)
+                            "-of", "csv=p=0", path], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         return float((p.stdout or "0").strip() or 0.0)
     except Exception:                                       # noqa: BLE001
         return 0.0

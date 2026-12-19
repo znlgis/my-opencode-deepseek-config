@@ -1328,6 +1328,9 @@ def design_to_plan(design):
         v_default = vmap["body"]
     else:
         v_default = vid
+    _music_override = {k: float(mu[k]) for k in ("gain_db", "duck_db") if mu.get(k) is not None}
+    if _music_mode == "file" and isinstance(mu.get("file"), str) and mu.get("file"):
+        _music_override["file"] = str(mu["file"])
 
     return {
         "version": 1,
@@ -1356,6 +1359,9 @@ def design_to_plan(design):
             # 没有 "style" 这个键 —— 配乐由 musicgen 现场编排，
             # 没有"曲风表"可指向。设计里残留的 style 字段被忽略。
             **({"mode": _music_mode} if _music_mode in ("off", "file") else {}),
+            # mode=file 时必须让外部文件真的流到渲染器：以前只校验 file、plan 不带它，
+            # 于是合法设计出片时仍去找 work/music.wav 并报 missing-file。
+            **({"file": str(mu["file"])} if (_music_mode == "file" and isinstance(mu.get("file"), str) and mu.get("file")) else {}),
             "scale": mu["scale"],
             "bpm": float(mu["bpm"]),
             "bpm_source": "design",
@@ -1385,7 +1391,7 @@ def design_to_plan(design):
         # enabled=false 仍出 8 条音效）。所以原样交给 render，由它填进 script 的
         # music/sfx 缺省位（film.json 显式写了就仍以 film.json 为准）。
         "audio_overrides": {
-            "music": {k: float(mu[k]) for k in ("gain_db", "duck_db") if mu.get(k) is not None},
+            "music": _music_override,
             "sfx": {k: (bool(au["sfx"][k]) if k == "enabled" else
                        (str(au["sfx"][k]) if k == "density" else float(au["sfx"][k])))
                     for k in ("enabled", "density", "gain_db")
