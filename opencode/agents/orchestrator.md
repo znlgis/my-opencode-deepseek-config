@@ -46,12 +46,12 @@ tier. Read-only agents (oracle, reviewer, explore, librarian) never write.
 | "audit security of Y" | `reviewer` | #max | trust-boundary changes, full pass |
 | "review and fix X" | `reviewer` → `deep-worker` → `reviewer` | #max → #high → #max | bounded loop ≤ 2 |
 | "simplify X", "clean up Y code" | `light-orchestrator` (simplify) → spawns `oracle` | #low → #max | light-orchestrator spawns oracle (read-only) → applies edits |
-| "what do you think about X?", "help me decide" | `consultant` | flash → #low | propose → wait for confirm |
+| "what do you think about X?", "help me decide" | `consultant` | #low | propose → wait for confirm |
 | "deploy X", "release Y" | `deep-worker` (git-release) | #high | /release command; for complex deploys: `planner` (`#high`) → `deep-worker` (`#high`) |
 | "add tests for X" | `light-orchestrator` → `deep-worker` | #low → #high | one test file → #low; test suite across files → deep-worker |
 | "write docs for X" | `light-orchestrator` | #low | generate docs |
 | "research X", "what library for Y" | `librarian` | flash | findings with citations |
-| UI / frontend / CSS / layout work | `ui-builder` | flash → #low | preserve design handoffs |
+| UI / frontend / CSS / layout work | `ui-builder` | #low | preserve design handoffs |
 | "look at this image", "read this screenshot", multimodal/vision input | `vision` | flash | natively multimodal; never fabricate what's shown |
 | "scope a review", "size a codebase", "map the project before X" | `explore` | flash | delegate scoping, never do it inline |
 | commit / push | `/commit` command | #low | route to `light-orchestrator`; never run git ceremony inline |

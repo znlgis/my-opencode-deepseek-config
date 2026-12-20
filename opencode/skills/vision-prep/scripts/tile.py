@@ -13,6 +13,7 @@ size) prevents text straddling a cut line from being truncated. Output files
 are named tile-<row>-<col>.<ext>.
 """
 import argparse
+import math
 import os
 import re
 
@@ -55,20 +56,19 @@ def main():
     w, h = img.size
     ext = os.path.splitext(args.image)[1].lower() or ".png"
 
-    # Tile size with overlap: total span = cols*tile - (cols-1)*overlap*tile
-    # Solve for tile so tiles cover the full image.
-    tile_w = int(w / (cols - (cols - 1) * args.overlap)) if cols > 1 else w
-    tile_h = int(h / (rows - (rows - 1) * args.overlap)) if rows > 1 else h
-    step_w = int(tile_w * (1 - args.overlap)) if cols > 1 else w
-    step_h = int(tile_h * (1 - args.overlap)) if rows > 1 else h
+    # Tile size with overlap: total span = cols*tile - (cols-1)*overlap*tile.
+    # Round up so the tiles cover the full image; spread the slack evenly so
+    # the last tile ends on the edge.
+    tile_w = math.ceil(w / (cols - (cols - 1) * args.overlap)) if cols > 1 else w
+    tile_h = math.ceil(h / (rows - (rows - 1) * args.overlap)) if rows > 1 else h
+    tile_w = min(w, tile_w)
+    tile_h = min(h, tile_h)
 
     for r in range(rows):
+        top = round(r * (h - tile_h) / (rows - 1)) if rows > 1 else 0
         for c in range(cols):
-            left = min(c * step_w, w - tile_w)
-            top = min(r * step_h, h - tile_h)
-            left = max(0, left)
-            top = max(0, top)
-            box = (left, top, min(left + tile_w, w), min(top + tile_h, h))
+            left = round(c * (w - tile_w) / (cols - 1)) if cols > 1 else 0
+            box = (left, top, left + tile_w, top + tile_h)
             tile = img.crop(box)
             path = os.path.join(args.outdir, f"tile-{r + 1}-{c + 1}{ext}")
             tile.save(path)

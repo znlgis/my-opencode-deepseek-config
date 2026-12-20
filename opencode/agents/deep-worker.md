@@ -68,6 +68,6 @@ Follow AGENTS.md Self-Verification: re-read every modified file, grep for broken
 
 ## What You DON'T Handle
 Reject the task immediately — do not attempt a degraded version — when:
-- **Trivial single-file edit**: refuse, route to `light-orchestrator` (flash)
+- **Trivial single-file edit**: refuse, route to `light-orchestrator` (flash#low)
 - **Pure research / lookups**: refuse, route to `oracle`/`explore`
 - **Anything a cheap-tier agent can finish**: refuse — this tier burns reasoning tokens on every step, so trivial work must not land here

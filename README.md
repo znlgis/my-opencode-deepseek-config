@@ -7,11 +7,11 @@
 ## 当前配置概览
 
 - 默认主 Agent：`orchestrator`
-- 唯一模型：`deepseek/deepseek-flash`（V4.1 Flash，原生多模态）；Agent 只按 thinking 档位区分：默认（thinking 关）/ `#low` / `#high` / `#max`
+- 唯一模型：`deepseek/deepseek-flash`（V4.1-Flash-1214，原生多模态）；Agent 只按 thinking 档位区分：默认（thinking 关）/ `#low` / `#high` / `#max`
 - 代理层级：`experimental.subagent_depth: 2`（v2 原生键；v1 的顶层 `subagent_depth` 已被 v2 丢弃，本仓库不再写入。恰好覆盖实际最深链路 `orchestrator → light-orchestrator → oracle`；其余文件型 subagent 一律禁止委派，更深层级只是白送 token 放大面）
 - 会话分享：关闭（`share: "disabled"`）
 - 权限基线：`read` 默认放行、`shell` 默认 `ask`（未匹配的命令一律交人工确认，不枚举危险模式）；`.env` 类敏感文件 `deny`；私钥与凭据文件（`*.pem` / `*.key` / `*.p12` / `*.pfx` / `id_*` / `.ssh/id_*` / `*.npmrc` / `*.pypirc` / `*.git-credentials` / `*.netrc`）`deny`；外部目录 `ask`；只读 Agent 的 shell 规则（默认 deny 全部 + 仅放行只读子命令）；v2.4.0 的 `browser` 全局 `deny`（agent 不得驱动已登录浏览器），`automations: false`（不跑后台定时任务）
-- 上下文压缩：**仅用内置 compaction**（opencode.jsonc）——`limit.input` 显式声明工作窗口，触发点 = `limit.input − compaction.buffer`（`616000−65536=550,464` tokens，约占 1M 窗口 55.05%），保留尾部 `keep.tokens: 98560`；公式取自 deepseek-harness v0.3.0-rc.4 `compaction-basic`（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)），W = `limit.context`、O = `limit.output` 取 DeepSeek API 文档（1M 上下文 / 最大 384K 输出）；harness 自身默认输出上限与 opencode 2.6.3 输出钳制均为 256,000（`limit.output` 超出部分不生效）；`compaction.background: false`（2.3.1+ 新增开关，默认 `true`）避免为未使用的预写摘要付费；v1 拼写（`prune`/`tail_turns`/`reserved`/`preserve_recent_tokens`）在 v2 下不生效，已全部移除（v1 的 `reserved` 对应 v2 的 `buffer`）；无第三方压缩插件
+- 上下文压缩：**仅用内置 compaction**（opencode.jsonc）——`limit.input` 显式声明工作窗口，触发点 = `limit.input − compaction.buffer`（`616000−65536=550,464` tokens，约占 1M 窗口 55.05%），保留尾部 `keep.tokens: 98560`；公式取自 deepseek-harness v0.3.0-rc.4 `compaction-basic`（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)），W = `limit.context`、O = `limit.output` 取 DeepSeek API 文档（1M 上下文 / 最大 384K 输出）；harness 自身默认输出上限与 opencode 2.6.5 输出钳制均为 256,000（`limit.output` 超出部分不生效）；`compaction.background: false`（2.3.1+ 新增开关，默认 `true`）避免为未使用的预写摘要付费；v1 拼写（`prune`/`tail_turns`/`reserved`/`preserve_recent_tokens`）在 v2 下不生效，已全部移除（v1 的 `reserved` 对应 v2 的 `buffer`）；无第三方压缩插件
 - 全局规则：`AGENTS.md`（核心原则、任务拒绝契约、自我验证、反模式等；上下文/Token 纪律在 `AGENTS.md`）
 - 技能：`skills/` 目录下 **24 个** `SKILL.md` 技能，通过原生 `skill` 工具按需加载；各 Agent 再用 `skill` 权限白名单裁剪名册（名册的 name+description 是**每轮常驻**成本，故按职责最小化）
 - 命令：**18 个**快捷命令（Agent 路由 / 操作 / 内联 / 规约四类），见下文
@@ -21,7 +21,7 @@
 
 ### 前置条件
 
-- OpenCode v2（桌面版内置 CLI **2.6.3**，2026-12-18 核验；1.18.x 及更早版本**不再支持**）
+- OpenCode v2（桌面版内置 CLI **2.6.5**，2026-12-20 核验；1.18.x 及更早版本**不再支持**）
 - **运行时提醒**：PATH 上的 `opencode`（WinGet 安装）是 **1.18.4**，不是本配置的运行时；用它会按 v1 的 loader 读取，v2 原生键不会被识别。headless 运行请用桌面版自带 CLI（路径见「安装与启动」⚠️）
 - DeepSeek API Key：[platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) 申请
 - 后台子智能体（v2.3.0 起 `subagent` 委派**始终后台运行**：调用立即返回 `sessionID`，子会话空闲时向父会话上报）；无需环境变量，旧版 `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` 已废弃
@@ -54,7 +54,7 @@ opencode
 }
 ```
 
-本配置只保留 `deepseek-flash` 一个模型，在 `providers` 层用 **variant** 拆分 thinking：默认档关闭 thinking 并固定 `temperature: 0`（最快最省），`#low` / `#high` / `#max` 三个非默认 variant 打开 thinking，并分别把 `settings.reasoningEffort` 设为 `low` / `high` / `max`。`deepseek-flash` 是合并后的 V4.1 Flash 模型——原文本版与视觉版已合并为一个原生多模态模型，因此由它声明 `capabilities`（图像输入）。示例（v2 原生键）：
+本配置只保留 `deepseek-flash` 一个模型，在 `providers` 层用 **variant** 拆分 thinking：默认档关闭 thinking 并固定 `temperature: 0`（最快最省），`#low` / `#high` / `#max` 三个非默认 variant 打开 thinking，并分别把 `settings.reasoningEffort` 设为 `low` / `high` / `max`。`deepseek-flash` 是合并后的 V4.1-Flash-1214 模型——原文本版与视觉版已合并为一个原生多模态模型，因此由它声明 `capabilities`（图像输入）。示例（v2 原生键）：
 
 ```jsonc
 "providers": {
@@ -119,7 +119,7 @@ Linux / macOS：把 `export OPENCODE_CONFIG_DIR="$HOME/path/to/my-opencode-deeps
 
 启动后自检三条：`/models` 显示 `deepseek/deepseek-flash`；Agent 列表有 12 个自定义 Agent；输入任意需求，`orchestrator` 会自动分析并路由（想跳过路由就直接用 `/quick`、`/deep`、`/review`）。
 
-> **⚠️ 必须由 OpenCode V2.x 运行**：PATH 上的 `opencode.exe` 是 WinGet 安装的 **v1.18.4**，真正在跑的是桌面版 **v2.6.3** 及其自带 CLI `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\opencode-cli.exe"`。用 v1 启动会按 v1 的 loader 读取这份 v2 配置，本文档描述的路由、权限、压缩、名册行为都不成立；headless 运行请用该 CLI。
+> **⚠️ 必须由 OpenCode V2.x 运行**：PATH 上的 `opencode.exe` 是 WinGet 安装的 **v1.18.4**，真正在跑的是桌面版 **v2.6.5** 及其自带 CLI `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\opencode-cli.exe"`。用 v1 启动会按 v1 的 loader 读取这份 v2 配置，本文档描述的路由、权限、压缩、名册行为都不成立；headless 运行请用该 CLI。
 
 改完仓库文件后必须同步（`~/.config/opencode` 是独立副本，不是符号链接）：
 
@@ -153,7 +153,7 @@ Linux / macOS：把 `export OPENCODE_CONFIG_DIR="$HOME/path/to/my-opencode-deeps
 - **thinking 开关** —— `{"thinking":{"type":"enabled"|"disabled"}}`，是**请求体（body）字段**。默认档关闭（最省），`#low`/`#high`/`#max` 打开。
 - **thinking 强度** —— `{"reasoning_effort":"low"|"high"|"max"}`，由 **provider setting** `settings.reasoningEffort` 驱动（配置里写 camelCase，线上是 snake_case）——这是 opencode aisdk 层唯一会转成 `reasoning_effort` 的路径。
 
-> **官方文档核对（2026-12-18，`guides/thinking_mode`）**：① 思考模式**默认打开，effort 默认 `high`**——所以只有默认档（显式 `disabled`）真能省下 reasoning token：`#high` 只是把默认值写明，`#low` 是唯一的低档，`#max` 是唯一高于默认的档位；effort 没有中间值，`minimal`→low、`medium`/`xhigh`→high、`max`/`ultra`→max。② 思考模式**不支持** `temperature`/`presence_penalty`/`frequency_penalty`——传入不报错，但也不生效；上表的 `temperature: 0` 只在默认档真正起作用，`#low`/`#high`/`#max` 继承它但无效。③ `top_p` 行为相反：`deepseek-flash` 仅在思考模式下生效（有效范围 0.95–1.0，低于 0.95 按 0.95 处理），非思考模式下恒为 1.0、传入值被忽略——所以本配置不设 `top_p`。④ 请求携带 `tools` 时，历史轮的 `reasoning_content` 必须完整回传，否则 API 返回 400；opencode 对所有 deepseek 模型强制回传（`ai/src/protocols/openai-chat.ts` 的 `requireReasoning`），无需额外配置。
+> **官方文档核对（2026-12-20，`guides/thinking_mode`）**：① 思考模式**默认打开，effort 默认 `high`**——所以只有默认档（显式 `disabled`）真能省下 reasoning token：`#high` 只是把默认值写明，`#low` 是唯一的低档，`#max` 是唯一高于默认的档位；effort 没有中间值，`minimal`→low、`medium`/`xhigh`→high、`max`/`ultra`→max。② 思考模式**不支持** `temperature`/`presence_penalty`/`frequency_penalty`——传入不报错，但也不生效；上表的 `temperature: 0` 只在默认档真正起作用，`#low`/`#high`/`#max` 继承它但无效。③ `top_p` 行为相反：`deepseek-flash` 仅在思考模式下生效（有效范围 0.95–1.0，低于 0.95 按 0.95 处理），非思考模式下恒为 1.0、传入值被忽略——所以本配置不设 `top_p`。④ 请求携带 `tools` 时，历史轮的 `reasoning_content` 必须完整回传，否则 API 返回 400；opencode 对所有 deepseek 模型强制回传（`ai/src/protocols/openai-chat.ts` 的 `requireReasoning`），无需额外配置。
 
 > **⚠️ 写法陷阱（2026-10-16 实测修正）**：`thinking`/`temperature` 放在 `settings` 下不生效（openai-chat 协议不实现该 option），`reasoningEffort` 放在 Agent 的 `options` 下也不生效（`options` 只落到 `request.body`，且 camelCase 不是 API 认的 `reasoning_effort`）。两者都必须写在**模型层**：toggle 进 `body`、effort 进 `settings`。修正前 flash 一直开着 thinking 跑，每一步都在付 reasoning token。
 
@@ -171,7 +171,7 @@ Linux / macOS：把 `export OPENCODE_CONFIG_DIR="$HOME/path/to/my-opencode-deeps
 - **Vision 专责多模态**：仅在用户明确提供图像/截图或明确要求时，路由到 `vision` agent（`deepseek-flash`，原生多模态）。**视觉输入是 opt-in**：非视觉任务不主动传图、不生成图、不调用视觉能力（`AGENTS.md`「Constraints」已把这条写成硬约束）；附件统一先经 `media.image` 缩到 1600px / 2MiB，避免 base64 字节浪费
 - **自动升级**：升级永远是**换 agent**，不是抬同一个 agent 的 effort——thinking off / `#low` agent 无法胜任时，带完整上下文转交更强的 agent：写作类转 `#high`（`planner`/`deep-worker`/`solo`），根因/审查类转 `#max`（`oracle`/`reviewer`）
 
-**模型解析链（2026-12-18 于 v2.6.3 源码复核）**：实际生效的模型按优先级解析——① `-m` / 会话已存模型（桌面选择器写入）优先；② 否则用所选 agent 的 `model`：subagent/子会话（含 `/` 命令：命令绑定 subagent agent 时会**创建子会话**并按该 agent 档位运行，如 `/deep`→`#high`、`/quick`→`#low`，当前会话模型不受影响）、title/summary/compaction 一次性调用、桌面 App 新会话的随 agent 联动默认值（build/plan/orchestrator → flash），以及没有已存模型的主会话（默认 agent `orchestrator` = flash；`--agent solo` 则用 `#high`）；③ 本会话上次运行使用的模型（v2.4.5 起，`SessionStore.lastModel`；前两层都没有时保持会话不漂移）；④ 全局 `config.model` 只在前三层都不可用时兜底。headless `opencode run` 不传 `-m` 时新会话没有已存模型，会采用所选 agent 的模型；要指定思考档位，显式加 `-m deepseek/deepseek-flash#high`。桌面 App 用模型选择器切换（选择被记住）。
+**模型解析链（2026-12-20 于 v2.6.5 源码复核）**：实际生效的模型按优先级解析——① `-m` / 会话已存模型（桌面选择器写入）优先；② 否则用所选 agent 的 `model`：subagent/子会话（含 `/` 命令：命令绑定 subagent agent 时会**创建子会话**并按该 agent 档位运行，如 `/deep`→`#high`、`/quick`→`#low`，当前会话模型不受影响）、title/summary/compaction 一次性调用、桌面 App 新会话的随 agent 联动默认值（build/plan/orchestrator → flash），以及没有已存模型的主会话（默认 agent `orchestrator` = flash；`--agent solo` 则用 `#high`）；③ 本会话上次运行使用的模型（v2.4.5 起，`SessionStore.lastModel`；前两层都没有时保持会话不漂移）；④ 全局 `config.model` 只在前三层都不可用时兜底。headless `opencode run` 不传 `-m` 时新会话没有已存模型，会采用所选 agent 的模型；要指定思考档位，显式加 `-m deepseek/deepseek-flash#high`。桌面 App 用模型选择器切换（选择被记住）。
 
 用法示例：`「这个库怎么用」` → thinking off（librarian）；`「给用户模块加导出功能」` → `#high`（planner）；`「排查登录接口报错的根因」` → `#max`（oracle）；`/review` → `#low` 初检（小 diff 直接出报告）；`/review #123`（大 diff / 触及信任边界）→ 初检后升级 `#max`。
 
@@ -188,7 +188,7 @@ Tier 1 报告是**完整审查**而非预览——干净结果不因"再确认�
 
 ### 成本对比
 
-价格取自 `opencode.jsonc` 的 `providers.deepseek.models`（USD / 1M tokens，**2026-12-18 官方定价页重新核验，与本表逐项一致**，off-peak 价；peak 时段 = off-peak ×2，北京时间周一至周五 09:00–12:00 与 14:00–18:00，其余时段含周末与中国法定节假日均为 off-peak）。`cache_write` 无独立官方价，按 cache-miss 输入价映射：
+价格取自 `opencode.jsonc` 的 `providers.deepseek.models`（USD / 1M tokens，**2026-12-20 官方定价页重新核验，与本表逐项一致**，off-peak 价；peak 时段 = off-peak ×2，北京时间周一至周五 09:00–12:00 与 14:00–18:00，其余时段含周末与中国法定节假日均为 off-peak）。`cache_write` 无独立官方价，按 cache-miss 输入价映射：
 
 | 模型 | 输入 | 输出 | 缓存命中（cache_read） | 缓存写入（cache_write） |
 | --- | --- | --- | --- | --- |
@@ -397,5 +397,5 @@ Orchestrator 默认自动路由，按任务难度选档：
 - **执行与探索分离** —— deep-worker/light-orchestrator 禁止研究与委托，explore/librarian 禁止修改
 - **缓存与 thinking 纪律** —— 静态前缀稳定以命中提示词缓存，易变内容（时间戳/随机 ID/动态列表）置于 payload 尾部；默认档关 thinking + `temperature: 0`（真正省下 reasoning token 的正是这个 `disabled` 开关，而非档位本身），`#low`/`#high`/`#max` 开 thinking
 - **Scope First + Delegate Always** —— 2+ 步/多文件/架构变更先走 planner，再委派执行，顶层 token 只留给路由与难题
-- **显式压缩窗口** —— 用 `limit.input` 声明工作窗口：`616000−65536=550,464`（`keep.tokens: 98560`），触发点算出来而不是继承——公式取自 deepseek-harness v0.3.0-rc.4 `compaction-basic`（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)），W/O 取 DeepSeek API 文档（1M 上下文 / 最大 384K 输出）；harness 自身默认输出上限与 opencode 2.6.3 输出钳制均为 256,000（`limit.output` 超出部分不生效）
+- **显式压缩窗口** —— 用 `limit.input` 声明工作窗口：`616000−65536=550,464`（`keep.tokens: 98560`），触发点算出来而不是继承——公式取自 deepseek-harness v0.3.0-rc.4 `compaction-basic`（threshold = min(0.8W, W−O−65536)，retain = 0.16×(W−O)），W/O 取 DeepSeek API 文档（1M 上下文 / 最大 384K 输出）；harness 自身默认输出上限与 opencode 2.6.5 输出钳制均为 256,000（`limit.output` 超出部分不生效）
 - **视觉 opt-in** —— 图像只在用户提供时进入 payload；`media.image` 自动缩放超大图

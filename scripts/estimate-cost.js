@@ -5,7 +5,7 @@
  * Reads the USD-per-1M-token cost table from opencode/opencode.jsonc
  * (providers.deepseek.models, v2-native cost shape) and prints the estimated
  * cost for each model.
- * Plain Node, zero dependencies — mirrors validate-jsonc.js.
+ * Plain Node, zero dependencies — reuses validate-jsonc.js's stripJsonc.
  *
  * Usage:
  *   node estimate-cost.js [--input N] [--output N] [--cache-read N] [--cache-write N]
@@ -23,103 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
-
-function stripJsonc(source) {
-  const out = [];
-  let inString = false;
-  let inBlockComment = false;
-  let escape = false;
-  let i = 0;
-
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (escape) {
-      out.push(ch);
-      escape = false;
-      i++;
-      continue;
-    }
-    if (ch === '\\') {
-      out.push(ch);
-      escape = true;
-      i++;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    if (inString) {
-      out.push(ch);
-      if (ch === '"') inString = false;
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      out.push(ch);
-      inString = true;
-      i++;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      while (i < source.length && source[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i += 2;
-      continue;
-    }
-    out.push(ch);
-    i++;
-  }
-
-  return stripTrailingCommas(out.join(''));
-}
-
-// Remove trailing commas before ] or } without touching commas inside string
-// literals. Scans char-by-char so a `, }` or `, ]` sequence inside a quoted
-// string (e.g. "a, }") is never mangled, and honors backslash escapes.
-function stripTrailingCommas(source) {
-  let out = '';
-  let inString = false;
-  let escape = false;
-
-  for (let i = 0; i < source.length; i++) {
-    const ch = source[i];
-
-    if (inString) {
-      out += ch;
-      if (escape) escape = false;
-      else if (ch === '\\') escape = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-
-    if (ch === '"') {
-      out += ch;
-      inString = true;
-      continue;
-    }
-
-    if (ch === ',') {
-      let j = i + 1;
-      while (j < source.length && /\s/.test(source[j])) j++;
-      if (source[j] === '}' || source[j] === ']') continue; // trailing comma
-    }
-
-    out += ch;
-  }
-
-  return out;
-}
+const { stripJsonc } = require('./validate-jsonc.js');
 
 function parseArgs(argv) {
   const args = { input: 200000, output: 30000, cacheRead: 150000, cacheWrite: 0 };

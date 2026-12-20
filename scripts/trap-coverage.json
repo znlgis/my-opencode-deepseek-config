@@ -34,7 +34,7 @@
       "kind": "manual",
       "check": "PATH runtime binary",
       "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\" --version",
-      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.6.3. Headless runs must use the latter."
+      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.6.5. Headless runs must use the latter."
     },
     {
       "trap": 6,
@@ -76,7 +76,7 @@
       "kind": "manual",
       "check": "release pointer",
       "command": "gh release view -R anomalyco/opencode --json tagName -q .tagName",
-      "expected": "v2.6.3. Never infer the version line from /releases/latest; read the release list plus CLI --version."
+      "expected": "v2.6.5. Never infer the version line from /releases/latest; read the release list plus CLI --version."
     },
     {
       "trap": 12,

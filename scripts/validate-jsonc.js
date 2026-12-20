@@ -53,7 +53,7 @@ const path = require('path');
 // a diagnostic, so the config that runs is not the config that was written.
 // Hand-maintained mirror of unsupportedTopLevel plus the legacy branches in
 // packages/core/src/config/normalize.ts (migrate.ts holds the converters);
-// re-checked 2026-12-18.
+// re-checked 2026-12-20.
 const V1_TOP_LEVEL_KEYS = new Set([
   'logLevel', 'server', 'command', 'reference', 'snapshot', 'plugin',
   'autoupdate', 'autoshare', 'disabled_providers', 'enabled_providers',
@@ -61,11 +61,11 @@ const V1_TOP_LEVEL_KEYS = new Set([
   'attachment', 'layout', 'subagent_depth',
 ]);
 
-// Top-level keys v2.6.3 decodes natively (packages/schema/src/config.ts).
-// 2.4.3-2.5.0 added no static top-level key; 2.5.0-2.6.3 added exactly one
-// static top-level key: `identities` (2.6.0). Nested `experimental` flags are
+// Top-level keys v2.6.5 decodes natively (packages/schema/src/config.ts).
+// 2.4.3-2.5.0 added no static top-level key; 2.5.0-2.6.5 added exactly one
+// static top-level key: `identities` (2.6.0; 2.6.4-2.6.5 added none). Nested `experimental` flags are
 // a separate story (see EXPERIMENTAL_KEYS below).
-// Checked 2026-12-18 against the v2.6.3 source.
+// Checked 2026-12-20 against the v2.6.5 source.
 // The loader drops an unknown key silently, so a typo such as `automation`
 // would look valid while doing nothing. Fail the lint instead of trusting it.
 // Re-check this list when the target CLI changes.
@@ -157,7 +157,7 @@ const DEPRECATED_PERMISSION_ACTIONS = new Set(['experimental_image_generate']);
 const EXPERIMENTAL_KEYS = new Set(['subagent_depth', 'policies']);
 
 // Whitelisted nested config objects (schema: packages/schema/src/config.ts,
-// v2.6.3). A key outside the set is dropped by the loader without a
+// v2.6.5). A key outside the set is dropped by the loader without a
 // diagnostic, the same hazard as an unknown top-level key. `settings` and
 // `body` are open JSON passthrough bags and are deliberately not checked.
 const COMPACTION_KEYS = new Set(['auto', 'background', 'keep', 'buffer']);
@@ -643,7 +643,7 @@ function checkNestedKeys(parsed) {
   return problems;
 }
 
-// Limits and compaction math, mirroring the v2.6.3 runtime:
+// Limits and compaction math, mirroring the v2.6.5 runtime:
 //   window = limit.input && limit.context ? min(input, context) : input ?? context
 //   bufferTokens = percent ? round(window * pct / 100) : buffer
 // A buffer at or above the window is silently ignored and the runtime falls

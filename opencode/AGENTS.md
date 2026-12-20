@@ -359,6 +359,6 @@ fires at `limit.input - compaction.buffer` (616000 − 65536 = 550,464 tokens,
 The formula comes from the deepseek-harness v0.3.0-rc.4 compaction-basic policy
 (`threshold = min(floor(W×0.8), W−O−65536)`, `retain = floor((W−O)×0.16)`) with
 W/O taken from the DeepSeek API limits (1M context / 384K max output); harness's
-own default request output cap and opencode 2.6.3's output clamp are both
+own default request output cap and opencode 2.6.5's output clamp are both
 256,000, so `limit.output` above 256,000 does not take effect. Configured with
 v2-native keys in `opencode.jsonc`.

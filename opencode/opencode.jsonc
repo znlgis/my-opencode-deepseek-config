@@ -186,7 +186,7 @@
     //   #max        thinking ON, effort `max`       — escalation-only,
     //                                                 read-only agents.
     // Upstream default is thinking ON at effort `high` (DeepSeek thinking-mode
-    // guide, re-checked 2026-12-18). So only the no-suffix tier actually saves
+    // guide, re-checked 2026-12-20). So only the no-suffix tier actually saves
     // reasoning tokens — it must send `disabled` explicitly; `#high` merely
     // restates the default, `#low` sits one rung below it, and `#max` is the
     // top rung reserved for escalation.
@@ -194,7 +194,7 @@
     // `minimal`→`low`, `medium`/`xhigh`→`high`, and `max`/`ultra`→`max`, so
     // this config declares only `#low`, `#high` and `#max` — no `#medium` or
     // `#xhigh` variant exists.
-    // `deepseek-flash` is the merged V4.1 Flash model — the former text-only
+    // `deepseek-flash` is the merged V4.1-Flash-1214 model — the former text-only
     // and vision variants are now one natively-multimodal model, so it carries
     // the `capabilities` block (image input). Without it OpenCode treats the
     // model as text-only and rejects image reads.
@@ -272,7 +272,7 @@
                         }
                     ],
                     // `cost` is USD per 1M tokens — official off-peak rates,
-                    // re-verified against the pricing page 2026-12-18. Peak
+                    // re-verified against the pricing page 2026-12-20. Peak
                     // hours (UTC 01-04 & 06-10 Mon-Fri, excluding Chinese
                     // public holidays = Beijing 09-12 & 14-18) charge double,
                     // so this table under-reports peak-time spend by ~2x; it
@@ -284,7 +284,7 @@
                         { "input": 0.15, "output": 0.60, "cache": { "read": 0.003, "write": 0.15 } }
                     ],
                     // `limit.input` is the ONE knob that decides when built-in
-                    // compaction fires. opencode 2.6.3 computes the window as
+                    // compaction fires. opencode 2.6.5 computes the window as
                     //     inputWindow = limit.input && limit.context
                     //         ? min(limit.input, limit.context)
                     //         : limit.input || limit.context
@@ -303,7 +303,7 @@
                     // `input + output <= context`.
                     // W = 1,000,000 context and O = 384,000 max output come
                     // from the DeepSeek API docs. The harness's own default
-                    // request output cap and opencode 2.6.3's OUTPUT_TOKEN_MAX
+                    // request output cap and opencode 2.6.5's OUTPUT_TOKEN_MAX
                     // are both 256,000 (session/model-request.ts), so the part
                     // of `limit.output` above 256,000 does not take effect;
                     // the compaction trigger is set by `limit.input` and is
@@ -329,7 +329,7 @@
         }
     },
     // Built-in agents (no .md file). `model` here binds only three surfaces
-    // (re-checked against the v2.6.3 source on 2026-12-18): subagent/child
+    // (re-checked against the v2.6.5 source on 2026-12-20): subagent/child
     // sessions — incl. `general` (the superpowers subagent dispatch target)
     // and `/` commands bound to subagent-mode agents — the
     // title/summary/compaction one-shots, and the desktop composer's per-agent
@@ -419,7 +419,7 @@
     //     retain    = floor(616,000 * 0.16) = 98,560
     // The headroom branch binds, so limit.input = W - O = 616,000,
     // buffer = 65,536, keep.tokens = 98,560.
-    // Both the harness default request output cap and opencode 2.6.3's clamp
+    // Both the harness default request output cap and opencode 2.6.5's clamp
     // are 256,000; substituting O = 256,000 gives 678,464 / 119,040. This repo
     // deliberately uses the API's 384K output limit instead, so the trigger is
     // 550,464 and the tail is 98,560.
