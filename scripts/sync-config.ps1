@@ -4,15 +4,31 @@
 # The global ~/.config/opencode is an independent copy (not a symlink), so the
 # repo is the source of truth: edits must be synced here to take effect.
 #
+# Provider selection: the repo's opencode/ template is the DeepSeek official
+# API configuration. -Provider rewrites the synced copy (never the repo) to
+# one of the supported OpenCode providers. The local model key stays
+# `deepseek-flash` (mapped through modelID to the provider's catalog model
+# `deepseek-v4.1-flash`). The choice is saved in <Destination>/.sync-provider
+# and reused by later runs that omit -Provider. After copying, the script
+# reloads the running OpenCode service through opencode-cli.exe (falling back
+# to a service restart).
+#
 # Usage:
-#   .\scripts\sync-config.ps1                           # default: repo's opencode/ dir
+#   .\scripts\sync-config.ps1                           # default/saved provider (deepseek on first run)
+#   .\scripts\sync-config.ps1 -Provider deepseek        # DeepSeek official API (default)
+#   .\scripts\sync-config.ps1 -Provider opencode-go     # OpenCode Go
+#   .\scripts\sync-config.ps1 -Provider opencode        # OpenCode pay-as-you-go
 #   .\scripts\sync-config.ps1 -Src "D:\path\to\opencode"
 #   .\scripts\sync-config.ps1 -Destination "D:\path\to\config"  # override target dir (for testing)
-#   .\scripts\sync-config.ps1 -WhatIf                   # preview the plan: no files written, no deletions performed
+#   .\scripts\sync-config.ps1 -NoReload                 # skip the post-sync opencode reload
+#   .\scripts\sync-config.ps1 -WhatIf                   # preview the plan: no files written, no deletions performed, no reload
 
 param(
     [string]$Src = "",
     [string]$Destination = "",
+    [ValidateSet('deepseek', 'opencode-go', 'opencode')]
+    [string]$Provider = 'deepseek',
+    [switch]$NoReload,
     [switch]$WhatIf
 )
 
@@ -40,6 +56,142 @@ if (-not (Test-Path -LiteralPath $Src -PathType Container)) {
 # (or an 8.3 short name).
 $Src = (Resolve-Path -LiteralPath $Src).Path
 
+# Resolve the provider: explicit -Provider > saved .sync-provider in the
+# destination > deepseek. The repo's opencode/ template stays DeepSeek-only.
+$providerExplicit = $PSBoundParameters.ContainsKey('Provider')
+$knownProviders = @('deepseek', 'opencode-go', 'opencode')
+$providerSource = 'default'
+if ($providerExplicit) { $providerSource = 'explicit' }
+if (-not $providerExplicit) {
+    $savedMarker = Join-Path $dst '.sync-provider'
+    if (Test-Path -LiteralPath $savedMarker -PathType Leaf) {
+        $saved = [System.IO.File]::ReadAllText($savedMarker).Trim()
+        if ($saved -and ($knownProviders -contains $saved.ToLowerInvariant())) {
+            $Provider = $saved
+            $providerSource = 'saved'
+        }
+    }
+}
+$Provider = $Provider.ToLowerInvariant()
+Write-Host "Provider: $Provider ($providerSource)"
+
+$profileTextExtensions = @('.jsonc', '.md', '.json')
+
+function Convert-OpenCodeJsoncForProvider {
+    param(
+        [string]$Text,
+        [string]$ProviderID,
+        [string]$ModelID,
+        [string]$NewLine
+    )
+    $commentAnchor = '    // Single-model config:'
+    $referencesAnchor = '    "references": {'
+    $start = $Text.IndexOf($commentAnchor, [System.StringComparison]::Ordinal)
+    $end = $Text.IndexOf($referencesAnchor, [System.StringComparison]::Ordinal)
+    if ($start -lt 0 -or $end -le $start) {
+        throw 'sync-config: cannot locate the provider section anchors in opencode.jsonc'
+    }
+    if ($Text.IndexOf($commentAnchor, $start + $commentAnchor.Length, [System.StringComparison]::Ordinal) -ge 0) {
+        throw 'sync-config: provider section comment anchor is not unique in opencode.jsonc'
+    }
+    if ($Text.IndexOf($referencesAnchor, $end + $referencesAnchor.Length, [System.StringComparison]::Ordinal) -ge 0) {
+        throw 'sync-config: references anchor is not unique in opencode.jsonc'
+    }
+    $block = @(
+        ('    // Single-model config for provider `' + $ProviderID + '`: the local model key')
+        ('    // `deepseek-flash` aliases the provider''s catalog model `' + $ModelID + '` via')
+        '    // `modelID`. Agents still differ only by thinking tier, expressed as the'
+        '    // provider''s native reasoning-effort variants: #low / #high / #max. The'
+        '    // unsuffixed base tier uses the provider default reasoning settings.'
+        '    //'
+        '    // DeepSeek-specific body/thinking settings are NOT injected here: OpenCode''s'
+        '    // gateways serve this model through their own OpenAI-compatible/Responses'
+        '    // transport; tiers come from the catalog model''s reasoning-effort'
+        '    // variants, inherited through `modelID`.'
+        '    "providers": {'
+        ('        "' + $ProviderID + '": {')
+        '            "models": {'
+        '                "deepseek-flash": {'
+        ('                    "modelID": "' + $ModelID + '",')
+        '                    "capabilities": {'
+        '                        "tools": true,'
+        '                        "input": ["text", "image"],'
+        '                        "output": ["text"]'
+        '                    },'
+        '                    "limit": {'
+        '                        "context": 1000000,'
+        '                        "input": 616000,'
+        '                        "output": 384000'
+        '                    }'
+        '                }'
+        '            }'
+        '        }'
+        '    },'
+    ) -join $NewLine
+    return ($Text.Substring(0, $start) + $block + $NewLine + $Text.Substring($end))
+}
+
+function Convert-ProviderText {
+    param(
+        [string]$Text,
+        [string]$ProviderID
+    )
+    $updated = $Text.Replace('deepseek/deepseek-flash', $ProviderID + '/deepseek-flash')
+    $updated = $updated.Replace('opencode.provider.deepseek', 'opencode.provider.' + $ProviderID)
+    $updated = $updated.Replace('"provider": "deepseek"', '"provider": "' + $ProviderID + '"')
+    return $updated
+}
+
+function Find-OpenCodeCli {
+    $candidates = @()
+    if ($env:OPENCODE_CLI) { $candidates += $env:OPENCODE_CLI }
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\opencode-cli.exe')
+        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\@opencode-aidesktop\opencode-cli.exe')
+        $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+        if (Test-Path -LiteralPath $programs -PathType Container) {
+            $candidates += Get-ChildItem -LiteralPath $programs -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Join-Path $_.FullName 'opencode-cli.exe' }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    return $null
+}
+
+function Invoke-OpenCodeReload {
+    $cli = Find-OpenCodeCli
+    if (-not $cli) {
+        Write-Warning 'opencode-cli.exe not found; configuration copied but not reloaded. Restart OpenCode manually.'
+        return
+    }
+    Write-Host "Reloading OpenCode configuration via $cli"
+    $reloadExit = 1
+    try {
+        & $cli reload
+        $reloadExit = $LASTEXITCODE
+    } catch {
+        Write-Warning ('opencode reload failed: ' + $_.Exception.Message)
+    }
+    if ($reloadExit -eq 0) {
+        Write-Host 'OpenCode configuration reloaded.'
+        return
+    }
+    Write-Warning "opencode reload exited with $reloadExit; trying service restart."
+    $restartExit = 1
+    try {
+        & $cli service restart
+        $restartExit = $LASTEXITCODE
+    } catch {
+        Write-Warning ('opencode service restart failed: ' + $_.Exception.Message)
+    }
+    if ($restartExit -ne 0) {
+        throw "OpenCode reload/restart failed (reload=$reloadExit, restart=$restartExit). Restart OpenCode manually."
+    }
+    Write-Host 'OpenCode service restarted.'
+}
+
 # Copy every file except node_modules and package manifests: plugin
 # dependencies and lockfiles belong to the global install, not the repo.
 $excludedFromSync = '(^|[\\/])node_modules([\\/]|$)|(^|[\\/])\.git([\\/]|$)|(^|[\\/])__pycache__([\\/]|$)|\.py[co]$|(package(-lock)?\.json|bun\.lockb?|pnpm-lock\.yaml)$'
@@ -56,6 +208,20 @@ if ($WhatIf) {
         $rel = $file.FullName.Substring($Src.Length + 1)
         $target = Join-Path $dst $rel
         New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+        $ext = [System.IO.Path]::GetExtension($file.Name).ToLowerInvariant()
+        if ($Provider -ne 'deepseek' -and ($profileTextExtensions -contains $ext)) {
+            $text = [System.IO.File]::ReadAllText($file.FullName)
+            $updated = $text
+            if (($rel -replace '\\', '/') -eq 'opencode.jsonc') {
+                $nl = if ($updated.Contains("`r`n")) { "`r`n" } else { "`n" }
+                $updated = Convert-OpenCodeJsoncForProvider -Text $updated -ProviderID $Provider -ModelID 'deepseek-v4.1-flash' -NewLine $nl
+            }
+            $updated = Convert-ProviderText -Text $updated -ProviderID $Provider
+            if (-not ($updated -ceq $text)) {
+                [System.IO.File]::WriteAllText($target, $updated, [System.Text.UTF8Encoding]::new($false))
+                continue
+            }
+        }
         Copy-Item -LiteralPath $file.FullName -Destination $target -Force
     }
 }
@@ -72,6 +238,12 @@ if (Test-Path -LiteralPath $dst -PathType Container) {
     # -WhatIf leaves $dst absent; normalize it as a pure string so the final
     # message is absolute. No disk access, no directory creation.
     $dst = [System.IO.Path]::GetFullPath($dst)
+}
+
+if (-not $WhatIf) {
+    # Remember the selected provider so later syncs that omit -Provider keep it.
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dst '.sync-provider'), $Provider + "`n", [System.Text.UTF8Encoding]::new($false))
 }
 
 # Delete reconciliation: remove target files the repo used to manage but no
@@ -141,7 +313,10 @@ if ($toDelete.Count -eq 0) {
 }
 
 if ($WhatIf) {
-    Write-Host "WhatIf: no files written, no deletions performed. $Src -> $dst"
+    Write-Host "WhatIf: no files written, no deletions performed, no reload. $Src -> $dst"
 } else {
     Write-Host "Synced $Src -> $dst"
+    if (-not $NoReload) {
+        Invoke-OpenCodeReload
+    }
 }

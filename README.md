@@ -117,15 +117,27 @@ Linux / macOS：把 `export OPENCODE_CONFIG_DIR="$HOME/path/to/my-opencode-deeps
 
 **替代方案**：把 `opencode/` 软链到全局配置路径——Windows 需管理员（`New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.config\opencode" -Target "<repo>\opencode"`），Linux/macOS 用 `ln -s <repo>/opencode ~/.config/opencode`。
 
-启动后自检三条：`/models` 显示 `deepseek/deepseek-flash`；Agent 列表有 12 个自定义 Agent；输入任意需求，`orchestrator` 会自动分析并路由（想跳过路由就直接用 `/quick`、`/deep`、`/review`）。
+启动后自检三条：`/models` 显示 `deepseek/deepseek-flash`（用 `-Provider opencode-go`/`opencode` 同步时为 `opencode-go/deepseek-flash` / `opencode/deepseek-flash`）；Agent 列表有 12 个自定义 Agent；输入任意需求，`orchestrator` 会自动分析并路由（想跳过路由就直接用 `/quick`、`/deep`、`/review`）。
 
 > **⚠️ 必须由 OpenCode V2.x 运行**：PATH 上的 `opencode.exe` 是 WinGet 安装的 **v1.18.4**，真正在跑的是桌面版 **v2.6.5** 及其自带 CLI `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\opencode-cli.exe"`。用 v1 启动会按 v1 的 loader 读取这份 v2 配置，本文档描述的路由、权限、压缩、名册行为都不成立；headless 运行请用该 CLI。
 
 改完仓库文件后必须同步（`~/.config/opencode` 是独立副本，不是符号链接）：
 
 ```powershell
-.\scripts\sync-config.ps1              # 可用 -Src 指定源目录
+.\scripts\sync-config.ps1              # 可用 -Src 指定源目录；默认 DeepSeek 官方（或沿用已保存的 -Provider）
 ```
+
+**切换 API 提供方**：默认仍使用 DeepSeek 官方 API；`-Provider` 可改成 OpenCode Go 或 OpenCode 按量付费，脚本只改写写入 `~/.config/opencode` 的副本，仓库内 `opencode/` 模板保持 DeepSeek 官方默认：
+
+```powershell
+.\scripts\sync-config.ps1 -Provider deepseek       # 默认：DeepSeek 官方 API（DEEPSEEK_API_KEY）
+.\scripts\sync-config.ps1 -Provider opencode-go    # OpenCode Go 订阅（/connect 登录 OpenCode 或 OPENCODE_API_KEY）
+.\scripts\sync-config.ps1 -Provider opencode       # OpenCode 按量付费（OPENCODE_API_KEY）
+```
+
+- 非默认 profile 把模型引用从 `deepseek/deepseek-flash...` 改为 `<provider>/deepseek-flash...`，本地模型键仍是 `deepseek-flash`（`modelID` 映射到平台目录模型 `deepseek-v4.1-flash`）；`#low`/`#high`/`#max` 使用平台目录自带的 reasoning-effort 变体，默认档按平台默认设置（不注入 DeepSeek 原生 `body.thinking` 开关）。
+- 选择保存在 `~/.config/opencode/.sync-provider`，之后不带 `-Provider` 的同步沿用该选择；显式传 `-Provider` 即切换。
+- 复制完成后脚本会自动调用桌面版 `opencode-cli` 的 `reload` 让配置生效（失败时回退 `service restart`；`-WhatIf` 不写文件、不删除也不重载，`-NoReload` 可跳过重载）。
 
 同步排除 `node_modules`/`.git`/包清单与锁文件；`skills/`/`agents/` 的删除清理走 git 索引 + 全历史，`git rm` 后即使未提交也会在同步时删掉目标目录里的同名副本。
 

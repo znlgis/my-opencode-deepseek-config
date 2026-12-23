@@ -117,15 +117,27 @@ Linux / macOS: append `export OPENCODE_CONFIG_DIR="$HOME/path/to/my-opencode-dee
 
 **Alternative**: symlink `opencode/` into the global config path — on Windows (admin required) `New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.config\opencode" -Target "<repo>\opencode"`, on Linux/macOS `ln -s <repo>/opencode ~/.config/opencode`.
 
-Three self-checks after launch: `/models` shows `deepseek/deepseek-flash`; the agent list has all 12 custom agents; describe any task in plain language and `orchestrator` classifies and routes it (to skip routing, use `/quick`, `/deep`, `/review`, … directly).
+Three self-checks after launch: `/models` shows `deepseek/deepseek-flash` (`opencode-go/deepseek-flash` / `opencode/deepseek-flash` when synced with `-Provider opencode-go`/`opencode`); the agent list has all 12 custom agents; describe any task in plain language and `orchestrator` classifies and routes it (to skip routing, use `/quick`, `/deep`, `/review`, … directly).
 
 > **⚠️ Must run on OpenCode V2.x**: the `opencode.exe` on `PATH` is the WinGet install of **v1.18.4**, while the runtime actually in use is the desktop app **v2.6.5** and its bundled CLI `"$env:LOCALAPPDATA\Programs\@opencode-aidesktop\opencode-cli.exe"`. Launching under v1 runs the v1 loader against this v2 config, and none of the routing, permission, compaction or roster behavior described here holds; for headless runs use that CLI.
 
 After editing repo files, sync them (`~/.config/opencode` is an independent copy, not a symlink):
 
 ```powershell
-.\scripts\sync-config.ps1              # -Src overrides the source directory
+.\scripts\sync-config.ps1              # -Src overrides the source dir; defaults to DeepSeek official (or the saved -Provider)
 ```
+
+**Switching the API provider**: the default is still the official DeepSeek API; `-Provider` switches the copy written to `~/.config/opencode` to OpenCode Go or OpenCode pay-as-you-go. The repo's `opencode/` template stays DeepSeek-official:
+
+```powershell
+.\scripts\sync-config.ps1 -Provider deepseek       # default: DeepSeek official API (DEEPSEEK_API_KEY)
+.\scripts\sync-config.ps1 -Provider opencode-go    # OpenCode Go subscription (/connect OpenCode sign-in or OPENCODE_API_KEY)
+.\scripts\sync-config.ps1 -Provider opencode       # OpenCode pay-as-you-go (OPENCODE_API_KEY)
+```
+
+- Non-default profiles rewrite model references from `deepseek/deepseek-flash...` to `<provider>/deepseek-flash...`; the local model key stays `deepseek-flash` (`modelID` maps it to the platform catalog model `deepseek-v4.1-flash`). `#low` / `#high` / `#max` use the platform catalog's reasoning-effort variants; the base tier uses the platform default settings (no DeepSeek-native `body.thinking` toggle is injected).
+- The choice is stored in `~/.config/opencode/.sync-provider`; later syncs that omit `-Provider` reuse it, and passing `-Provider` explicitly switches.
+- After copying, the script invokes the desktop `opencode-cli` `reload` so the config takes effect (falling back to `service restart`; `-WhatIf` writes nothing, deletes nothing and skips reload; `-NoReload` skips reload).
 
 The sync excludes `node_modules`/`.git`/package manifests and lockfiles; stale-file cleanup inside `skills/` and `agents/` is driven by the git index plus full history, so a `git rm`-staged deletion is removed from the global directory even before it is committed.
 
