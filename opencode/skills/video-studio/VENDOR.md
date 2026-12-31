@@ -5,8 +5,8 @@
 | 项 | 值 |
 | --- | --- |
 | 上游 | <https://github.com/znlgis/dsh-video-studio-skill> |
-| 版本 | 4.8.1（tag `v4.8.1`，commit `999a6ad8c702cdad544ffc05e180b1a651d8aff8`，2026-12-30） |
-| 收编日期 | 2026-12-30（上一版 4.1.0，2026-12-20） |
+| 版本 | 4.8.1（tag `v4.8.1`，commit `999a6ad8c702cdad544ffc05e180b1a651d8aff8`，上游发布 2026-12-30） |
+| 收编日期 | 2026-12-31（上一版 4.1.0，2026-12-20） |
 | 上游许可 | MIT（见 `LICENSE`；三方致谢见 `THIRD_PARTY_NOTICES.md`；两文件自上一版起未变，本仓库对后者的改写原样保留） |
 
 > 上一版 4.1.0 → 4.8.1 的一轮收编带来 12 个新脚本、5 篇新 reference、2 份新 schema（新增项见下节）。
@@ -199,7 +199,7 @@ python "$S\tools\footage_selftest.py"               # 25 / 25（素材线 F1–F
 python "$S\tools\matchstyle_selftest.py"            # 5 / 5（hybrid 风格对齐 + 黑边回填）
 python "$S\tools\scenes_hybrid_selftest.py"         # 6 / 6（形态 3 模板帧纯度）
 python "$S\scripts\llmroute.py" --print-routing     # fast=deepseek-flash#low, balanced=deepseek-flash#high, quality=deepseek-flash#max
-python "$S\scripts\llmroute.py" --budget            # SKILL.md 4186 tok、稳定前缀 1007 tok、contracts 1020、固定小计 6213
+python "$S\scripts\llmroute.py" --budget            # SKILL.md 4037 tok（正文 3813 + frontmatter 224）、稳定前缀 1007 tok、contracts 1020、固定小计 6064
 python -m compileall -q "$S\scripts" "$S\tools"     # 退出码 0；跑完删净 __pycache__
 ```
 
@@ -228,8 +228,8 @@ python "$S\scripts\sfxkit.py" --selftest            # 17
 - `ci_check|falsify|ask_user_question|read_image|<REPO>|docs/EVAL|native-entry|evals.md` —— 只应剩标注
   「本收编版不分发」的说明行（当前 10 行）；出现未标注的提法就是漏改。
 - `"..", "..", ".."`、连续三次 `os.pardir`、`.dsh` —— 0 命中。
-- `DSH`（区分大小写）—— 归因串 `dsh-*` 是小写不计；2026-12-30 实测仍有 1 处残留：
-  `references/review-loop.md:65` 的「DSH 的 subagent 工具」，按第 7 条应改成 OpenCode 口径。
+- `DSH`（区分大小写）—— 归因串 `dsh-*` 是小写不计；2026-12-31 复核 0 命中
+  （`references/review-loop.md:65` 的「DSH 的 subagent 工具」已按第 7 条改成「OpenCode 的 subagent 工具」）。
 
 **补丁方式**：逐行精确替换（改哪行动哪行），**不要整篇重写 Python 文件**——某些写入路径（包括直接调用
 `edit` 工具的编辑器集成）会触发格式化器把全文重排，几百行无意义 diff 会把下次 vendor 的真正改动埋掉
@@ -246,12 +246,12 @@ Python 补丁建议用 `str.replace` 脚本落盘（`newline=""`、UTF-8 无 BOM
 `git diff --no-index --numstat --ignore-cr-at-eol <上游文件> <收编文件>` 核对：每个文件的差值应该等于
 上面清单里点名的行数。
 
-本仓库收编 4.8.1 时实测（2026-12-30）：`selfcheck` **PASS 148 / FAIL 0 / SKIP 2**（150 例，两例因本机 numpy
+本仓库收编 4.8.1 时实测（2026-12-31）：`selfcheck` **PASS 148 / FAIL 0 / SKIP 2**（150 例，两例因本机 numpy
 与金帧基线指纹不同 SKIP，未重录基线；第 51/54/55/76/102/106/107/108 条照常执行）；
 `refindex --check` 0 error / 2 warn（33 篇）、`filmcheck assets/film.json` 0 error / 2 warning、
 `neglib --selftest` 26/26、`tools/footage_selftest.py` 25/25、`matchstyle_selftest.py` 5/5、
 `scenes_hybrid_selftest.py` 6/6；模块自测 filmkit 24/24、editlist 57/57、footagekit 29、qaasr 21、
 qa_frames 28、qavmaf 14、sublint 18、voicekit 6、sourcelint 10/10、scriptjudge 17、changecheck 8、
 musicgen 27、sfxkit 17；`llmroute --print-routing` 三档为 `deepseek-flash#low` / `#high` / `#max`，
-`--budget` 为 SKILL.md 4186 tok、稳定前缀 1007 tok、contracts 1020、固定小计 6213。
+`--budget` 为 SKILL.md 4037 tok（正文 3813 + frontmatter 224）、稳定前缀 1007 tok、contracts 1020、固定小计 6064。
 `requirements.txt` 的 Pillow 上界是 `<14`，13.x 已在实测范围内。

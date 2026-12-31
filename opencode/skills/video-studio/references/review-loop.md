@@ -62,7 +62,7 @@ history --work work [--review-dir DIR] [--json]                      # 只读
 
 ### 3.1.3 自动评审与事实核查的编排契约（宿主 agent，无人工参与时）
 
-`reviewloop.py` / `factcheck.py` 本身不调用模型，也不替代独立评审；无人工参与时由运行它们的宿主 agent（例如 DSH 的 subagent 工具）自动派发**干净上下文、非制作者**的评审员/事实核查员。推荐固定流程与上限：
+`reviewloop.py` / `factcheck.py` 本身不调用模型，也不替代独立评审；无人工参与时由运行它们的宿主 agent（例如 OpenCode 的 subagent 工具）自动派发**干净上下文、非制作者**的评审员/事实核查员。推荐固定流程与上限：
 
 1. `python make.py auto --unattended --brief "..."`：问诊按推荐值、首个候选自动确认、全量 QA；QA 成功后以 `policy:auto` 签 `style/stills/release`（不签 facts/review），并自动生成 `work/FACTS-AUTO.md`（事实草表）与 `work/review/PACKET.md` 第 1 轮模板。
 2. **事实核查**：派一个只读 `work/FACTS-AUTO.md`、`film.json` 与来源（`SOURCES.md`/README/CHANGELOG 等）的事实核查 subagent，让它对每条 claim 写 `work/factcheck.review.json`（schema 1：`reviewer` 写核查者名、`filmSha256` 照抄草表、`decisions` 每条 `{id, verdict: verified|unverified, evidence}`）。随后运行 `python factcheck.py finalize --work work --json`：只有全部 claim 为 verified、来源与 film 自 draft 后未变、且带有 evidence（机器未命中出处时必须写），才写 `FACTS.md` 并以 `signer_kind=agent`、`by=<reviewer>` 签 facts；任一未核实返回 exit 2 且不签，报告如实记 facts 未通过。**不要用 `policy:auto` 签 facts，也不要手填 `by=user`。**
