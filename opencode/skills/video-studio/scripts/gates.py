@@ -36,17 +36,20 @@ GATES = {
     # 独立终检的**结论**必须落成一个可签核的记录：--stage review 只证明「评审包生成了」，
     # 不证明有人看过。R1 的 detail 自己写着「要人/评审 agent 看过才算过」，但系统里过去
     # 没有任何地方记「谁看过、结论是什么」——那 R1 就只是一句口号（v3.1.0 补上这道闸）。
-    "review": "独立终检结论已回收（评审包已生成，且评审者给出过结论）",
+    "review": "独立终检结论已回收（评审包已生成，且评审者给出过结论；无论结论是通过还是不通过，都不等于放行）",
 }
 GATE_ORDER = ("style", "stills", "facts", "review", "release")
 
 OK, FAIL, SKIP = "pass", "fail", "skipped"
 
 # advisory 门禁：fail 只进报告与修复建议，**不阻断成片输出**（也不因 --strict-gates 升级）。
-# 目前只有 G16（LLM 成本）是 advisory：成本超支值得报警并给修法，但"片子本身没问题"
+# G16（LLM 成本）是 advisory：成本超支值得报警并给修法，但"片子本身没问题"
 # 不该因为 agent 多花了几千 token 就交不出去。把它做成 pass/fail/skipped 三档而不是
 # 单独的 warning 字段，是为了让"这次真的没查"（skipped）与"查了但超支"（fail）分得开。
-ADVISORY_GATES = ("G16",)
+# 2026-12 新增的 G18-G22 先以 advisory 落地（新判据需真实片单标定，默认只告警不阻断）：
+#   G18 声明式变更校验（该变处变了/未声明处没变）、G19 首帧与钩子、G20 运动健康、
+#   G21 屏幕文字真实性与可读性、G22 音画偏移统计门禁。标定后再决定是否升为阻断。
+ADVISORY_GATES = ("G16", "G18", "G19", "G20", "G21", "G22")
 
 
 def _sha1_text(s):
@@ -157,6 +160,20 @@ def content_hash(script=None, scenes_path="", script_path="", engine="pil", web_
     design_path = os.path.join(str(work), "design.json") if work else ""
     if design_path and os.path.exists(design_path):
         payload["design"] = _sha1_file(design_path)
+    # 人工覆盖层（work/overrides.json，P1-1）：内容相同但覆盖改了 = 画面/声音可能变了，
+    # 旧签核必须失效。空覆盖/缺文件返回空串，不改变旧 contentHash（向后兼容）。
+    if work:
+        try:
+            import overrides as _OV
+            _ov_fp = _OV.fingerprint(work=str(work))
+        except ImportError:
+            _ov_fp = ""
+        except ValueError as _e:
+            # 坏 overrides.json 不能让指纹静默退化成“无覆盖”：把错误文本纳入指纹，
+            # 使旧签核必然失效，由调用方/渲染阶段给出可读报错。
+            _ov_fp = "invalid:" + _sha1_text(str(_e))
+        if _ov_fp:
+            payload["overrides"] = _ov_fp
     here = os.path.dirname(os.path.abspath(__file__))
     payload["design_engine"] = {name: _sha1_file(os.path.join(here, name + ".py"))
                                 for name in ("designkit", "stylekit", "grammar")}
@@ -215,12 +232,18 @@ class GateLedger:
         self.platform = None
 
     # ---- 记账 ----
-    def add(self, gid, title, status, detail="", at=None):
+    def add(self, gid, title, status, detail="", at=None, extra=None):
         """记一条门禁。同一个 gid 重复记时**后写覆盖**（stage 可重跑）。"""
         if status not in (OK, FAIL, SKIP):
             raise ValueError("门禁状态只能是 pass/fail/skipped，收到 %r" % (status,))
         item = dict(id=str(gid), title=str(title), status=status,
                     detail=str(detail or ""), at=float(at if at is not None else time.time()))
+        # 机读质量元数据（schema 1 向后兼容）：measured/synthetic 区分"实测"与"兜底假设"；
+        # remedy 给出一条可执行修复命令；ruleVersion 冻结判据版本。旧调用不传就不出现这些键。
+        if extra and isinstance(extra, dict):
+            for _k in ("measured", "synthetic", "remedy", "ruleVersion", "notes"):
+                if _k in extra and extra[_k] is not None:
+                    item[_k] = extra[_k]
         for i, old in enumerate(self.items):
             if old["id"] == item["id"]:
                 self.items[i] = item
@@ -228,14 +251,14 @@ class GateLedger:
         self.items.append(item)
         return item
 
-    def ok(self, gid, title, detail=""):
-        return self.add(gid, title, OK, detail)
+    def ok(self, gid, title, detail="", extra=None):
+        return self.add(gid, title, OK, detail, extra=extra)
 
-    def fail(self, gid, title, detail=""):
-        return self.add(gid, title, FAIL, detail)
+    def fail(self, gid, title, detail="", extra=None):
+        return self.add(gid, title, FAIL, detail, extra=extra)
 
-    def skip(self, gid, title, detail=""):
-        return self.add(gid, title, SKIP, detail)
+    def skip(self, gid, title, detail="", extra=None):
+        return self.add(gid, title, SKIP, detail, extra=extra)
 
     def bypass(self, what, why=""):
         self.bypassed.append(dict(what=str(what), why=str(why or ""), at=time.time()))
@@ -353,6 +376,28 @@ def archive_run(work, ledger, artifacts=None, report_path=None):
 
 
 # ---------------------------------------------------------------- 签核账本
+SIGNER_KINDS = ("user", "agent", "policy")
+
+
+def infer_signer_kind(by, signer_kind=""):
+    """谁在做这次签核。新记录显式写 signer_kind；旧记录按 by 推断。
+
+    这不是身份认证，而是把「用户本人确认」「AI 技术复核」「自动验收」
+    三种含义不同的记录分开；不能再把制作代理的复核写成用户签核。
+    """
+    kind = str(signer_kind or "").strip().lower()
+    if kind:
+        if kind not in SIGNER_KINDS:
+            raise ValueError("未知 signer_kind %r（可选：%s）" % (kind, " / ".join(SIGNER_KINDS)))
+        return kind
+    who = str(by or "").strip()
+    if who == "user":
+        return "user"
+    if who.lower().startswith("policy:"):
+        return "policy"
+    return "agent"
+
+
 def signoff_path(work):
     return os.path.join(str(work), "signoff.json")
 
@@ -365,7 +410,8 @@ def read_signoff(work):
         # （%TEMP%\vs-smoke-xxxx）抄进用户仓库的 out/QC-REPORT.md。
         return {"schema": SCHEMA, "signed": {}}, "没有 %s（还没人签核过）" % os.path.basename(p)
     try:
-        d = json.load(open(p, encoding="utf-8"))
+        with open(p, encoding="utf-8") as fh:
+            d = json.load(fh)
     except (json.JSONDecodeError, OSError) as e:
         return {"schema": SCHEMA, "signed": {}}, "%s 读不了（%s）——当作没有签核" % (os.path.basename(p), e)
     if not isinstance(d, dict) or not isinstance(d.get("signed"), dict):
@@ -373,16 +419,36 @@ def read_signoff(work):
     return d, ""
 
 
-def write_signoff(work, gid, content_hash, verdict="approved", by="", note="", artifacts=None):
-    """写一条人工签核。verdict=approved / rejected；rejected 视为没签。"""
+def write_signoff(work, gid, content_hash, verdict="approved", by="", note="", artifacts=None,
+                  signer_kind="", basis=""):
+    """写一条签核。verdict=approved / rejected；rejected 视为没签。
+
+    by 必须显式给出：旧版允许省略并自动记成 "user"，那是把制作代理的
+    技术复核伪装成用户本人确认。无人参与时请用 signer_kind="policy"、
+    by="policy:auto" 并在 basis 写明采用的推荐值。
+    """
     if str(gid) not in GATES:
         raise ValueError("未知的门禁 id %r（可选：%s）" % (gid, " / ".join(GATE_ORDER)))
+    who = str(by or "").strip()
+    if not who:
+        raise ValueError("签核人 by 不能为空：请显式填写 --by <署名>；无人参与时用 --signer-kind policy --by policy:auto")
+    if len(who) > 80:
+        raise ValueError("签核人 by 过长（最多 80 字符）")
+    kind = infer_signer_kind(who, signer_kind)
+    if kind == "user" and who != "user":
+        raise ValueError("signer_kind=user 时 by 必须为 user（不能让其他署名冒充用户）")
+    if who == "user" and kind != "user":
+        raise ValueError("by=user 只能对应 signer_kind=user；制作代理请用 --by <名字> --signer-kind agent")
+    verdict = str(verdict or "approved").strip().lower()
+    if verdict not in ("approved", "rejected"):
+        raise ValueError("verdict 必须是 approved / rejected")
     d, _why = read_signoff(work)
     d.setdefault("schema", SCHEMA)
     d.setdefault("signed", {})
     d["signed"][str(gid)] = dict(
         verdict=str(verdict), at=time.time(),
-        atText=time.strftime("%Y-%m-%d %H:%M:%S"), by=str(by or ""),
+        atText=time.strftime("%Y-%m-%d %H:%M:%S"), by=who,
+        signerKind=kind, basis=str(basis or "").strip(),
         contentHash=str(content_hash or ""), note=str(note or ""),
         artifacts=[str(x) for x in (artifacts or [])],
     )
@@ -431,9 +497,16 @@ def signoff_state(work, current_hash):
             continue
         bits = [str(rec.get("atText") or "")]
         if rec.get("by"):
+            try:
+                kind = infer_signer_kind(rec.get("by"), rec.get("signer_kind") or rec.get("signerKind") or "")
+            except ValueError:
+                kind = "unknown"
+            bits.append("类型=%s" % kind)
             bits.append(str(rec["by"]))
         if rec.get("note"):
             bits.append(str(rec["note"]))
+        if rec.get("basis"):
+            bits.append("依据=" + str(rec["basis"]))
         state[gid] = dict(status=OK, detail=" 已签（%s）" % " · ".join(bits))
     return state, stale
 
@@ -789,6 +862,43 @@ def render_report(work, out=None):
             L.append("| 平台结论 | **%s** |" % _plat.get("status", "?"))
             L.append("| 平台说明 | %s |" % str(_plat.get("detail") or "-").replace("|", "\\|"))
             L.append("")
+    # ---- 其他 advisory 门禁（G18–G22）：与 G16 同一语义——fail 只告警、不阻断交付，
+    # 但必须在交付报告里给出实测值、修复建议与规则版本；skipped 明写“未执行”。
+    other_adv = [x for x in items if isinstance(x, dict)
+                 and x.get("id") in ADVISORY_GATES and x.get("id") != "G16"]
+    if other_adv:
+        L.append("## 三·七、其他 advisory 门禁（G18–G22：新判据先告警、不阻断成片）")
+        L.append("")
+        L.append("| 门禁 | 状态 | 判据 | 实测 / 说明 | 修复建议 / 元数据 |")
+        L.append("|---|---|---|---|---|")
+        for x in other_adv:
+            meta = []
+            for _k in ("measured", "synthetic", "ruleVersion"):
+                if x.get(_k) is not None:
+                    meta.append("%s=%s" % (_k, x.get(_k)))
+            if x.get("notes"):
+                meta.append("notes=%s" % str(x.get("notes"))[:160])
+            if x.get("remedy"):
+                meta.insert(0, "remedy: %s" % str(x.get("remedy"))[:160])
+            L.append("| `%s` | **%s** | %s | %s | %s |"
+                     % (x.get("id", "?"), x.get("status", "?"), x.get("title", ""),
+                        (x.get("detail") or "-").replace("|", "\\|"),
+                        ("；".join(meta) or "-").replace("|", "\\|")))
+        L.append("")
+        L.append("> 这几项是 2026-12 新增的 advisory 判据：先记录实测值与建议，默认不改变退出码；"
+                 "标定后再决定是否升为阻断。未执行的条目仍记 skipped（≠ 通过）。")
+        L.append("")
+    # ---- 降级/回退事件（P1-2）：运行期 fallback 的留痕；不改门禁三态，但报告必须看得见。----
+    try:
+        import degradations as _DG
+        _dgl = _DG.report_lines(str(work), limit=8)
+    except Exception:                                   # noqa: BLE001
+        _dgl = []
+    if _dgl:
+        L.append("## 三·八、降级 / 回退事件（运行期 fallback，不改门禁三态）")
+        L.append("")
+        L.extend(_dgl)
+        L.append("")
     if g.get("bypassed"):
         L.append("## 四、本次绕过的门禁（留痕，不是通过）")
         L.append("")
@@ -825,9 +935,13 @@ def render_report(work, out=None):
                  % (bad_entries + bad_status, bad_entries, bad_status))
     elif adv_fail:
         # advisory fail 不阻断交付，但绝不能写成"全部通过"：它是"片能交，账要修"。
-        L.append("- **有条件通过**：advisory 门禁 fail %d 项（不阻断成片，但必须按"
-                 "「G16 成本修复建议」逐条修或显式接受）。skip %d 项。"
-                 % (adv_fail, counts.get(SKIP)))
+        _adv_ids = [x.get("id") for x in items
+                    if isinstance(x, dict) and x.get("status") == FAIL
+                    and x.get("id") in ADVISORY_GATES]
+        L.append("- **有条件通过**：advisory 门禁 fail %d 项（%s；不阻断成片，但必须按"
+                 "对应修复建议逐条修或显式接受）。skip %d 项。"
+                 % (adv_fail, "、".join(str(i) for i in _adv_ids) or "advisory",
+                    counts.get(SKIP)))
     elif counts.get(SKIP):
         L.append("- **有条件通过**：skipped %d 项（明确没执行），交付时必须逐项说明原因。"
                  % counts.get(SKIP))
@@ -888,6 +1002,9 @@ if __name__ == "__main__":
     ap.add_argument("--reject", default="", help="否决一道闸（同样记一条，但不算通过）")
     ap.add_argument("--note", default="")
     ap.add_argument("--by", default="")
+    ap.add_argument("--signer-kind", default="", choices=("",) + SIGNER_KINDS,
+                    help="签核主体类型：user 本人 / agent 技术复核 / policy 自动验收")
+    ap.add_argument("--basis", default="", help="自动验收依据（采用的推荐值/规则版本）")
     ap.add_argument("--artifacts", default="", help="逗号分隔的证据文件路径")
     ap.add_argument("--json", action="store_true", help="打印账本 JSON")
     a = ap.parse_args()
@@ -904,7 +1021,7 @@ if __name__ == "__main__":
                     ch = ""
             rec = write_signoff(a.work, gid, ch,
                                 verdict="approved" if a.accept else "rejected",
-                                by=a.by, note=a.note,
+                                by=a.by, note=a.note, signer_kind=a.signer_kind, basis=a.basis,
                                 artifacts=[x.strip() for x in a.artifacts.split(",") if x.strip()])
             print("[签核] %s = %s（内容指纹 %s）" % (gid, rec["verdict"], ch or "未知"))
             if not ch:

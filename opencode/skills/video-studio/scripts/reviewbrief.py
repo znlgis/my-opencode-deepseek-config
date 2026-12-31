@@ -13,6 +13,25 @@
 """
 from __future__ import annotations
 
+RULE_VERSION = "review-rules/2026-12"
+
+# P0-6：预算与未验证纪律要写进给"派评审的人"的操作单，而不只在 PACKET 里。
+# 评审者最容易越界的两件事：反复要求重渲/重评（预算失控）、把没看的项写成通过。
+BRIEF_BUDGET_BLOCK = """## 审片预算（默认提示；回执写 budget.enforce=true 或 score --enforce-budget 才阻断）
+
+- 视觉评审轮次 ≤ 3（每评一轮消耗一次）；听觉抽检 ≤ 6 段（挑代表段，不必逐句听完）；
+- 定向重渲 ≤ 2 次；导出/出片 ≤ 1 次；超限先写进回执 `budget` 说明原因，不要自行加轮。
+- 同一阻断项最多自动返修 2 次；超过上限停止自动循环，把阻断编号与证据交给用户决定。
+"""
+
+BRIEF_UNVERIFIED_BLOCK = """## 未验证项纪律（skipped ≠ 通过）
+
+- 缺证据/看不到图的维度：`dimensions` 写 `score: null` + `evidence` 写缺什么，同时登记进 `unverified[]`（`{dimension, reason}`）；
+- 未验证维度**不得**打数字分；核心维度 `story`/`visual` 为 null 时评审不成立（reviewscore 直接判 error）；
+- 门禁 `skipped` 必须逐条说清为什么没跑；预算超限不是通过理由；
+- 证据必须带帧文件名 / 时间码锚点；引用上屏文字加引号，工具会核对原文命中（≥2 次）与时长偏差（±3s）。
+"""
+
 BRIEF_BODY = """## 你要看的（就这些，不要逐张扫 40 张）
 
 1. `_sheet.png` —— 每行一段，左 enter / 右 settle，一张图看全片
@@ -40,6 +59,10 @@ Q1..Q5 各一段，每条附证据
 缺证据的项写「无法验证」并说明缺什么。不要写「整体感觉不错」。
 时限建议：15 分钟。超时先交结论，把没看的项写进「无法验证」。
 
+{budget_block}
+
+{unverified_block}
+
 ## 结构化回执（可选但推荐；reviewloop 闭环）
 
 - 派评审的人运行 `python <SKILL_DIR>/scripts/reviewloop.py prepare --work work --json`，会刷新 `EVIDENCE.json/.md` 并发放绑定当前材料的 `REVIEW.json` 模板（不要覆盖已存在且未评分的模板）。
@@ -50,8 +73,14 @@ Q1..Q5 各一段，每条附证据
 
 
 def brief_markdown(manifest=None):
-    """生成 REVIEWER-BRIEF.md 正文（给派评审的人的操作单）。"""
+    """生成 REVIEWER-BRIEF.md 正文（给派评审的人的操作单）。
+
+    P0-6：manifest.budget / manifest.unverified 有内容时在表格后单列；旧调用（无这些字段）
+    输出仍包含预算与未验证纪律小节（静态文案），兼容既有 brief_markdown(manifest) 调用。
+    """
     m = manifest or {}
+    bud = m.get("budget") if isinstance(m.get("budget"), dict) else None
+    unv = m.get("unverified") if isinstance(m.get("unverified"), list) else []
     L = []
     L.append("# 评审任务单 — %s" % (m.get("title") or "（未命名）"))
     L.append("")
@@ -64,7 +93,29 @@ def brief_markdown(manifest=None):
     L.append("| 段数 | %d |" % int(m.get("shotCount") or 0))
     L.append("| 验收帧 | %d 张（每段 enter / settle 各一张） |" % int(m.get("reviewFrameCount") or 0))
     L.append("| 建议时限 | 15 分钟 |")
+    if bud:
+        lim = bud.get("limits") or {}
+        L.append("| 预算上限 | 视觉 %s 轮 · 听觉 %s 段 · 重渲 %s 次 · 导出 %s 次（%s） |" % (
+            lim.get("visualRounds", "-"), lim.get("audioSegments", "-"),
+            lim.get("rerenders", "-"), lim.get("exports", "-"), bud.get("policy") or "advisory"))
+    L.append("| 规则版本 | %s |" % (m.get("ruleVersion") or RULE_VERSION))
     L.append("")
-    L.append(BRIEF_BODY.rstrip())
+    if bud:
+        L.append("### 本案预算")
+        L.append("")
+        L.append("- 已用：`%s`；超限：%s" % (bud.get("used") or {}, "、".join(bud.get("over") or []) or "无"))
+        L.append("")
+    if unv:
+        L.append("### 本案已知未验证项（不得当作通过）")
+        L.append("")
+        for it in unv:
+            if isinstance(it, dict):
+                L.append("- `%s`：%s" % (it.get("dimension") or "*", it.get("reason") or "未写原因"))
+            else:
+                L.append("- %s" % it)
+        L.append("")
+    body = BRIEF_BODY.replace("{budget_block}", BRIEF_BUDGET_BLOCK.rstrip()).replace(
+        "{unverified_block}", BRIEF_UNVERIFIED_BLOCK.rstrip())
+    L.append(body.rstrip())
     L.append("")
     return "\n".join(L)

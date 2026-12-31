@@ -62,6 +62,98 @@ CLOSED_STATUSES = ("VERIFIED", "WONT_FIX")
 
 ISSUE_FIELDS = ("id", "severity", "status", "owner_stage", "revision",
                 "opened_round", "last_seen_round", "evidence", "closed_by")
+# P1-1/P1-10 可选字段：只在原始行里出现（或值非 None）时才写入/保留，
+# 这样旧台账（没有这些键）经 save/load 往返仍逐字段相等，不凭空多出 null 字段。
+OPTIONAL_FIELDS = (
+    # 仅由显式 --revisions 的 revision rebase 写入：记录刷新前的旧版本，便于审计
+    "rebased_from",
+    # 定位式反馈：{sceneId, frame, at, objectId, bbox, sourceRef, expectedChange}
+    "locator",
+    # 内容哈希绑定与失鲜标记：内容变了 -> stale=true（自动标记，不靠人记）
+    "contentHash", "stale", "staleReason",
+    # root_cause_id：同一根因的多个现象去重计分（P1-10）
+    "root_cause_id",
+)
+
+# 定位器字段（P1-1）：与 evidencepack.normalize_locator 同口径（两个模块都纯标准库，避免互相 import）。
+LOCATOR_KEYS = ("sceneId", "frame", "at", "objectId", "bbox", "sourceRef", "expectedChange")
+_LOC_ALIAS = {
+    "sceneId": ("sceneId", "scene_id", "scene"),
+    "frame": ("frame", "frameNo", "frame_no"),
+    "at": ("at", "time", "sec", "seconds"),
+    "objectId": ("objectId", "object_id", "object"),
+    "bbox": ("bbox", "box", "rect"),
+    "sourceRef": ("sourceRef", "source_ref", "ref", "source"),
+    "expectedChange": ("expectedChange", "expected_change", "expected"),
+}
+
+# P1-10 严重度扣分表（2/5/12/25/45 五档；本项目三级映射 CRITICAL=45 / MAJOR=25 / MINOR=5）。
+# 扣分只用于"质量分"解释与 root_cause 去重，不改变阻断判定（阻断仍看 severity+status）。
+PENALTY_SCALE = {"TRIVIAL": 2, "MINOR": 5, "MODERATE": 12, "MAJOR": 25, "CRITICAL": 45}
+PENALTY_TABLE = {"CRITICAL": 45, "MAJOR": 25, "MINOR": 5}
+
+
+def _finite_num(v):
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def normalize_locator(raw):
+    """定位器归一化（P1-1）：兼容 camel/snake 写法；非法字段丢弃而不是猜。-> dict|None。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("locator 必须是对象 {sceneId, frame, at, objectId, bbox, sourceRef, expectedChange}，收到 %r" % (raw,))
+    out = {}
+    for key in LOCATOR_KEYS:
+        val = None
+        for name in _LOC_ALIAS[key]:
+            if raw.get(name) is not None:
+                val = raw.get(name)
+                break
+        if val is None:
+            continue
+        if key == "bbox":
+            if isinstance(val, dict):
+                try:
+                    x0 = float(val.get("x0", val.get("x", val.get("left"))))
+                    y0 = float(val.get("y0", val.get("y", val.get("top"))))
+                    x1 = float(val.get("x1", x0 + float(val.get("w", val.get("width", 0)))))
+                    y1 = float(val.get("y1", y0 + float(val.get("h", val.get("height", 0)))))
+                    val = [x0, y0, x1, y1]
+                except (TypeError, ValueError):
+                    raise ValueError("locator.bbox 不是合法矩形：%r" % (val,)) from None
+            if not isinstance(val, (list, tuple)) or len(val) != 4:
+                raise ValueError("locator.bbox 必须是 [x0,y0,x1,y1]，收到 %r" % (val,))
+            nums = [_finite_num(v) for v in val]
+            if any(v is None for v in nums):
+                raise ValueError("locator.bbox 必须是 4 个有限数字，收到 %r" % (val,))
+            x0, y0, x1, y1 = nums
+            if x1 < x0:
+                x0, x1 = x1, x0
+            if y1 < y0:
+                y0, y1 = y1, y0
+            out[key] = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+        elif key == "frame":
+            fr = _finite_num(val)
+            if fr is not None and fr >= 0:
+                out[key] = int(fr) if fr.is_integer() else fr
+        elif key == "at":
+            at = _finite_num(val)
+            if at is not None and at >= 0:
+                out[key] = round(at, 3)
+        else:
+            s = str(val).strip()
+            if s:
+                out[key] = s
+    return out or None
 
 
 # ---------------------------------------------------------------- 小工具
@@ -152,6 +244,25 @@ def _coerce_ledger(data):
             if field in ("opened_round", "last_seen_round"):
                 value = _coerce_round_field(value, "id=%s 的 %s" % (issue_id, field))
             row[field] = value
+        for field in OPTIONAL_FIELDS:
+            if field not in raw:
+                continue
+            value = raw[field]
+            if field == "locator":
+                loc = normalize_locator(value)
+                if loc is not None:
+                    row[field] = loc
+                continue
+            if field in ("stale",):
+                row[field] = bool(value)
+                continue
+            if field in ("contentHash", "staleReason", "root_cause_id", "rebased_from"):
+                if value is None or str(value).strip() == "":
+                    continue
+                row[field] = value if field == "rebased_from" else str(value).strip()
+                continue
+            if value is not None:
+                row[field] = value
         rows.append(row)
     return {"version": LEDGER_VERSION, "issues": rows}
 
@@ -270,12 +381,17 @@ def save(path, ledger):
 
 
 # ---------------------------------------------------------------- 复算
-def carry_forward(prev, current_issue_ids, round_no, stage_revisions):
+def carry_forward(prev, current_issue_ids, round_no, stage_revisions, content_hash=None):
     """上一轮台账 + 本轮问题清单 -> 新台账 + 违规清单。
 
     返回 {"ok": bool, "ledger": {...}, "violations": [{code, kind, issue_id, message}]}。
     ok=False 时**不要**把 ledger 写回（把违规台账写盘等于把问题洗掉）；调用方可先打印
     violations 逐条修，或只把 ledger 当预览。
+
+    P1-1 content_hash：当前内容指纹（render/gates 的 contentHash，可为 None）。给了就把每条
+    问题绑定到该内容；旧绑定与当前不一致时**自动标 stale=true**（staleReason=content_changed），
+    本轮显式重新确认（overrides.reconfirm=true 或把状态推进到 RESOLVED/VERIFIED）才重绑并清 stale。
+    stale 只做标记（返回 stale 列表 + 行字段），不新增违规、不改变 ok 语义。
     """
     ledger = _coerce_ledger(prev)
     current_round = _coerce_round_no(round_no)
@@ -324,6 +440,7 @@ def carry_forward(prev, current_issue_ids, round_no, stage_revisions):
             new_row["last_seen_round"] = current_round
         if isinstance(overrides, dict):
             new_row = _apply_overrides(new_row, overrides, revisions, violations)
+        new_row = _bind_row_content(new_row, content_hash, overrides if isinstance(overrides, dict) else None)
         out_rows.append(new_row)
 
     # ---- 2) 本轮出现的新 id ----
@@ -340,12 +457,35 @@ def carry_forward(prev, current_issue_ids, round_no, stage_revisions):
             continue
         new_row = _register_new_issue(issue_id, overrides, current_round,
                                       revisions, violations)
+        new_row = _bind_row_content(new_row, content_hash, overrides)
         out_rows.append(new_row)
 
     result_ledger = {"version": LEDGER_VERSION, "issues": out_rows}
     return {"ok": not violations, "ledger": result_ledger,
             "violations": [row["code"] for row in violations],
-            "violation_details": violations}
+            "violation_details": violations,
+            "stale": [r["id"] for r in out_rows if r.get("stale")]}
+
+
+def _bind_row_content(row, content_hash, overrides=None):
+    """内容哈希绑定/失鲜标记（P1-1）：返回新行（不修改入参以外的共享对象时也复制一份）。"""
+    if content_hash is None or str(content_hash).strip() == "":
+        return row
+    cur = str(content_hash).strip()
+    new_row = row
+    prev = new_row.get("contentHash")
+    overrides = overrides if isinstance(overrides, dict) else {}
+    reconfirm = bool(overrides.get("reconfirm") is True or overrides.get("status") in ("RESOLVED", "VERIFIED"))
+    if prev and str(prev) != cur and not reconfirm:
+        # 内容变了、本轮没有对这条问题重新下结论：自动标 stale，提醒下一轮必须复核
+        new_row["stale"] = True
+        new_row["staleReason"] = "content_changed"
+        return new_row
+    new_row["contentHash"] = cur
+    if reconfirm or not prev or str(prev) == cur:
+        new_row.pop("stale", None)
+        new_row.pop("staleReason", None)
+    return new_row
 
 
 def _apply_overrides(row, overrides, revisions, violations):
@@ -387,6 +527,14 @@ def _apply_overrides(row, overrides, revisions, violations):
         new_row["evidence"] = overrides["evidence"]
     if overrides.get("closed_by") is not None:
         new_row["closed_by"] = overrides["closed_by"]
+    # P1-1：定位字段可在修复/复核时补全或修正（不改变生命周期判定）
+    if overrides.get("locator") is not None:
+        loc = normalize_locator(overrides.get("locator"))
+        if loc is not None:
+            new_row["locator"] = loc
+    # P1-10：根因 id 可补写；已绑定的根因不强制不可变（同一问题允许在复核时纠正归类）
+    if overrides.get("root_cause_id") is not None and str(overrides.get("root_cause_id")).strip():
+        new_row["root_cause_id"] = str(overrides.get("root_cause_id")).strip()
 
     # 状态迁移：RESOLVED 要有"修过的版本"，VERIFIED 要有"上轮 RESOLVED + 同一版本"
     status = overrides.get("status")
@@ -396,7 +544,16 @@ def _apply_overrides(row, overrides, revisions, violations):
                 "INVALID_STATUS", issue_id,
                 "本轮 status=%r 不在 %s 里（全大写）" % (status, "/".join(STATUSES))))
         elif status == prev_status:
-            pass  # 状态没变：只更新 last_seen_round（重复确认不要求再修一次）
+            # 状态没变：只更新 last_seen_round（重复确认不要求再修一次）。
+            # 但 RESOLVED 的 revision 要允许在“调用方给了 owner_stage 当前版本”时刷新：
+            # 修复本身早已在同一版本上被复验（例如 R-01 断行修复，后续只改了别的段落），
+            # 旧逻辑把 revision 锁死在首次标 RESOLVED 的旧指纹上，导致既不能同版 VERIFIED，
+            # 也不能重新登记到当前版本，只能靠评审先把 RESOLVED 重开成 OPEN 再重结一次。
+            if status == "RESOLVED" and owner and owner in revisions:
+                cur_rev = revisions.get(owner)
+                if cur_rev is not None and not _same_revision(cur_rev, row.get("revision")):
+                    new_row["revision"] = cur_rev
+                    new_row["rebased_from"] = row.get("revision")
         elif status == "RESOLVED":
             revision, source = _revision_value(overrides, owner, revisions)
             if revision is None:
@@ -430,10 +587,18 @@ def _apply_overrides(row, overrides, revisions, violations):
                         "没有 revision 证据（current 行写 revision，或 --revisions 给 "
                         "owner_stage 的版本），无法证明验的就是修后那一版"))
                 elif not _same_revision(revision, row.get("revision")):
-                    violations.append(_violation(
-                        "VERIFY_BEFORE_FIX", issue_id,
-                        "修复版本是 %r，当前是 %r（%s）：验的不是修后那一版，先重新验"
-                        % (row.get("revision"), revision, source or "revision")))
+                    # 旧 RESOLVED 记录的 revision 落后于调用方声明的当前 owner 版本时，若本轮
+                    # 是拿 owner_stage 当前版本作证（--revisions），允许把这次复核绑定到当前
+                    # 版本并置 VERIFIED；评审逐字照抄旧 fix_revision 且没有当前版本证据时仍拒绝。
+                    if owner and owner in revisions and _same_revision(revision, revisions.get(owner)):
+                        new_row["revision"] = revision
+                        new_row["rebased_from"] = row.get("revision")
+                        new_row["status"] = "VERIFIED"
+                    else:
+                        violations.append(_violation(
+                            "VERIFY_BEFORE_FIX", issue_id,
+                            "修复版本是 %r，当前是 %r（%s）：验的不是修后那一版，先重新验"
+                            % (row.get("revision"), revision, source or "revision")))
                 else:
                     new_row["status"] = "VERIFIED"
         else:
@@ -472,6 +637,12 @@ def _register_new_issue(issue_id, overrides, current_round, revisions, violation
         new_row["evidence"] = overrides["evidence"]
     if overrides.get("closed_by") is not None:
         new_row["closed_by"] = overrides["closed_by"]
+    if overrides.get("locator") is not None:
+        loc = normalize_locator(overrides.get("locator"))
+        if loc is not None:
+            new_row["locator"] = loc
+    if overrides.get("root_cause_id") is not None and str(overrides.get("root_cause_id")).strip():
+        new_row["root_cause_id"] = str(overrides.get("root_cause_id")).strip()
 
     if new_row["status"] == "VERIFIED":
         violations.append(_violation(
@@ -521,7 +692,70 @@ def summary(ledger):
                 oldest = opened
     return {"total": len(data["issues"]), "open_critical": open_critical,
             "open_major": open_major, "resolved": resolved, "verified": verified,
-            "oldest_open_round": oldest}
+            "oldest_open_round": oldest,
+            "stale": [r["id"] for r in data["issues"] if r.get("stale")],
+            "stale_count": sum(1 for r in data["issues"] if r.get("stale"))}
+
+
+# ---------------------------------------------------------------- 严重度扣分 / root_cause 去重（P1-10）
+def penalty_table(overrides=None):
+    """校准后的严重度扣分表（副本）；只收 PENALTY_SCALE 里的键与非负数字。"""
+    table = dict(PENALTY_TABLE)
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            key = str(k).upper()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                table[key] = int(v)
+    return table
+
+
+def penalty_for(severity, table=None):
+    t = table if isinstance(table, dict) else PENALTY_TABLE
+    try:
+        return int(t.get(severity, 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def dedupe_issues(issues, table=None):
+    """按 root_cause_id 去重计分（P1-10）：同一根因只扣组内最高严重度一次；缺省按 id 成组。
+
+    返回 {groups:[{rootCauseId, issueIds, primaryIssueId, count, maxSeverity, penalty}],
+          penalty_total, groups_count, issues_count, duplicates, table}。
+    """
+    t = penalty_table(table)
+    order, groups = [], {}
+    for i, row in enumerate(issues or []):
+        if not isinstance(row, dict):
+            continue
+        iid = str(row.get("id") or "").strip() or ("issues[%d]" % i)
+        rid = row.get("root_cause_id") if row.get("root_cause_id") not in (None, "") else row.get("rootCauseId")
+        rid = str(rid).strip() if rid not in (None, "") else iid
+        if rid not in groups:
+            groups[rid] = {"rootCauseId": rid, "issueIds": [], "primaryIssueId": iid,
+                           "count": 0, "maxSeverity": None, "penalty": 0}
+            order.append(rid)
+        g = groups[rid]
+        g["issueIds"].append(iid)
+        g["count"] += 1
+        sev = row.get("severity")
+        p = penalty_for(sev, t)
+        if p > g["penalty"]:
+            g["penalty"] = p
+            g["maxSeverity"] = sev if sev in SEVERITIES else None
+    rows = [groups[r] for r in order]
+    return {"groups": rows, "penalty_total": sum(g["penalty"] for g in rows),
+            "groups_count": len(rows), "issues_count": sum(g["count"] for g in rows),
+            "duplicates": sum(g["count"] - 1 for g in rows), "table": t}
+
+
+def penalty_summary(ledger, table=None):
+    """对台账未关闭（非 VERIFIED/WONT_FIX）问题按 root_cause 去重后的扣分摘要。"""
+    data = _coerce_ledger(ledger)
+    open_rows = [r for r in data["issues"] if r.get("status") not in CLOSED_STATUSES]
+    out = dedupe_issues(open_rows, table)
+    out["open_issues"] = len(open_rows)
+    return out
 
 
 # ---------------------------------------------------------------- 输出
@@ -718,8 +952,10 @@ def _selftest():
           "violations=%r" % (codes(result),))
 
     # 6) 上轮 RESOLVED，但本轮 revision 又变了 -> 验的不是修后那一版
+    #    （2026-12 起：只有调用方**显式**给了当前 owner_stage 版本才允许重绑，见 test_06b；
+    #     无当前版本证据时仍按 VERIFY_BEFORE_FIX 拒绝。）
     result = carry_forward(ledger(row("C1", status="RESOLVED", revision=2)),
-                           [{"id": "C1", "status": "VERIFIED"}], 3, {"script": 3})
+                           [{"id": "C1", "status": "VERIFIED"}], 3, {})
     check("VERIFIED 时 revision 不一致被抓",
           "VERIFY_BEFORE_FIX:C1" in codes(result),
           "violations=%r" % (codes(result),))

@@ -938,6 +938,75 @@ def print_footage_report(rep):
         print("  - %s" % n)
 
 
+def _selftest():
+    """离线自检：坏 footage 输入给一句话错误退出 2（不是 traceback），合法对象仍能预演。"""
+    import contextlib
+    import io
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="estimate_st_")
+    fails = []
+    try:
+        badj = os.path.join(tmp, "footage_list.json")
+        with open(badj, "w", encoding="utf-8") as fh:
+            json.dump([{"id": "l01", "text": "x"}], fh)
+        buf = io.StringIO()
+        rc = None
+        try:
+            with contextlib.redirect_stdout(buf):
+                main(["--footage", badj, "--json"])
+        except SystemExit as e:
+            rc = e.code
+        out = buf.getvalue().strip()
+        if rc != 2:
+            fails.append("数组 footage 应退出 2，实际 %r" % (rc,))
+        try:
+            j = json.loads(out)
+        except Exception:
+            fails.append("数组 footage 的 --json 输出不是 JSON：%r" % out[:120])
+        else:
+            if j.get("ok") is not False or "对象" not in str(j.get("error")):
+                fails.append("数组 footage 错误结构不对：%r" % j)
+        # 最小合法 footage 对象仍能预演
+        goodj = os.path.join(tmp, "footage_ok.json")
+        with open(goodj, "w", encoding="utf-8") as fh:
+            json.dump({"lines": [{"id": "l01", "text": "一句话"}], "sources": []}, fh)
+        buf2 = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf2):
+                rc2 = main(["--footage", goodj, "--json"])
+        except SystemExit as e:
+            rc2 = "exit:%r" % (e.code,)
+        if rc2 != 0:
+            fails.append("合法 footage 对象预演失败：rc=%r" % (rc2,))
+        else:
+            try:
+                j2 = json.loads(buf2.getvalue())
+                if j2.get("ok") is not True or j2.get("mode") != "footage":
+                    fails.append("合法 footage 报告结构不对：%r" % {k: j2.get(k) for k in ("ok", "mode")})
+            except Exception as e:
+                fails.append("合法 footage 的 --json 不可解析：%s" % e)
+        # 坏 script 原有行为保持：退出 2 + JSON 错误
+        bads = os.path.join(tmp, "bad_film.json")
+        with open(bads, "w", encoding="utf-8") as fh:
+            fh.write("{\"lines\": [}")
+        buf3 = io.StringIO()
+        rc3 = None
+        try:
+            with contextlib.redirect_stdout(buf3):
+                main(["--script", bads, "--json"])
+        except SystemExit as e:
+            rc3 = e.code
+        if rc3 != 2:
+            fails.append("坏 script 应退出 2，实际 %r" % (rc3,))
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    for f in fails:
+        print("  FAIL " + f)
+    print("estimate --selftest: PASS %d / FAIL %d" % (3 - len(fails), len(fails)))
+    return 0 if not fails else 1
+
+
 def main(argv=None):
     _setup_stdio()
     ap = argparse.ArgumentParser(
@@ -955,16 +1024,26 @@ def main(argv=None):
                     help="素材线：qa 不跑帧级深检（省约 55s）")
     ap.add_argument("--json", action="store_true", dest="as_json",
                     help="机读输出（stdout 只有 JSON，键名英文）")
+    ap.add_argument("--selftest", action="store_true", help="离线自检（坏输入退出码/对象校验）")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return _selftest()
 
     if args.footage:
         import os
         if not os.path.exists(args.footage):
             _die("footage.json 不存在：%s" % args.footage, bool(args.as_json))
         try:
-            foot = json.load(open(args.footage, encoding="utf-8"))
-        except ValueError as e:
-            _die("footage.json 不是合法 JSON：%s" % e, bool(args.as_json))
+            with open(args.footage, encoding="utf-8") as fh:
+                foot = json.load(fh)
+        except (OSError, ValueError) as e:
+            _die("footage.json 读不了：%s" % e, bool(args.as_json))
+        if not isinstance(foot, dict):
+            # 合法 JSON 但不是对象（数组/字符串/数字）：旧实现会在 build_footage_report
+            # 里 `(foot or {}).get(...)` 抛 AttributeError + traceback（rc=1），
+            # 违背“坏输入一句话错误、退出码 2”的承诺。
+            _die("footage.json 顶层必须是对象（收到 %s）：需要 lines/sources 等字段"
+                 % type(foot).__name__, bool(args.as_json))
         rep = build_footage_report(args.footage, foot, args)
         if args.as_json:
             sys.stdout.write(json.dumps(rep, ensure_ascii=False, indent=2) + "\n")

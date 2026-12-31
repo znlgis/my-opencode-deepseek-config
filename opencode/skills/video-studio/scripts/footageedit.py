@@ -14,6 +14,7 @@ footagekit.build_treatment_filter，与抽帧预览共用同一份，避免"预�
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import wave
@@ -91,16 +92,26 @@ def build_timeline(footage, tts_rows):
 # 2. EDL：镜头 -> 源文件时间码（可审计、可手改）
 # ============================================================================
 
-def make_edl(footage, timeline, sources_info=None):
+def make_edl(footage, timeline, sources_info=None, roughcut=None, transcripts=None):
     """由 lines[].shot 生成 EDL，落盘 work/edl.json（可手改后重跑 cut）。
 
     两种写法：
       shot: {"source": "film1983", "at": 175.0}          # at = 源文件内绝对秒数
       shot: {"source": "film1983", "at": 175.0, "len": 9.0}
     len 省掉时用时间轴的 shot_len（推荐：改台词后镜头自动跟着变长变短）。
+
+    roughcut：已确认的 work/roughcut.json（dict）。给了就把每个 shot.at 从**原片秒数**
+    经 timemap 映射成粗剪后保留时间轴的秒数（len 仍按时间轴/显式秒数，属于粗剪后域）；
+    原片秒数保留在 shot.orig_at，edl.roughcut 记录签名与各源粗剪后时长供 F1/F10 核对。
+    不给 roughcut 时输出与历史完全一致（footage.json 路径默认不变）。
+    transcripts：可选的转写列表，给了就一起跑词级 EDL 不变量（见 edl_word_invariants）。
     """
     srcs = footagekit.source_map(footage)
     rows = {r["id"]: r for r in timeline["lines"]}
+    # 只消费**已确认**的粗剪（confirmed=true）：候选永远只是候选，未经确认不得改 EDL。
+    rc_doc = roughcut if (isinstance(roughcut, dict) and roughcut.get("confirmed")
+                          and roughcut.get("sources")) else None
+    rc_sources = (rc_doc or {}).get("sources") or {}
     shots = []
     for ln in footage["lines"]:
         lid = str(ln["id"])
@@ -130,21 +141,53 @@ def make_edl(footage, timeline, sources_info=None):
                              % (lid, shot.get("len"))) from None
         if length <= 0.2:
             raise SystemExit("lines[%s] 的镜头长度 %.2fs 过短（至少 0.3s）" % (lid, length))
-        shots.append({"id": lid, "source": sid, "at": round(at_v, 3),
-                      "len": round(length, 3), "why": shot.get("why") or "",
-                      "text": str(ln["text"])[:60]})
+        row_shot = {"id": lid, "source": sid, "at": round(at_v, 3),
+                    "len": round(length, 3), "why": shot.get("why") or "",
+                    "text": str(ln["text"])[:60]}
+        if rc_doc and sid in rc_sources:
+            mapped = footagekit.roughcut_map_time(rc_doc, sid, at_v, snap="forward")
+            if mapped is None:
+                mapped = at_v
+            row_shot["orig_at"] = round(at_v, 3)
+            row_shot["at"] = round(float(mapped), 3)
+            row_shot["roughcut"] = True
+            if abs(float(mapped) - at_v) > 1e-3:
+                log("  [roughcut] %s shot.at %.3fs（原片）-> %.3fs（粗剪后）" % (lid, at_v, mapped))
+        shots.append(row_shot)
     edl = {"schema": 1, "title": footage.get("title"), "total": timeline["total"],
            "lead": timeline["lead"], "tail": timeline["tail"],
            "shots": shots, "created": footagekit._now()}
+    if rc_doc and any(s.get("roughcut") for s in shots):
+        edl["roughcut"] = {
+            "used": True,
+            "sig": rc_doc.get("candidate_sig") or footagekit.roughcut_confirm_sig(rc_doc),
+            "confirmed_at": rc_doc.get("confirmed_at"),
+            "sources": {sid: {"kept": footagekit.roughcut_kept_duration(rc_doc, sid),
+                             "orig_dur": float((rc_doc.get("sources") or {}).get(sid, {}).get("dur") or 0.0)}
+                        for sid in sorted({s["source"] for s in shots if s.get("roughcut")})},
+        }
     # sources_info 必须传进来才有源时长可比：不传时越界检查会静默"通过"
     # （自检里踩过：at=22 + len=4.4 超过 24s 源，却没报任何问题）。
-    return edl, check_edl(edl, footage, sources_info=sources_info)
+    return edl, check_edl(edl, footage, sources_info=sources_info,
+                          roughcut=rc_doc, transcripts=transcripts)
 
 
-def check_edl(edl, footage, sources_info=None):
-    """EDL 静态检查：越界 / 素材缺失 / 总长与时间轴差太多。返回问题列表（空=通过）。"""
+def check_edl(edl, footage, sources_info=None, roughcut=None, transcripts=None):
+    """EDL 静态检查：越界 / 素材缺失 / 总长与时间轴差太多。返回问题列表（空=通过）。
+
+    套用过粗剪的源（edl.roughcut.sources 或 roughcut 参数）按**粗剪后保留时长**判越界，
+    而不是原片时长；transcripts 给了且含词级时间戳时追加词级映射不变量问题
+    （切点切词只是 advisory，不在这里判失败，见 edl_word_invariants）。"""
     info = sources_info or {}
     srcs = footagekit.source_map(footage)
+    rc_used = (edl or {}).get("roughcut") or {}
+    rc_kept = {sid: v.get("kept") for sid, v in (rc_used.get("sources") or {}).items()
+               if isinstance(v, dict) and v.get("kept") is not None}
+    if isinstance(roughcut, dict) and roughcut.get("confirmed"):
+        for sid in (roughcut.get("sources") or {}):
+            kd = footagekit.roughcut_kept_duration(roughcut, sid)
+            if kd is not None:
+                rc_kept.setdefault(sid, kd)
     problems = []
     for s in edl["shots"]:
         sid = s["source"]
@@ -159,9 +202,15 @@ def check_edl(edl, footage, sources_info=None):
         is_image = bool(rec.get("is_image")) or Path(str(srcs[sid].get("path") or "")).suffix.lower() in footagekit.IMAGE_EXT
         dur = rec.get("dur")
         if dur and not is_image:
-            if s["at"] + s["len"] > float(dur) + 0.05:
-                problems.append("[%s] 越界：at=%s + len=%s > 源时长 %s（会切到不存在的画面）"
-                                % (s["id"], s["at"], s["len"], dur))
+            eff_dur = dur
+            if s["source"] in rc_kept and rc_kept[s["source"]] is not None:
+                eff_dur = float(rc_kept[s["source"]])
+                dur_note = "（粗剪后保留时长；原片 %s）" % dur
+            else:
+                dur_note = ""
+            if s["at"] + s["len"] > eff_dur + 0.05:
+                problems.append("[%s] 越界：at=%s + len=%s > 源时长 %s%s（会切到不存在的画面）"
+                                % (s["id"], s["at"], s["len"], eff_dur, dur_note))
             if s["at"] < 0:
                 problems.append("[%s] at=%s < 0" % (s["id"], s["at"]))
     want = float(edl.get("total") or 0.0)
@@ -180,12 +229,180 @@ def check_edl(edl, footage, sources_info=None):
             frames += int(round(cum * fps)) - f0
         want_frames = int(round(want * fps))
         if frames != want_frames:
-            problems.append("帧数合计 %d 与时间轴 %d 帧不符（差 %d 帧 / %.3fs）："
-                            "音画会随片长累积错位，检查 EDL 的 len 与 timeline.total"
-                            % (frames, want_frames, frames - want_frames,
-                               (frames - want_frames) / fps))
+                problems.append("帧数合计 %d 与时间轴 %d 帧不符（差 %d 帧 / %.3fs）："
+                                "音画会随片长累积错位，检查 EDL 的 len 与 timeline.total"
+                                % (frames, want_frames, frames - want_frames,
+                                   (frames - want_frames) / fps))
+    if transcripts:
+        # 词级不变量：有词级时间戳才查；切点切词只记 warnings（advisory）
+        winv = edl_word_invariants(edl, transcripts, footage=footage, roughcut=roughcut)
+        if winv.get("checked"):
+            problems.extend(winv.get("violations") or [])
     return problems
 
+
+
+
+# ---------------------------------------------------------------- 词级 EDL 不变量（F10 / check_edl 共用）
+WORD_MAP_TOL_S = 0.006          # 镜头/词映射误差上限（herk validate-plan 口径 6 ms）
+WORD_BOUNDARY_GUARD_S = 0.03    # 切点落进词内部超过它才算"切到词"（首尾 30 ms 余量不算）
+
+
+def _transcript_source_words(edl, transcripts, footage=None):
+    """把转写里的词级时间戳对到 EDL 的 source id 上：source_id 优先，其次 src 路径/stem。"""
+    srcs = footagekit.source_map(footage) if footage else {}
+    shot_srcs = {str(s.get("source") or "") for s in (edl or {}).get("shots") or []}
+    out = {}
+    docs = [d for d in (transcripts or []) if isinstance(d, dict)]
+    for d in docs:
+        ws = footagekit._rc_words(d)
+        if not ws:
+            continue
+        sid = str(d.get("source_id") or "")
+        if sid not in shot_srcs:
+            sid = ""
+            src = d.get("src")
+            if src and footage is not None:
+                try:
+                    target = os.path.normcase(str(Path(str(src)).resolve()))
+                except OSError:
+                    target = os.path.normcase(os.path.abspath(str(src)))
+                for cand in sorted(shot_srcs):
+                    if cand not in srcs:
+                        continue
+                    try:
+                        sp = footagekit.source_path(footage, srcs[cand])
+                        cur = os.path.normcase(str(sp.resolve()))
+                    except (OSError, SystemExit):
+                        cur = ""
+                    if cur and cur == target:
+                        sid = cand
+                        break
+            if not sid and src:
+                stem = Path(str(src)).stem
+                cands = [c for c in shot_srcs if c == stem]
+                if len(cands) == 1:
+                    sid = cands[0]
+            if not sid and len(shot_srcs) == 1 and len(docs) == 1:
+                sid = next(iter(shot_srcs))
+        if sid and sid not in out:
+            out[sid] = ws
+    return out
+
+
+def edl_word_invariants(edl, transcripts, *, footage=None, roughcut=None):
+    """词级 EDL 映射不变量 + 切点切词 advisory（纯逻辑；herk validate-plan 的裁剪版）。
+
+    只在转写带词级时间戳（--asr-words 产出的 words 或 segs[].words）时真的检查：
+      * 套用过粗剪：shot.orig_at 经 timemap 映射必须等于 shot.at（误差 <= 6 ms）；
+        词的原片区间经 timemap 投到粗剪后时间轴，再按镜头投到成片秒数，必须落在本镜窗口内；
+      * 未套用粗剪：与 [at, at+len) 实际交叠的词投到成片秒数，必须落在本镜窗口内；
+        所有镜头的词在成片时间轴上必须单调不降（切点乱序/重叠会被抓出来）；
+      * 切点切词（advisory，不判 fail）：词 [a,b] 被镜头 in/out 切点从内部切开超过 30 ms，
+        记进 cut_words——"切点不丢词"的核对线索，不阻断。
+    返回 {checked, words, mapped, dropped, violations, warnings, cut_words, sources, detail}；
+    checked=False 时 reason 写明为什么没查（没有词级时间戳 / 没有 EDL）。"""
+    shots = (edl or {}).get("shots") or []
+    if not shots:
+        return {"checked": False, "reason": "没有 EDL", "words": 0, "mapped": 0, "dropped": 0,
+                "violations": [], "warnings": [], "cut_words": [], "sources": [],
+                "detail": "没有 EDL，词级不变量未检查"}
+    words_by = _transcript_source_words(edl, transcripts, footage=footage)
+    if not words_by:
+        return {"checked": False,
+                "reason": "转写没有词级时间戳（transcribe 加 --asr-words 重转后才有词级不变量）",
+                "words": 0, "mapped": 0, "dropped": 0, "violations": [], "warnings": [],
+                "cut_words": [], "sources": [],
+                "detail": "没有词级时间戳，词级不变量未执行（不是通过）"}
+    rc = roughcut if isinstance(roughcut, dict) and roughcut.get("sources") else None
+    violations, warnings, cut_words = [], [], []
+    covered_any = set()
+    film_words = []
+    total_words = sum(len(ws) for ws in words_by.values())
+    cum = 0.0
+    for s in shots:
+        s_out_a = cum
+        s_out_b = cum + float(s["len"])
+        cum = s_out_b
+        sid = str(s.get("source") or "")
+        ws = words_by.get(sid)
+        if not ws:
+            continue
+        is_rc = bool(s.get("roughcut")) and rc is not None
+        at_v, len_v = float(s["at"]), float(s["len"])
+        if s.get("roughcut") and rc is None:
+            warnings.append("[%s] 镜头标记了 roughcut，但调用方没传 roughcut 文档：只核对了粗剪后域，"
+                            "未核对原片->粗剪映射" % s.get("id"))
+        if is_rc:
+            orig_at = float(s.get("orig_at", at_v))
+            expect = footagekit.roughcut_map_time(rc, sid, orig_at, snap="forward")
+            if expect is None:
+                violations.append("[%s] roughcut timemap 里没有 source=%s 的映射（EDL 是旧的？重跑 --stage edl）"
+                                  % (s.get("id"), sid))
+            else:
+                err = abs(float(expect) - at_v)
+                if err > WORD_MAP_TOL_S + 1e-9:
+                    violations.append("[%s] EDL at=%.3f 与 roughcut timemap 映射 %.3f 差 %.1f ms"
+                                      "（>%.0f ms）：重跑 --stage edl"
+                                      % (s.get("id"), at_v, expect, err * 1000.0,
+                                         WORD_MAP_TOL_S * 1000.0))
+        for w in ws:
+            if is_rc:
+                ta = footagekit.roughcut_map_time(rc, sid, w["a"], snap=None)
+                tb = footagekit.roughcut_map_time(rc, sid, w["b"], snap=None)
+                if ta is None or tb is None:
+                    # 被粗剪删除 / 跨删除边界的词：不算进任何镜头
+                    continue
+                a_c, b_c = float(ta), float(tb)
+            else:
+                a_c, b_c = float(w["a"]), float(w["b"])
+            overlap = min(b_c, at_v + len_v) - max(a_c, at_v)
+            if overlap <= 0.005:
+                continue
+            fully = (a_c >= at_v - 0.005) and (b_c <= at_v + len_v + 0.005)
+            if fully:
+                fa = s_out_a + (a_c - at_v)
+                fb = s_out_a + (b_c - at_v)
+                if fa < s_out_a - 0.02 or fb > s_out_b + 0.02 or fb < fa - 1e-6:
+                    violations.append("[%s] 词「%s」映射到成片 %.3f–%.3fs 超出本镜窗口 %.3f–%.3fs"
+                                      % (s.get("id"), w["w"], fa, fb, s_out_a, s_out_b))
+                    continue
+                covered_any.add((sid, w["a"], w["b"]))
+                film_words.append((s_out_a, fa, fb, s.get("id"), sid, w["w"]))
+                continue
+            # 词被镜头边界切开：只有切入词内部超过 guard 才记 advisory
+            for bd, which in ((at_v, "in"), (at_v + len_v, "out")):
+                if a_c + WORD_BOUNDARY_GUARD_S < bd < b_c - WORD_BOUNDARY_GUARD_S:
+                    item = {"shot": s.get("id"), "source": sid, "boundary": which,
+                            "t": round(bd, 3), "word": w["w"], "word_a": round(a_c, 3),
+                            "word_b": round(b_c, 3),
+                            "overlap_ms": round(min(bd - a_c, b_c - bd) * 1000.0, 1)}
+                    if is_rc:
+                        ot = footagekit.roughcut_unmap_time(rc, sid, bd)
+                        if ot is not None:
+                            item["orig_t"] = round(ot, 3)
+                    cut_words.append(item)
+    # 单调性：成片时间轴上的词按镜头顺序不得倒退（重叠/乱序镜头会违反）
+    prev = None
+    for it in sorted(film_words, key=lambda x: (x[1], x[0])):
+        if prev is None:
+            prev = it
+            continue
+        if it[1] >= prev[1] - 0.02:
+            if it[1] > prev[1]:
+                prev = it
+            continue
+        violations.append("词级映射在成片时间轴上不单调：%s「%s」@%.3fs 早于前词 %s「%s」@%.3fs"
+                          % (it[3], it[5], it[1], prev[3], prev[5], prev[1]))
+    mapped = len(covered_any)
+    dropped = max(0, total_words - mapped)
+    detail = ("词 %d 个：入镜 %d / 未进保留区间 %d；切点切词 %d 处（advisory）；不变量违例 %d"
+              % (total_words, mapped, dropped, len(cut_words), len(violations)))
+    return {"checked": True, "words": total_words, "mapped": mapped, "dropped": dropped,
+            "violations": violations, "warnings": warnings, "cut_words": cut_words,
+            "sources": sorted(words_by.keys()),
+            "tolerance": {"map_s": WORD_MAP_TOL_S, "boundary_guard_s": WORD_BOUNDARY_GUARD_S},
+            "detail": detail}
 
 # ============================================================================
 # 3. cut：切镜（画面治理 + 音轨分离）
@@ -249,6 +466,12 @@ def cut_shots(footage, edl, work, *, crf=16, preset="veryfast"):
     out = []
     cum = 0.0
     for i, s in enumerate(edl["shots"]):
+        # edl.json 可以手改/来自别的工具：id 会进 segs/<n>_<id>.mp4 文件名，必须在落盘前
+        # 和 sources[].id 同口径校验（load_footage 已守正常路径，这里守被改过的 EDL）。
+        if not footagekit.valid_id(s.get("id")):
+            raise SystemExit("[cut] 第 %02d 镜的 id=%r 非法：只允许字母、数字、下划线、点、连字符"
+                             "（^[A-Za-z0-9_.-]+$）。edl.json 被手改过？改回合法 id 再切"
+                             % (i, s.get("id")))
         src = footagekit.source_path(footage, srcs[s["source"]])
         if not src.exists():
             raise SystemExit("[cut] 素材不存在：%s（source=%s，先跑 --stage fetch）"
@@ -465,7 +688,13 @@ def mix_tracks(tts_rows, timeline, cut_rows, footage, work):
     if music_gain > 0:
         mf = audio.get("music_file")
         if mf:
-            add(mf, 0.0, music_gain, loop=True, dest=music_bus,
+            # 相对路径以 footage.json 所在目录（load_footage 写入 _base）为基准，与零素材线
+            # filmkit.music_file_path 的口径一致；不能按 cwd 解析——同一份配置换目录运行
+            # （如 --footage proj/footage.json）会找不到配乐或拿到 cwd 下同名的另一首。
+            mf_path = Path(str(mf))
+            if not mf_path.is_absolute():
+                mf_path = Path(str(footage.get("_base") or ".")) / mf_path
+            add(str(mf_path), 0.0, music_gain, loop=True, dest=music_bus,
                 label="audio.music_file（footage.json 指定的配乐）")
         else:
             mpath = work / "music.wav"

@@ -40,12 +40,38 @@
 
 ```text
 prepare --work work [--review-dir DIR] [--ledger JSON] [--film film.json] [--out out/film.mp4] [--json]
-score   --work work [--revisions '{"visual":"r2","audio":"a3"}'] [--ledger JSON] [--review-dir DIR] [--json]
+score   --work work [--revisions '{"visual":"r2","audio":"a3"}'] [--refresh-r1] [--amend] [--ledger JSON] [--review-dir DIR] [--json]
+check   --work work [--revisions JSON] [--json]                       # 只读预检：不写台账、不消耗轮次
 status  --work work [--review-dir DIR] [--ledger JSON] [--json]      # 只读
 history --work work [--review-dir DIR] [--json]                      # 只读
 ```
 
 退出码：`0` 通过/命令成功；`1` 不通过或回执不可信（`score` 的 `passed=false`）；`2` 输入不合法/缺评审包/坏台账/写盘失败（没查 ≠ 通过）。`status`/`history` 只要读取成功即 `0`（即使作品未通过）。
+
+### 3.1.1 避免无效轮次（4.4.0 新增）
+
+- **先 `check` 再 `score`**：`reviewloop.py check --work work --json` 只读模拟回执填写与台账迁移，列出每条既有问题的合法目标状态与违规原因（如 `VERIFY_BEFORE_FIX`、`ISSUE_REPAIR_ARTIFACT_REQUIRED`），不写盘、不算一轮。模板里每条 `carried=true` 的 issue 带 `legal_next`：上轮 OPEN 本轮即使修好也只能先 RESOLVED，不能直接 VERIFIED；上轮 RESOLVED 且同一 fix_revision 未变的，本轮可 VERIFIED。
+- **不要让评审员在预检前提交**：`score` 会把已进入评分的回执归档并拒绝修改后的同一回执复评。`check` 未过时应先让评审员修正回执，而不是评分后作废重开一轮。
+- **未写账失败回执的受控纠错**：若已 `score` 但本轮 `ok/passed/ledgerWritten` 全为假（例如填错状态触发 `VERIFY_BEFORE_FIX`、字段/证据格式错误），修正回执后可用 `score --amend` 就地重算，不新增轮次；旧归档保留，历史追加 `amended:true`。只有最近一轮且未写账的失败回执可 amend；已通过、已写账、非最近一轮仍拒绝（`RECEIPT_ALREADY_SCORED`）。不传 `--amend` 时行为不变。
+- **可选自动刷新 R1**：`score --refresh-r1` 在本轮 `passed=true` 时自动调用 `render.py --stage review` 刷新派生门禁 R1 与 QC 报告（未通过不刷新）。不传该选项时行为与旧版相同（只复算，不触碰报告）。
+- **外部签核不应用来阻断作品复算**：`work/signoff.json` 记录的是“结论已回收/用户验收”等人工或自动验收事实，不是独立评审的评分项；评审回执的 issues 不应因“制作代理未用户亲签”重复开单。无人值守自动验收见 `gates.py` 的 `signer_kind=policy`（`by=policy:auto`），它明确不是用户本人签名。
+
+### 3.1.2 帧级深检（G9）的片头/片尾淡变窗口
+
+- 默认 PIL 渲染器无条件在片头 0.5 s 淡入、片尾 0.8 s 淡出，这会形成连续的亮度二阶差分；G9 的闪烁检测现已把这两个窗口并入转场窗口，按原符号一致度门槛降级为 warning（计入 `flicker` / `flicker_transition`），不修改 `FLICKER_THRESH`。窗口内的真实单帧闪也会被降级为 warning，报告会保留数值供复核。
+
+### 3.1.3 自动评审与事实核查的编排契约（宿主 agent，无人工参与时）
+
+`reviewloop.py` / `factcheck.py` 本身不调用模型，也不替代独立评审；无人工参与时由运行它们的宿主 agent（例如 DSH 的 subagent 工具）自动派发**干净上下文、非制作者**的评审员/事实核查员。推荐固定流程与上限：
+
+1. `python make.py auto --unattended --brief "..."`：问诊按推荐值、首个候选自动确认、全量 QA；QA 成功后以 `policy:auto` 签 `style/stills/release`（不签 facts/review），并自动生成 `work/FACTS-AUTO.md`（事实草表）与 `work/review/PACKET.md` 第 1 轮模板。
+2. **事实核查**：派一个只读 `work/FACTS-AUTO.md`、`film.json` 与来源（`SOURCES.md`/README/CHANGELOG 等）的事实核查 subagent，让它对每条 claim 写 `work/factcheck.review.json`（schema 1：`reviewer` 写核查者名、`filmSha256` 照抄草表、`decisions` 每条 `{id, verdict: verified|unverified, evidence}`）。随后运行 `python factcheck.py finalize --work work --json`：只有全部 claim 为 verified、来源与 film 自 draft 后未变、且带有 evidence（机器未命中出处时必须写），才写 `FACTS.md` 并以 `signer_kind=agent`、`by=<reviewer>` 签 facts；任一未核实返回 exit 2 且不签，报告如实记 facts 未通过。**不要用 `policy:auto` 签 facts，也不要手填 `by=user`。**
+3. **独立评审**：`reviewloop.py prepare --work work` 发放新轮次后，派一个干净上下文的评审 subagent 只读审阅包与列明文件，填 `REVIEW.json` 的 `dimensions/issues/claimed`（保留 `loop`，不改 `carried` 项）；评审员先跑 `reviewloop.py check --work work --json`，未过不得 `score`。制作主 agent 不得替评审员填回执。
+4. **评分与 R1**：由编排器运行 `python reviewloop.py score --work work --refresh-r1 --json`。通过时该命令自动刷新 R1/QC；若 `passed=false` 且阻断项 > 0，只修阻断项后重新 `render --stage review`、`reviewloop.py prepare`、派新的干净评审员。`RESOLVED` 只能下轮 `VERIFIED`；未写账的失败回执可用 `score --amend` 纠错，通过或已写账的不得 amend。
+5. **自动修订轮数上限（推荐硬上限）**：自动修订 + 重评最多 **3 轮**；同一阻断项最多 2 次自动返修。超过上限仍未通过（`passed=false` 或仍有开放阻断），停止自动循环，在报告列出阻断编号、评审证据与已做改动交用户决定——不得自动把阻断改 VERIFIED、不得调低阈值。MINOR 只入台账，不触发返修轮次。
+6. **收口**：评审通过后由 lead/编排器如实签 `--stage accept --gate review --by <代理名> --signer-kind agent`（签名只表示结论已回收）；所有证据齐全后 `python seal.py --work work --out out --dest <外部快照目录>` 冻结 `FINAL.json`/`FINAL-REPORT.md` 并 `--verify`。`FINAL.json.userReleaseSignoff` 只有 release 由 `by=user` 且 `signerKind=user` 签署时才为真；自动验收路径为 false，这是如实记录而非失败。
+7. **听感/真机等无法验证项**：评审员只可标 `null` 或写“无法验证”，它们保持为已知限制；自动流程不能据此伪造通过。
+
 
 #### prepare —— 发/刷新模板
 
@@ -225,11 +251,110 @@ main(argv=None) -> int
 - 每份发放的回执**只评一次**：篡改后想重评必须 `prepare` 发新轮；同字节重放幂等。这是为了防止“同轮改口 VERIFIED”的自证。多评审者并行时请用不同的 `--review-dir`，或串行由主线程合并回执。
 - 闭环绑定评审目录内的材料（packet/PACKET/brief/_source/帧/联系表）、`gates.json` 的 contentHash 与**门禁结论摘要**（items 的 id/status/detail + bypassed），以及 `QC-REPORT.md` 的内容摘要；同内容指纹下重跑 QA 改结论或改 QC 报告都会令回执 stale。`work/qa/deep.json`、`qa/text_layout.json` 等外部证据的实时新鲜度仍看 `evidencepack.query` 的 `stale`（未纳入绑定以避免无关细节变化令回执无谓失效）。
 - 台账 `revision` 只比较值；阶段版本由调用方通过 `fix_revision` 或 `--revisions` 如实提供。默认 `owner_stage` 是角色默认，老问题换角色会被判违规，请在新问题里直接写 `owner_stage`。
+- **2026-12-24 修复（多轮审片复盘）**：① `_normalize_qc_report` 对自动结论统一归一化并豁免 R1 fail→pass 的回声，评审通过后刷新 `--stage review` 不再触发 `QC_REPORT_CHANGED`；② 调用方显式传 `--revisions '{owner: 当前版本}'` 时，`RESOLVED→RESOLVED` 可把 revision 刷新到当前版本、`RESOLVED→VERIFIED` 可绑到当前版本（不再要求先重开 OPEN），无当前版本证据的 VERIFIED 仍报 `VERIFY_BEFORE_FIX`；③ review 闸语义是“结论已回收”不是“评审通过”，模板与 `status` 的唯一阻断提示已写明；④ `status` 的 stale 提示区分仅 QC 摘要变化与门禁结论变化。
 - Windows 下 JSON 输出用 UTF-8；重定向/管道时脚本会切 stdout/stderr 编码（与仓库其它脚本同口径）；终端显示乱码时加 `-X utf8`。路径用 `os.path.join` 与正斜杠输出。
 - Python 3.9 语法（用 `from __future__ import annotations`，未用 3.10+ 语法）。
+
+## 8.5 签核与闭环终态（防自伤 stale，2026-12-30 课程线实测）
+
+签核（accept）会写 gates.json 的 `signoff` 行并刷新 QC 报告文本——而当前回执绑定里的
+`gatesStateSha256` / `qcReportSha256` 恰好哈希这些内容。顺序没排好会让刚通过的回执
+立刻 `GATES_STATE_CHANGED` / `QC_REPORT_CHANGED` stale。两条被实测验证的纪律：
+
+- **收口序**：完整 QA → `--stage review` 发包 → `prepare` 发模板 → 独立评审填回执 →
+  `score` → **accept 五闸** → `status` 终态核对。签核放在 score 之后（与 §3.1.3 第 4/6 步一致）。
+  如果先签了核再评分，QC 报告的 G2 静帧目检行会从 skipped 翻 pass → 回执过期。
+- **已 stale 的正规收口（不重评、不改分数）**：status 显示 `state=stale`、codes 只有
+  `QC_REPORT_CHANGED`（且 contentHash 没变、gates 结论没变，纯签核回声）时——
+  `prepare --reset-loop` 重发绑定**终态**的模板 → 把旧轮已评回执 body 原样回填
+  （dimensions/issues/claimed/threeQuestions/budget/unverified 逐字不动；`loop` 块用新模板的）→
+  `score` 复算 → `status` 应见 `scored-pass / matches=True / verifiedAfterMutation=True`。
+  回填只是把同一份独立结论绑到新发放记录上，不是制作方自证：评审内容一个字节没改；
+  旧模板/旧回执会归档到 `history/`，审计链完整。
+- **封装脚本的 `score --refresh-r1` 陷阱**：refresh 内部用**裸默认参数**重跑
+  `render.py --stage review`（不带 `--scenes/--script/--layout/--platform`）。项目线这些参数
+  是硬口径（见课程 DELIVERY_SOP 的 1-02 教训：漏 `--scenes` 会把内容指纹和账本整体打翻）。
+  所以**封装层默认不要开 refresh_r1**；需要刷新 R1 时显式跑带全参数的 `--stage review`
+  再按上一条回填。同理，reviewloop 的 `film` 路径要与发放时同源（默认解析
+  `<root>/film.json`，派生剧本在 `work/` 下时封装必须显式传，否则 `_mutation_state`
+  与 prepare 算出的不是同一文件 → 假报 `INPUTS_CHANGED_AFTER_REVIEW`）。
+- **内容真变了就全部重来**：改过剧本/场景/设计（contentHash 变）后旧结论一律作废——重跑 QA →
+  review → prepare → **派新的干净评审员**（或原样回收其书面结论到新轮次，若评审员本人复核确认
+  改动不影响其结论），再 score → accept。不要复用旧轮 VERIFIED 状态跳步。
 
 ## 9. `schemas/review.schema.json`
 
 draft-07（http 方言）；`examples` 内含模板态与最小已填回执两个用例（后者 `claimed.weighted_score=87.41` 与 reviewscore 复算一致）。schema 只写结构硬约束与字段说明，加权/阈值/自证一致性/台账迁移仍分别以 `reviewscore.py` 与 `reviewloop.py` 为准。
 
 口径（与执行器一致）：`definitions.dimension.required` 只有 `evidence`；**`score` 可省略**（等价于 `null`/未评，执行器记入 `skipped_dimensions`；全维未评或核心维 `story`/`visual` 未评仍报错）。`issues[].id` 必须是非空字符串——缺 id / 空白 / 非字符串时 `reviewscore` 报 `ISSUE_ID_REQUIRED:issues[i]` 且 `ok=false`，不再用 `issues[i]` 兜底放行。
+
+---
+
+## 10. 2026-12 新增：审片真实性 / 定位式反馈 / 人工覆盖层 / 失鲜与缓存 / 评分台账（P0-6、P1-1、P1-2、P1-10）
+
+> 全部为**只增字段/可选开关**：旧回执、旧 SCORE、旧 prompt 模板与既有测试口径不变；新增硬判据默认 advisory，只有显式 `--strict-claims` / `--enforce-budget` / `--pairwise` / 回执 `loop.claimPolicy=strict` / `budget.enforce=true` 才升级为阻断码。
+
+### 10.1 采帧与证据（reviewkit.py / evidencepack.py / reviewpacket.py）
+
+- `reviewkit.review_marks` 追加 `beats[]`（每段起点后 0.3s 的 beat 帧）与 `seams[]`（相邻场景切点 ±0.2/±0.1/0s 的接缝条）；`marks[]` 与 `expect_frames` 旧口径不变。纯函数：`beat_frame_for_scene`、`beat_marks`、`seam_times_for_cut`、`seam_marks`。
+- 手机宽缩略图：`reviewkit.phone_thumbnail(src, dst=None, width=360)`、`phone_sheet(images, out, width=360, cols=4)`；参考 vs 输出对照表：`reviewkit.compare_sheet(pairs, out, width=480)`（pairs 为 `(ref, out)` 或 `{reference, output}`）。
+- FAIL 抽帧：`reviewkit.fail_frame_plan(issues, timeline)`（未验证的阻断项 → 有界/去重的秒点）与 `extract_fail_frames(mp4, plan, outdir)`；`reviewloop.score` 在未通过时自动抽到 `work/review/_failframes/` 并记录 `failFrames{dir,attempted,extracted,failed,skipped}`（假片/缺 ffmpeg 如实 skipped，不伪造帧）。
+- `evidencepack` 每张验收帧的 `scenes[].marks[]` / `scenes[].frames[]` / `scenes[].beat` / `visual.seams.cuts[].frames[]` 追加 `sha256`、`bytes`、`generation`；快照追加 `generation`、`protocolVersion`、`ruleVersion`、`evaluatorVersion`、`protocol{...}`、`issues[]`、`locators[]`、`overrides`、`degradations`、`reviewManifest`；`visual` 追加 `generation`、`beats{expected,found}`、`seams{expected,found,cuts[]}`、`manifest{present,valid,count,generation,mismatches[]}`。
+- `evidencepack` 支持 `<review>/MANIFEST.json`（files 的 sha256+size 三种写法）：存在即对账（不匹配记 `EVIDENCE_MANIFEST_MISMATCH`，ready=false）；缺失是旧流程正常态。
+- 定位式查询：`evidencepack.py query --work work --frame <帧号|文件名> | --object <objectId> | --bbox x0,y0,x1,y1 | --source-ref <ref> [--crop-dir DIR] --json`（可组合；新增 `--scene/--at` 之外的定位维度）。返回 `issues[]`/`locators[]`/`context{comments,locators,evidence,mark,cut,crop,sceneId}`；`--crop-dir` 时用 `evidencepack.crop_region(src, bbox, out, zoom=2.0)`（PIL）裁切放大指认区域到该目录（只读原图）。无匹配 → `QUERY_NO_MATCH`（exit 1）。
+- `work/issues.json`、`work/overrides.json`、`work/degradations.json`、`review/MANIFEST.json` 作为**可选上下文源**进 `sources`（带 `optional:true`），只索引/查询，不进证据指纹与 stale 判定（否则评分写台账会让证据立刻过期）。
+- `reviewpacket`：`DEFAULT_BUDGET = {visualRounds:3, audioSegments:6, rerenders:2, exports:1}`；`budget_block(limits, used, enforce)`；`THREE_QUESTIONS`（runs/quality/after_edits）；`unverified_items()`；`normalize_evidence()`。`packet_manifest(..., budget_limit=None, unverified=None, evidence=None, reference_compare=None, frame_hashes=None)` 追加 `protocolVersion/ruleVersion/budget/unverified/threeQuestions/evidence/evidenceGeneration/referenceCompare`；`REVIEW_GROUPS` 的 Q 组追加 Q4/Q5（7 组、24 项，仍 ≥22）；`packet_markdown` 增加预算表、未验证项、三问、参考对照表。
+- `reviewbrief`：`BRIEF_BUDGET_BLOCK`、`BRIEF_UNVERIFIED_BLOCK`、`RULE_VERSION`；`brief_markdown(manifest)` 追加预算/未验证/规则版本段（旧调用兼容）。
+
+### 10.2 reviewloop.py 扩展（全部可选）
+
+```text
+prepare --work work [--budget-limits '{"visualRounds":3,"audioSegments":6,"rerenders":2,"exports":1}'] [--json]
+score   --work work [--strict-claims] [--enforce-budget] [--pairwise] [--revisions JSON] [--refresh-r1] [--amend] [--json]
+check   --work work [--strict-claims] [--json]
+```
+
+- **模板追加**：`ruleVersion`、`evaluatorVersion`、`loop.claimPolicy`（默认 `advisory`）、`unverified: []`、`threeQuestions{runs/quality/after_edits}`、`budget{limits,used,remaining,over,exhausted,enforce,ok,policy}`。
+- **绑定追加**（`loop.binding` / 发放记录 / SCORE.binding）：`mutationSha256`（film.json/timeline.json/design.json/overrides.json/_source.json 的指纹）、`evidenceGeneration`（证据代次）。不一致 → `INPUTS_CHANGED_AFTER_REVIEW` / `EVIDENCE_GENERATION_CHANGED`（stale=true，旧回执不能结项）；`status`/`SCORE` 给出 `verifiedAfterMutation`（True 才表示评审后材料未被改动）。旧发放记录缺这些键时跳过比对（兼容）。
+- **预算**：`used.visualRounds` 至少为已评轮数；超限默认 `warnings: REVIEW_BUDGET_OVER:<keys>`；`--enforce-budget` 或回执 `budget.enforce=true` 才追加阻断码 `REVIEW_BUDGET_EXCEEDED`。
+- **未验证维度**：`dimensions` 写 null 并按 `prepare` 模板填 `unverified[]`；显式 `unverified` 非空 → `REVIEW_UNVERIFIED_DIMENSIONS`（不放行；未验证维度不得计为通过）；`reviewscore` 对“既 unverified 又打数字分”的维度报 `UNVERIFIED_DIMENSION_SCORED:<dim>`（error）。
+- **三问分开判**：`threeQuestions` 中任意一问 `verdict` 为 `FAIL/no/false` → `REVIEW_THREE_QUESTIONS_FAIL`。
+- **评审声称核验**（默认 advisory，`--strict-claims` / `loop.claimPolicy=strict` 才升级为阻断码）：每条打分证据需含帧号/时间码/帧文件名锚点（缺 → `CLAIM_ANCHOR_MISSING`）；引号内引用上屏文字需在 film/timeline/design/overrides/tts/sub/PACKET 文本里**至少命中 2 次**（否则 `REVIEW_CLAIM_QUOTE_UNVERIFIED`）；回执可填 `observedDuration`（或 `duration`/`claimedDuration`），与 ffprobe 成片时长（缺则 packet.duration / timeline.total）偏差 ≤3.0s（超差 `CLAIM_DURATION_MISMATCH`，缺 `CLAIM_DURATION_MISSING`）。结果写 `claimChecks{anchorsMissing,quotes[],duration{expected,source,claimed,tolerance,status,ok,delta},strict,policy}`。
+- **pairwise**（默认 off）：回执可带 `pairwise{candidate,baseline,raters:[{order:'AB',preference:'A'},{order:'BA',preference:'A'}]}`；`--pairwise` 要求两次换位评审顺序为 AB/BA 且选中同一非 TIE 候选才采纳（否则 `PAIRWISE_MISSING` / `PAIRWISE_NOT_AGREED` / `PAIRWISE_BUDGET_EXCEEDED`，上限 2 次）。结果写 `pairwise{requested,agree,adopted,orders,preferences,reason,budgetOk,used,limit}`。
+- **JSON schema 校验**：回执先经 `schemas/review.schema.json`（jsonschema 惰性导入；缺则内置结构校验）；不合格第 1 次只记 `schemaValidation.status=retryable`（`REVIEW_SCHEMA_INVALID`，不归档、不消耗轮次、可改后重试 1 次），第 2 次记 `status=invalid` 并归档、不写台账。`SCORE.json`/`history` 追加 `ruleVersion`、`evaluatorVersion`、`verifiedAfterMutation`、`budgetOver`、`evidenceGeneration`。
+- **问题台账**：`score` 把 `bundle.contentHash` 传给 `issueledger.carry_forward(..., content_hash=...)`，问题行绑定 `contentHash`，内容变且本轮未重新结论（`reconfirm:true` 或推进到 RESOLVED/VERIFIED）时自动 `stale=true, staleReason=content_changed`；`issues` 可带 `locator{sceneId,frame,at,objectId,bbox,sourceRef,expectedChange}` 与 `root_cause_id` 原样进台账。
+
+### 10.3 issueledger.py / reviewscore.py（P1-1、P1-10）
+
+- `issueledger` 行结构追加可选字段 `locator`、`contentHash`、`stale`、`staleReason`、`root_cause_id`（只在实际出现时写入，旧台账往返逐字段相等）。`carry_forward(prev, current, round_no, revisions, content_hash=None)` 返回追加 `stale: [ids]`。
+- 工具函数：`normalize_locator(raw)`、`penalty_table(overrides=None)`、`penalty_for(sev, table)`、`dedupe_issues(issues, table=None)`、`penalty_summary(ledger, table=None)`；严重度扣分表 `PENALTY_TABLE = {CRITICAL:45, MAJOR:25, MINOR:5}`（五档刻度 `PENALTY_SCALE` 2/5/12/25/45）。
+- `reviewscore.evaluate(payload, penalty_table=None)` 只增字段：`rule_version`、`evaluator_version`、`hard_gates{ok,errors,mismatches,blocking,blocking_issue_count,unverified_dimensions,gates_run}`、`quality{score,threshold,passed_by_score,severity_penalty,penalty_table,root_cause_groups,duplicates}`、`root_cause_groups[]`、`severity_penalty`、`penalty_table`、`unverified[]`、`unverified_dimensions[]`；`from_files` 增 `rule_version`/`evaluator_version`。旧 `passed`/`weighted_score`/`blocking` 口径不变；`root_cause_id` 缺省按 issue id 成组。
+
+### 10.4 定位式修改与人工覆盖层（P1-1）
+
+- `changekit.patch(project, eid, ops, locator=None, source='experiment')`：给了 `locator` 就限定作用域（`path/paths`、`sourceRef`（如 `film.json#/lines/0/text`）、`objectId`/`sceneId`（文档里 id 命中的对象）、`field/fields`）；越界 op 抛 ValueError（CLI ok=false），locator 解析不到同样拒绝。每次成功 patch 记入 `work/changes.json`（`id, at, target, path, op, old, new, source, experimentId, changeId, locator`），返回 `changeId/changeIds/scope`。`apply()` 把 baseline→candidate 的逐字段差异记入流水（source=agent）。
+- 新增 `changekit.changes/diff/revert`（库函数 `list_changes`、`diff`、`revert(project, change_id, confirm=False)`、`record_changes`、`append_changes`）与 CLI `changes | diff | revert --change-id ID --confirm`：`revert` 要求目标当前值仍等于该变更写入的 new（否则 `conflict`），写前备份到 `work/changes-backup/`，回滚本身作为 `origin=revert` 记录追加；`make.py diff/revert` 可直接调这些库函数（lead 接线）。
+- `overrides.py`（新脚本）：`work/overrides.json` 人工覆盖层。格式 `{schema:1, overrides:[{id,target:'design'|'film'|'scenes',path:'/json/pointer',value,note?,source?,at?,base?}]}`（兼容 `{design:{...}}` 简写）。优先级从低到高：缺省 < design.json/film.json（提案/重生成输出） < overrides 条目（同 path 列表后者胜；显式 changekit 实验仍属基础层，不越过 overrides）。纯函数：`load/normalize/apply_target/apply_to_design/apply_to_film/apply_to_scenes/cleanup/save/add/remove/hash_entries/fingerprint/check/apply_all`；no-op（值等于基础层）、路径不存在、base 过期的条目在 cleanup/save 时自动清理，条目删空自动删除文件；`fingerprint(project)` 返回 64 位覆盖层哈希（空覆盖为空串），供 lead 接入 `gates.content_hash` / `render` 的 design 加载与 `seal`；改动经 `save(record=True)` 以 `source=human` 记入 `work/changes.json`。CLI：`overrides.py --project . list|set --target design --path /visual/layout --value '"center"' [--note] [--base]|remove --id|check|apply|hash|clean [--json]`。
+- `seal.py`：`SEAL_ITEMS` 可选收 `work/overrides.json`；`FINAL.json` 追加 `overrides{present,sha256,count,fingerprint}`、`review.ruleVersion/evaluatorVersion/verifiedAfterMutation`；`FINAL-REPORT.md` 列出人工覆盖层。
+
+### 10.5 失鲜原因 / 降级账本 / 检查缓存（P1-2）
+
+- `stagewatch`：`explain()` 每行追加 `stale_reasons[]`；`stale_reasons(work, ...)` 返回 `[{stage,kind,file,changed,invalidates,minimalStages,minimalRerun,soft,reason,segmentsHint?}]`；`MINIMAL_STAGES`/`invalidation_closure(stage)`/`minimal_rerun(stage)` 给出精确最小重做集；CLI 非 JSON 输出追加「失鲜原因 / 最小重做集 / 分段提示」。旧 `RERUN_HINT` / `STAGE_IO` / `manifest.json` 语义与 strict 判定不变。
+- `degradations.py`（新脚本）：`work/degradations.json` 降级账本（`{schema:1, updatedAt, events:[{id,at,category,label,stage,code,message,source,fallback?,impact?,replaces?}]}`）。`record(work, category, message, stage='', code='', fallback=None, impact=None, source='', replaces=None, **extra)` 原子追加（上限 200，连续重复去重）；`load/summary/count/report_lines(work)`（给 QC 报告用）/`clear(work, confirm=True)`/`event_row`；CLI `--list | --record --category ... --message ... | --summary | --clear --confirm [--json]`。**不改变门禁三态**；lead 可把 `report_lines()` 写进 QC 报告/交付摘要。
+- `checkcache.py`（新脚本）：昂贵检查结果缓存。`input_fingerprint(inputs)`（文件内容 sha256/参数规范化）、`tool_identity(name,version,extra)`、`cache_key(check_id, fingerprint, tool, params)`、`load_pass`、`save_pass`（**只保存 pass**；fail/skip/error 永不缓存）、`get_or_compute(work, check_id, fingerprint, compute, tool=None, params=None)`、`invalidate/clear/stats`；缓存目录 `work/.cache/checks/`（POSIX 0700/0600）；键=检查 id+输入指纹+工具身份+参数，任一变化即不命中。分段续渲：`plan_segment_reruns(n_segments, dirty_indices, merge_gap=1, max_group=4)` 合并相邻失效段、`estimate_rerun_cost(groups, startup_cost_s=0.8, per_segment_cost_s=3.0)`。CLI `--work work --status|--clear --confirm [--json]`。
+
+### 10.6 critic.py（证据锚定 VLM + FAIL 收帧）
+
+- `--vlm-cmd` 输出加 schema 校验（`cite` 必须命中候选；`margin/hierarchy/contrast/crowding` 为 0-10 数字；`worst` 非空；`verdict` ∈ PASS/FAIL；`framesSeen` 只能引用真实候选；`imageSha256` 若给出必须等于实际哈希；`durationS` 与期望时长偏差 >3s 或 `at` 越界判 invalid）；不合格重试 1 次后 `status=invalid`（`ok=false`，`attempts=2`）。`_run_vlm(cmd, paths, targets=None, expect_duration=None, attempts=2)` 仍兼容旧返回 `ok/items/error`。
+- `--expect-duration`（缺省读 `work/timeline.json.total` 或 `review/packet.json.duration`）；payload 追加 `ruleVersion/evaluatorVersion/inputs[]/framesSeen[]/expectDuration/durationToleranceS/failScore/failFrames[]`。FAIL 候选（启发式 error、分数 < `--fail-score` 默认 60、VLM verdict=FAIL）复制到 `--failframes-dir`（默认 `<out 目录>/_failframes` 或 `work/_failframes`）。
+
+### 10.7 接线清单（main 线程 / lead 负责）
+
+1. `render.py st_review`：`packet_manifest(...)` 增加 `budget_limit`、`unverified`、`evidence=ev`（来自 `_EP.build`/query）、`reference_compare`、`frame_hashes`；抽 beat/seam 帧与 360px 手机缩略图（`RK.beat_marks`/`RK.seam_marks`/`RK.phone_thumbnail`/`RK.phone_sheet`），接缝帧命名需含 `_seam` 与 `%05.2fs`（如 `01_s1_seam_04.00s.png`）、beat 帧按 `%02d_<段id>_beat_%05.2fs.png`，供 `evidencepack._attach_frames` 识别；`body` 里的 `observedDuration/unverified/threeQuestions/budget` 透传给 `reviewloop.score`（当前 CLI 已支持 `--strict-claims/--enforce-budget/--pairwise`，`score()` 同步有同名关键字参数）。
+2. `gates.py content_hash`：把 `overrides.fingerprint(work)` 拼进内容指纹（非空时），并在 `st_style`/`st_frames`/`propose confirm` 读取 design 后调用 `overrides.apply_to_design(design, overrides.load(work))`；`work/overrides.json` 改动即使签核/回执失效。
+3. `render._qa_gates`/`st_qa`：昂贵检查用 `checkcache.get_or_compute` 包裹（只缓存 pass；把 `cached` 写进 gate detail）；`st_tts`/`st_frames`/`preflight` 的降级事件调 `degradations.record(work, ...)`；`gates.write_report` 用 `degradations.report_lines(work)` 追加降级段。
+4. `render.py --segments/--only-stale`：可用 `checkcache.plan_segment_reruns(len(plan), stale_idx, merge_gap=1, max_group=4)` 生成批次并合并启动开销。
+5. `make.py`：`diff` 子命令可同时输出 `changekit.diff(project)`（变更流水）；新增 `revert --change-id ID --confirm` 调 `changekit.revert`；`next` 可读取 `reviewloop.status` 新增字段 `verifiedAfterMutation`/`budget`。
+6. 新测试入口：本收编版不分发上游的 `tools/wg_review_selftest.py`、`tools/reviewloop_selftest.py`、
+   `tools/review_integration_selftest.py`、`tools/changekit_selftest.py`（仓库级回归工具）；
+   新脚本 `overrides` / `degradations` / `checkcache` 随技能分发，行为由 `selfcheck` 覆盖。

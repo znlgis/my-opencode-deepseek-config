@@ -36,6 +36,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -59,6 +60,8 @@ SEAL_ITEMS = (
     ("FACTS.md", ("", "FACTS.md")),             # 可选
     ("design.json", ("work", "design.json")),
     ("gates.json", ("work", "gates.json")),
+    # P1-1：人工覆盖层（work/overrides.json）存在才收；它进签核/内容指纹，封存时也要留证
+    ("overrides.json", ("work", "overrides.json")),
 )
 
 # 缺了这些，这一包就不算"交付凭据"，封装与校验都直接退 2 并点名。
@@ -192,6 +195,122 @@ def _run_meta(work):
     if isinstance(g, dict):
         return str(g.get("runId") or ""), str(g.get("contentHash") or "")
     return "", ""
+
+
+
+
+def _final_summary(work, out_dir):
+    """最终交付摘要：把“谁签的、评了几分、哪些门禁跳过、还有什么 OPEN”冻结进快照。
+
+    只读已有产物，不推断、不补签：缺文件就如实写 null/unknown。写入 FINAL.json 与
+    FINAL-REPORT.md，并作为普通文件行进入 MANIFEST 的哈希，事后被改会被 --verify 抓到。
+    """
+    def _rj(*parts):
+        p = os.path.join(*parts)
+        if not os.path.isfile(p):
+            return None
+        try:
+            return _load_json(p, default=None)
+        except OSError:
+            return None
+
+    gates_doc = _rj(work, "gates.json") or {}
+    score_doc = _rj(work, "review", "SCORE.json") or {}
+    signoff_doc = _rj(work, "signoff.json") or {}
+    ledger_doc = _rj(work, "issues.json") or {}
+    signoffs = {}
+    for gid, rec in sorted((signoff_doc.get("signed") or {}).items()):
+        if isinstance(rec, dict):
+            signoffs[gid] = {"verdict": rec.get("verdict"), "by": rec.get("by"),
+                             "signerKind": rec.get("signerKind") or rec.get("signer_kind"),
+                             "basis": rec.get("basis") or "",
+                             "atText": rec.get("atText"), "contentHash": rec.get("contentHash")}
+    issues = ledger_doc.get("issues") if isinstance(ledger_doc, dict) else []
+    by_status = {}
+    open_blockers = []
+    for row in issues or []:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get("status") or "OPEN")
+        by_status[st] = by_status.get(st, 0) + 1
+        if st != "VERIFIED" and row.get("severity") in ("CRITICAL", "MAJOR"):
+            open_blockers.append(str(row.get("id")))
+    review_ok = bool(score_doc) and bool(score_doc.get("passed")) and bool(score_doc.get("delivery_allowed"))
+    user_release = bool(signoffs.get("release", {}).get("by") == "user"
+                        and signoffs.get("release", {}).get("signerKind") == "user")
+    # P1-1：人工覆盖层随快照冻结（sha256 + 条数；缺省 = 没有覆盖层，不编造指纹）
+    overrides_info = {"present": False, "sha256": None, "count": 0, "fingerprint": None}
+    ov_path = os.path.join(work, "overrides.json")
+    if os.path.isfile(ov_path):
+        try:
+            ov_doc = _load_json(ov_path, default=None)
+            ov_rows = ov_doc.get("overrides") if isinstance(ov_doc, dict) else None
+            overrides_info = {"present": True, "sha256": _sha256_file(ov_path),
+                              "count": len(ov_rows) if isinstance(ov_rows, list) else 0,
+                              "fingerprint": (ov_doc.get("fingerprint") if isinstance(ov_doc, dict) else None)}
+        except OSError:
+            overrides_info = {"present": True, "sha256": None, "count": 0, "fingerprint": None}
+    summary = {
+        "schema": 1, "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "sourceContentHash": gates_doc.get("contentHash"),
+        "gates": gates_doc.get("counts") or {},
+        "review": None if not score_doc else {
+            "round": score_doc.get("round"), "weighted_score": score_doc.get("weighted_score"),
+            "passed": score_doc.get("passed"), "delivery_allowed": score_doc.get("delivery_allowed"),
+            "ok": score_doc.get("ok"), "blocking": score_doc.get("blocking"),
+            "codes": score_doc.get("codes"), "stale": score_doc.get("stale"),
+            "threshold": score_doc.get("threshold"), "receiptId": score_doc.get("receiptId"),
+            # P0-6/P1-10：评审口径版本与输入一致性随交付摘要冻结
+            "ruleVersion": score_doc.get("ruleVersion"),
+            "evaluatorVersion": score_doc.get("evaluatorVersion"),
+            "verifiedAfterMutation": score_doc.get("verifiedAfterMutation")},
+        "issues": {"total": len(issues or []), "byStatus": by_status, "openBlockers": open_blockers},
+        "overrides": overrides_info,
+        "signoffs": signoffs, "reviewPassed": review_ok,
+        "userReleaseSignoff": user_release,
+        "notes": ["auto/policy 签核不是用户本人确认；userReleaseSignoff 只认 release 的 by=user 且 signerKind=user",
+                  "skipped 门禁不等于通过；独立评审结论以 review.SCORE 的 passed/delivery_allowed 为准"],
+    }
+    lines = ["# 最终交付摘要（冻结于 seal 快照）", "",
+             "- 内容指纹：`%s`" % (summary.get("sourceContentHash") or "未知"),
+             "- 门禁：pass %s · fail %s · skipped %s" % (
+                 summary["gates"].get("pass", "?"), summary["gates"].get("fail", "?"),
+                 summary["gates"].get("skipped", "?")),
+             "- 独立评审：%s" % (("通过（%.2f 分）" % float(score_doc.get("weighted_score")))
+                                 if review_ok and score_doc.get("weighted_score") is not None
+                                 else ("未通过或不可用（见 review.SCORE）" if score_doc else "尚无 SCORE.json")),
+             "- 问题台账：%d 条，状态 %s；开放阻断 %s" % (summary["issues"]["total"], by_status,
+                                                   open_blockers or "无"),
+             "- 人工覆盖层（work/overrides.json）：%s" % (
+                 ("%d 条 · sha256 %s" % (overrides_info["count"], (overrides_info["sha256"] or "")[:16]))
+                 if overrides_info.get("present") else "无（没有人工覆盖）"),
+             "- release 是否用户本人签核：%s" % ("是" if user_release else "否（policy/agent 或未签）"),
+             "", "## 签核明细", ""]
+    if signoffs:
+        lines += ["| 闸 | 结论 | 署名 | 主体 | 依据 / 备注 |", "|---|---|---|---|---|"]
+        for gid, rec in signoffs.items():
+            lines.append("| %s | %s | %s | %s | %s |" % (
+                gid, rec.get("verdict"), rec.get("by"), rec.get("signerKind"),
+                str(rec.get("basis") or "").replace("|", "/")[:120]))
+    else:
+        lines.append("尚无 signoff.json（签核 0 项）。")
+    lines += ["", "## 说明", ""] + ["- " + n for n in summary["notes"]]
+    return summary, "\n".join(lines) + "\n"
+
+
+def _write_final_files(tmp, work, out_dir):
+    summary, md = _final_summary(work, out_dir)
+    added = []
+    for name, text in (("FINAL.json", json.dumps(summary, ensure_ascii=False, indent=1) + "\n"),
+                       ("FINAL-REPORT.md", md)):
+        p = os.path.join(tmp, name)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        st = os.stat(p)
+        added.append({"src": os.path.relpath(p, os.path.abspath(os.getcwd())), "dst": name,
+                      "bytes": int(st.st_size), "sha256": _sha256_file(p),
+                      "mtime": round(float(st.st_mtime), 3)})
+    return added
 
 
 def _missing_required(work, out_dir, script, facts):
@@ -344,6 +463,10 @@ def cmd_seal(a):
                          "sha256": _sha256_file(dst), "mtime": round(float(st.st_mtime), 3)})
             total += int(st.st_size)
         run_id, src_hash = _run_meta(work)
+        # 最终交付摘要（signoffs / review / open MINOR）随快照一起冻结，并进入文件清单哈希。
+        final_rows = _write_final_files(tmp, work, out_dir)
+        rows.extend(final_rows)
+        total += sum(int(r["bytes"]) for r in final_rows)
         manifest = {"schema": SCHEMA,
                     "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                     "contentHashAlgo": HASH_ALGO,
@@ -388,6 +511,63 @@ def _read_json(path):
         return None
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _manifest_file_path(dest, dst_rel):
+    """校验清单 dst 是快照内的相对路径 -> 绝对路径；不合法/越界/穿过符号链接返回 None。"""
+    if not isinstance(dst_rel, str) or not dst_rel.strip():
+        return None
+    norm = dst_rel.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return None
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts) or norm == MANIFEST:
+        return None
+    full = os.path.join(dest, *parts)
+    try:
+        root_real = os.path.normcase(os.path.realpath(dest))
+        full_real = os.path.normcase(os.path.realpath(full))
+        if full_real == root_real:
+            return None
+        if os.path.commonpath([root_real, full_real]) != root_real:
+            return None
+    except (OSError, ValueError):
+        return None
+    return full
+
+
+def _manifest_files_error(dest, files):
+    """清单 files 每项的结构校验 -> 错误串（"" 表示通过）。
+
+    坏 MANIFEST 应给可读失败而不是 traceback，也不能靠畸形条目让 --verify 跳过检查。
+    """
+    if not isinstance(files, list):
+        return "files 不是数组"
+    seen = set()
+    for i, row in enumerate(files):
+        where = "files[%d]" % i
+        if not isinstance(row, dict):
+            return "%s 不是对象（%r）" % (where, str(row)[:40])
+        dst_rel = row.get("dst")
+        if not isinstance(dst_rel, str) or not dst_rel.strip():
+            return "%s 缺 dst（必须是非空相对路径字符串）" % where
+        norm = dst_rel.replace("\\", "/")
+        if _manifest_file_path(dest, dst_rel) is None:
+            return ("%s 的 dst=%r 不是快照内的安全相对路径（禁止绝对路径、..、./空段、MANIFEST 自身或越界链接）"
+                    % (where, dst_rel))
+        if norm in seen:
+            return "%s 的 dst=%r 重复登记" % (where, dst_rel)
+        seen.add(norm)
+        sha = row.get("sha256")
+        if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+            return "%s 的 sha256=%r 不是 64 位十六进制字符串" % (where, sha)
+        nbytes = row.get("bytes")
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+            return "%s 的 bytes=%r 不是非负整数" % (where, nbytes)
+    return ""
+
+
 def _stale_reason(manifest, work, out_dir):
     """快照与当前交付是否对得上：对不上返回原因串，对得上返回 ""。
 
@@ -430,10 +610,23 @@ def cmd_verify(a):
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
         print("[verify] %s 不是合法清单（JSON 坏了或结构不对）" % path)
         return 2
+    schema_raw = manifest.get("schema")
+    if isinstance(schema_raw, bool) or not isinstance(schema_raw, int) or schema_raw not in (1, SCHEMA):
+        print("[verify] %s 的 schema=%r 不认识（只认 1 或 %d）：清单结构被改过或版本过新，不判通过"
+              % (path, schema_raw, SCHEMA))
+        return 2
+    files_err = _manifest_files_error(dest, manifest["files"])
+    if files_err:
+        print("[verify] %s 的清单结构不合法：%s；不判通过（损坏/篡改的 MANIFEST 不会被当成通过）"
+              % (path, files_err))
+        return 2
     diffs = []
     for row in manifest["files"]:
         dst_rel = str(row.get("dst") or "")
-        full = os.path.join(dest, dst_rel.replace("/", os.sep))
+        full = _manifest_file_path(dest, dst_rel)
+        if full is None:
+            diffs.append("%s：dst 不安全或越界" % dst_rel)
+            continue
         if not os.path.isfile(full):
             diffs.append("%s：文件不见了" % dst_rel)
             continue

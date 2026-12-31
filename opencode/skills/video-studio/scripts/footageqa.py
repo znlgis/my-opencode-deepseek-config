@@ -260,6 +260,9 @@ def _declared_band(src, key):
     return None
 
 
+_CLEAN_INVALID = object()      # clean 声明类型非法（不是 bool）的哨兵：调用方必须判 fail
+
+
 def _clean_claim(src, key):
     """取 sources[].clean 的布尔声明：True/False，或 None（没声明）。
 
@@ -269,14 +272,22 @@ def _clean_claim(src, key):
     clean 让"我核实过它干净"成为一种可被审计的声明，而不是沉默。
 
     声明与区间同时出现 = 契约自相矛盾（既说干净又给出残留区间），交给调用方判 fail。
+
+    只认真正的布尔值：字符串 "false" / 数字 / 列表在 Python 里都是真值，却显然不是
+    "已核实干净"的声明——按 bool(v) 强转会把它们静默当成 clean=true 判 pass。
+    非法类型返回 _CLEAN_INVALID，调用方记坏声明 fail（schema 的 clean 也要求 object + bool）。
     """
     clean = (src or {}).get("clean")
-    if not isinstance(clean, dict):
+    if clean is None:
         return None
+    if not isinstance(clean, dict):
+        return _CLEAN_INVALID
     v = clean.get(key)
     if v is None:
         return None
-    return bool(v)
+    if isinstance(v, bool):
+        return v
+    return _CLEAN_INVALID
 
 
 def _clean_why(src):
@@ -385,6 +396,9 @@ def f2_subtitle_bleed(foot, work, out, tl, edl, ctx):
         last_box = box
         band = _declared_band(s, "burned_subs")
         claim = _clean_claim(s, "burned_subs")
+        if claim is _CLEAN_INVALID:
+            bad_decl.append(sid)        # clean.burned_subs 不是布尔：坏的声明不能当没声明
+            continue
         if claim is not None and band:
             # 既说"干净"又给出残留区间：契约自相矛盾，不能挑一个信
             contradict.append(sid)
@@ -513,6 +527,9 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
         last_box = box
         band = _declared_band(s, "watermark")
         claim = _clean_claim(s, "watermark")
+        if claim is _CLEAN_INVALID:
+            bad_decl.append(sid)        # clean.watermark 不是布尔：坏的声明不能当没声明
+            continue
         if claim is not None and band:
             contradict.append(sid)      # 既说干净又给出水印框：契约自相矛盾
             continue
@@ -555,8 +572,8 @@ def f3_watermark(foot, work, out, tl, edl, ctx):
     # 之后会被 skipped 掩盖，坏声明悄悄放行。
     if bad_decl:
         return dict(gate="F3", status="fail",
-                    detail="这些源的 watermark 声明无法用于几何判定：%s"
-                           "（需要 {x,y,w,h} 且 w,h>0，或 [x,y]）"
+                    detail="这些源的 watermark/clean 声明无法用于几何判定：%s"
+                           "（watermark 需 {x,y,w,h} 且 w,h>0；clean.watermark 需 true/false + why）"
                            % "、".join(bad_decl[:4]),
                     values={"bad_declaration": bad_decl, "visible_box": last_box})
     if contradict:
@@ -981,9 +998,386 @@ def f9_subtitle_fit(foot, work, out, tl, edl, ctx):
                         "max_lines_by_style": dict(footageedit.MAX_LINES_BY_STYLE)})
 
 
+# advisory 门禁（先只提示，不阻断交付、--strict-qa 也不升级）：
+# F11 接缝静音是新判据（目标域来自口播快剪），需要真实片单标定后再决定是否升硬判据。
+ADVISORY_GATES = ("F11",)
+
+# ---------------------------------------------------------------- F10
+# 素材哈希台账 + EDL 不变量（F10；herk validate-footage / validate-plan 口径）
+LEDGER_FILE = "source-ledger.json"
+OVERLAP_TOL_S = 0.05
+
+
+def _load_ledger(path):
+    try:
+        d = json.loads(Path(str(path)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict) or not isinstance(d.get("sources"), dict):
+        return {}
+    return d
+
+
+def f10_footage_ledger(foot, work, out, tl, edl, ctx):
+    """素材台账 + EDL 不变量。
+
+    查四件事：
+      1) 哈希台账：每个被 EDL 用到的源文件存在，sha256 记进 work/source-ledger.json；
+         size/mtime 没变复用旧哈希，变了重算。哈希与台账基线不一致 = fail（源文件被换）。
+         基线以**首次入账**为准：出现不一致后重跑 qa 仍继续报（不让重跑悄悄洗掉事故）；
+         确认是预期替换后删掉 work/source-ledger.json 重新入账。
+      2) 区间不重叠：非图片源在同一 EDL 里被多次使用时 [at, at+len) 不得重叠（>0.05s）。
+         图片静帧复用是合法用法（一张图一路用），不参与；确实要复用同一段视频画面时，
+         在 edl.json 顶层显式写 "reuse_allow": {"why": "..."} 降级为提示（不静默放过）。
+      3) 词级 EDL 不变量（有词级时间戳时）：footageedit.edl_word_invariants；没有词级时间戳
+         只记进 values（"没查"不等于通过，也不当成 fail）。
+      4) 粗剪一致性：EDL 套用过 roughcut 时，work/roughcut.json 必须仍存在且 confirmed、
+         candidate_sig 与 edl.roughcut.sig 一致、每个 shot.at 与 timemap 重算值一致（<=20ms）。
+    缺 EDL 记 skipped；门禁自己崩了由 run_all 兜底成 fail。"""
+    shots = (edl or {}).get("shots") or []
+    if not shots:
+        return dict(gate="F10", status="skipped",
+                    detail="没有 EDL，素材台账与区间不变量无从核对", values={})
+    work = Path(work)
+    srcs = footagekit.source_map(foot)
+    srcs_info = {}
+    sp = work / "sources.json"
+    if sp.exists():
+        try:
+            srcs_info = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            srcs_info = {}
+    violations, notes = [], []
+    values = {}
+    used = sorted({str(s.get("source") or "") for s in shots})
+    old_srcs = _load_ledger(work / LEDGER_FILE).get("sources") or {}
+    new_srcs = {}
+    hashed_n = reused_n = 0
+    for sid in used:
+        src = srcs.get(sid)
+        if not src:
+            violations.append("source=%s 不在 footage.json 的 sources 里" % sid)
+            continue
+        path = footagekit.source_path(foot, src)
+        rec = srcs_info.get(sid) or {}
+        is_image = bool(rec.get("is_image")) or path.suffix.lower() in footagekit.IMAGE_EXT
+        entry = {"path": str(path), "is_image": is_image}
+        old_e = old_srcs.get(sid) or {}
+        if not path.is_file():
+            violations.append("源文件不存在，无法入哈希台账：%s（%s）" % (path, sid))
+            new_srcs[sid] = dict(entry, missing=True)
+            continue
+        try:
+            st = path.stat()
+            size, mtime_ns = int(st.st_size), int(st.st_mtime_ns)
+        except OSError as exc:
+            violations.append("源文件 stat 失败（%s）：%s" % (sid, exc))
+            continue
+        entry.update({"size": size, "mtime_ns": mtime_ns})
+        base_sha = old_e.get("sha256")
+        if base_sha and old_e.get("size") == size and old_e.get("mtime_ns") == mtime_ns \
+                and old_e.get("current_sha256"):
+            # 上一轮已抓到变更（基线保留旧 sha）：不重算也能继续判不一致
+            cur = old_e.get("current_sha256")
+            reused_n += 1
+            entry["hashed"] = "reused"
+        elif base_sha and old_e.get("size") == size and old_e.get("mtime_ns") == mtime_ns:
+            cur = base_sha
+            reused_n += 1
+            entry["hashed"] = "reused"
+        else:
+            try:
+                cur = footagekit._file_sha256(path)
+            except OSError as exc:
+                violations.append("源文件哈希失败（%s）：%s" % (sid, exc))
+                continue
+            hashed_n += 1
+            entry["hashed"] = "fresh"
+        if base_sha and cur != base_sha:
+            entry["sha256"] = base_sha
+            entry["current_sha256"] = cur
+            entry["mismatch"] = True
+            violations.append("源文件哈希变了：%s（台账基线 %s -> 当前 %s）。素材被换过？"
+                              "确认是预期替换后删掉 work/%s 重新入账"
+                              % (sid, base_sha[:12], cur[:12], LEDGER_FILE))
+        else:
+            entry["sha256"] = base_sha or cur
+        new_srcs[sid] = entry
+    ledger_path = work / LEDGER_FILE
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(json.dumps(
+            {"schema": 1, "created": footagekit._now(), "sources": new_srcs},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError as exc:
+        violations.append("台账写不进去（%s）：%s" % (ledger_path, exc))
+    values["ledger"] = str(ledger_path)
+    values["sources"] = {sid: {k: e.get(k) for k in ("sha256", "size", "is_image", "mismatch")}
+                         for sid, e in new_srcs.items()}
+    values["hashed"] = hashed_n
+    values["reused"] = reused_n
+
+    # ---- 区间重叠（同一非图片源） ----
+    overlap_allow = (edl or {}).get("reuse_allow")
+    by_src = {}
+    for s in shots:
+        by_src.setdefault(str(s.get("source") or ""), []).append(s)
+    overlaps = []
+    for sid, rows in sorted(by_src.items()):
+        if len(rows) < 2:
+            continue
+        rec = srcs_info.get(sid) or {}
+        src = srcs.get(sid) or {}
+        is_image = bool(rec.get("is_image"))
+        if not is_image and src:
+            try:
+                is_image = footagekit.source_path(foot, src).suffix.lower() in footagekit.IMAGE_EXT
+            except (OSError, SystemExit):
+                is_image = False
+        if is_image:
+            continue
+        ivs = []
+        for s in rows:
+            try:
+                a = float(s["at"])
+                b = a + float(s["len"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            ivs.append((a, b, s))
+        ivs.sort(key=lambda x: (x[0], x[1]))
+        for i in range(len(ivs)):
+            a_i, b_i, s_i = ivs[i]
+            for j in range(i + 1, len(ivs)):
+                a_j, b_j, s_j = ivs[j]
+                if a_j >= b_i - OVERLAP_TOL_S:
+                    break
+                ov = min(b_i, b_j) - max(a_i, a_j)
+                if ov > OVERLAP_TOL_S:
+                    overlaps.append({"source": sid, "a": s_i.get("id"), "b": s_j.get("id"),
+                                     "overlap_s": round(ov, 3),
+                                     "range": [round(max(a_i, a_j), 3), round(min(b_i, b_j), 3)]})
+    if overlaps:
+        msg = "同一素材区间重叠 %d 处（%s）" % (len(overlaps), "；".join(
+            "%s: [%s] 与 [%s] 重叠 %.2fs @%.2fs"
+            % (o["source"], o["a"], o["b"], o["overlap_s"], o["range"][0])
+            for o in overlaps[:4]))
+        if overlap_allow:
+            why = overlap_allow.get("why") if isinstance(overlap_allow, dict) else overlap_allow
+            notes.append(msg + "（edl.reuse_allow 已显式豁免：%s）" % str(why or "未写 why")[:80])
+        else:
+            violations.append(msg + "（同一段视频画面被两个镜头重复用；图片源不参与。"
+                              "确需复用请改取景窗，或在 edl.json 顶层写 reuse_allow 显式豁免）")
+    values["overlaps"] = overlaps
+
+    # ---- 词级不变量 + 粗剪一致性 ----
+    trs = footagekit.load_transcripts(work)
+    rc_path = work / "roughcut.json"
+    rc = footagekit.load_roughcut(rc_path)
+    winv = footageedit.edl_word_invariants(edl, trs, footage=foot, roughcut=rc)
+    values["word_invariants"] = {
+        "checked": bool(winv.get("checked")), "words": winv.get("words", 0),
+        "mapped": winv.get("mapped", 0), "dropped": winv.get("dropped", 0),
+        "cut_words": len(winv.get("cut_words") or []),
+        "violations": list(winv.get("violations") or []),
+        "warnings": list(winv.get("warnings") or []),
+        "cut_word_examples": (winv.get("cut_words") or [])[:5],
+        "detail": winv.get("detail") or winv.get("reason") or "",
+    }
+    if winv.get("checked"):
+        violations.extend(winv.get("violations") or [])
+        notes.extend(winv.get("warnings") or [])
+        cw = winv.get("cut_words") or []
+        if cw:
+            notes.append("切点切词 %d 处（advisory，不判 fail；核听或微调 shot.at）：%s"
+                         % (len(cw), "；".join(
+                             "%s %s 切点 %.2fs 切进词「%s」[%.2f,%.2f]"
+                             % (c["shot"], c["boundary"], c["t"], c["word"],
+                                c["word_a"], c["word_b"])
+                             for c in cw[:3])))
+    rc_edl = (edl or {}).get("roughcut") or {}
+    rc_info = {"edl_used": bool(rc_edl.get("used")), "file": str(rc_path), "present": bool(rc)}
+    if rc_edl.get("used"):
+        if rc is None:
+            violations.append("EDL 套用了粗剪，但读不到 work/roughcut.json（被删/坏 JSON）："
+                              "重跑 --stage edl 或恢复文件")
+        else:
+            if not rc.get("confirmed"):
+                violations.append("EDL 套用了粗剪，但 work/roughcut.json 未确认（confirmed!=true）："
+                                  "先 --stage roughcut --confirm 再重跑 --stage edl")
+            sig_rc = rc.get("candidate_sig") or footagekit.roughcut_confirm_sig(rc)
+            if str(rc_edl.get("sig") or "") != str(sig_rc):
+                violations.append("work/roughcut.json 已变（sig %s != EDL 记录的 %s）："
+                                  "EDL 是旧的，重跑 --stage edl" % (sig_rc, rc_edl.get("sig")))
+            mapped_shots = [s for s in shots if s.get("roughcut")]
+            bad_map = []
+            for s in mapped_shots:
+                orig = s.get("orig_at", s.get("at"))
+                expect = footagekit.roughcut_map_time(rc, s["source"], orig, snap="forward")
+                if expect is None or abs(float(expect) - float(s["at"])) > 0.02:
+                    bad_map.append(s.get("id"))
+            if bad_map:
+                violations.append("EDL 的粗剪映射与 timemap 不一致（%s）：重跑 --stage edl"
+                                  % "、".join(str(x) for x in bad_map[:4]))
+            rc_info.update({"confirmed": bool(rc.get("confirmed")), "sig": sig_rc,
+                            "mapped_shots": len(mapped_shots)})
+    elif rc is not None and rc.get("confirmed"):
+        notes.append("work/roughcut.json 已确认，但本 EDL 未套用（EDL 建在确认之前？需要时重跑 --stage edl）")
+    values["roughcut"] = rc_info
+    if violations:
+        detail = "；".join(str(v) for v in violations[:4])
+        if len(violations) > 4:
+            detail += "；等 %d 项" % (len(violations) - 4)
+        return dict(gate="F10", status="fail", detail=detail,
+                    values=dict(values, violations=violations, notes=notes))
+    mapped_n = len([s for s in shots if s.get("roughcut")])
+    detail = ("%d 源入哈希台账（新算 %d / 复用 %d）；%d 镜无区间重叠；%s；%s"
+              % (len(new_srcs), hashed_n, reused_n, len(shots),
+                 ("词级不变量：" + (winv.get("detail") or "")) if winv.get("checked")
+                 else "词级不变量未执行（无词级时间戳）",
+                 ("粗剪映射已核对（%d 镜）" % mapped_n) if rc_edl.get("used") else "未套用粗剪"))
+    if notes:
+        detail += "；" + "；".join(notes[:3])
+    return dict(gate="F10", status="pass", detail=detail,
+                values=dict(values, violations=[], notes=notes))
+
+
+# ---------------------------------------------------------------- F11
+SEAM_TOL_S = 0.10          # pacing 气口窗口半宽：旁白排轴天然句间 gap 的核对容差
+SEAM_DB_MARGIN = 6.0       # 语音阈值 = 底噪 + 6 dB（joincheck 口径，与粗剪一致）
+SEAM_LOOKBACK_S = 1.2      # 接缝前后各看多少秒找语音边界
+
+
+def _seam_targets(kind, pacing_gap=None):
+    """接缝静音目标 -> (benchmark_target, effective_target)。
+
+    句内：固定 0.05–0.15s（joincheck 口径，roughcut 句中气口默认 0.11s 落在这里）。
+    句间：benchmark 0.17–0.30s；若旁白排轴本身的 pacing_gap = lead + tail 大于 benchmark 上限，
+    则把 [pacing_gap-0.10, pacing_gap+0.10] 并入 effective（否则按默认 lead=0.35/tail=0.55 排轴的
+    每一条素材线成片都会被 advisory 判超差；benchmark 区间始终保留在 values 里可审计）。"""
+    if kind == "within":
+        t = footagekit.ROUGHCUT_SEAM_INNER
+        return (t[0], t[1]), (t[0], t[1])
+    bench = footagekit.ROUGHCUT_SEAM_SENTENCE
+    eff = (bench[0], bench[1])
+    if pacing_gap is not None:
+        hi = float(pacing_gap) + SEAM_TOL_S
+        if hi > bench[1]:
+            eff = (min(bench[0], max(0.0, float(pacing_gap) - SEAM_TOL_S)), max(bench[1], hi))
+    return (bench[0], bench[1]), eff
+
+
+def f11_seam_silence(foot, work, out, tl, edl, ctx):
+    """接缝静音（F11，advisory）：成片相邻镜头接缝处的静音时长对照 joincheck 目标区间。
+
+    口径：16 kHz 单声道、10 ms 帧、阈值 = 底噪（第 8 百分位）+ 6 dB；每个接缝（相邻旁白句的
+    shot_start）处前后各回看 1.2s：前一段语音结束 -> 后一段语音开始 = 接缝静音。
+    句间目标 0.17–0.30s（pacing 气口超出 benchmark 时按 pacing±0.10s 核对）；句内 0.05–0.15s。
+    先以 advisory 落地（F11 在 ADVISORY_GATES 里）：超区间记 fail 但**不阻断交付**、--strict-qa
+    也不升级；原因是成片接缝由旁白 pacing 与混音底噪共同决定，新判据需要真实片单标定后再决定
+    是否升硬判据。缺成片/太少接缝/音轨太短/找不到语音边界 -> skipped 并写明原因。"""
+    if not out or not Path(str(out)).is_file():
+        return dict(gate="F11", status="skipped", detail="成片不存在，量不了接缝静音", values={})
+    lines = [r for r in (tl or {}).get("lines") or [] if isinstance(r, dict)]
+    if len(lines) < 2:
+        return dict(gate="F11", status="skipped", detail="少于两句/两镜，没有接缝可量", values={})
+    try:
+        proc = subprocess.run([filmkit.FFMPEG, "-v", "error", "-i", str(out), "-vn",
+                               "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                              capture_output=True)
+    except OSError as exc:
+        return dict(gate="F11", status="skipped",
+                    detail="ffmpeg 调不起来，接缝静音未测：%s" % exc, values={})
+    if proc.returncode != 0:
+        tail = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return dict(gate="F11", status="fail",
+                    detail="音轨解码失败（ffmpeg rc=%d）：%s（advisory）"
+                           % (proc.returncode, (tail[-1] if tail else "无 stderr")[:160]),
+                    values={"ffmpeg_rc": proc.returncode})
+    import numpy as np
+    a = np.frombuffer(proc.stdout, dtype=np.float32)
+    sr, hop = 16000, 0.01
+    if a.size < sr:
+        return dict(gate="F11", status="skipped",
+                    detail="音轨短于 1 秒（%.2fs），量不出接缝静音" % (a.size / float(sr)), values={})
+    db = footagekit.frame_db(a, sr=sr, hop=hop)
+    p = footagekit.roughcut_params()
+    nf = footagekit.frame_noise_floor(db, p["noise_pct"])
+    thr = max(nf + SEAM_DB_MARGIN, p["speech_floor_db"])
+    measured, unmeasured = [], []
+    for idx, r in enumerate(lines[1:], 1):
+        try:
+            t = float(r.get("shot_start"))
+        except (TypeError, ValueError):
+            continue
+        prev = lines[idx - 1]
+        # 句内接缝：切口落在某一句旁白的 voice 区间内部（start..end）→ 目标 0.05–0.15
+        inside = False
+        for x in lines:
+            try:
+                xs, xe = float(x.get("start")), float(x.get("end"))
+            except (TypeError, ValueError):
+                continue
+            if xs + 0.02 < t < xe - 0.02:
+                inside = True
+                break
+        kind = "within" if inside else "sentence"
+        pacing_gap = None
+        if kind == "sentence":
+            try:
+                pacing_gap = round(float(r.get("start")) - float(prev.get("end")), 3)
+            except (TypeError, ValueError):
+                pacing_gap = None
+        bench, eff = _seam_targets(kind, pacing_gap)
+        g = footagekit.measure_seam_gap(db, hop, t, threshold_db=thr,
+                                        lookback=SEAM_LOOKBACK_S, lookahead=SEAM_LOOKBACK_S)
+        if g is None:
+            unmeasured.append({"i": idx, "t": round(t, 3), "kind": kind})
+            continue
+        seam = float(g["seam_s"])
+        ok = (eff[0] - 0.005) <= seam <= (eff[1] + 0.005)
+        measured.append({"i": idx, "t": round(t, 3), "kind": kind, "seam_s": seam,
+                         "benchmark_target": [bench[0], bench[1]],
+                         "pacing_gap": pacing_gap,
+                         "effective_target": [round(eff[0], 3), round(eff[1], 3)],
+                         "ok": ok})
+    if not measured:
+        return dict(gate="F11", status="skipped",
+                    detail="%d 个接缝附近找不到语音/静音边界（接缝前/后 %.1fs 内无明显语音过阈），"
+                           "接缝静音未测（可能是纯配乐/纯静音片段）" % (len(lines) - 1, SEAM_LOOKBACK_S),
+                    values={"unmeasured": unmeasured, "threshold_db": round(thr, 2)})
+    bad = [m for m in measured if not m["ok"]]
+    pacing = {"lead": (tl or {}).get("lead"), "tail": (tl or {}).get("tail")}
+    values = {"measured": len(measured), "out_of_target": len(bad), "seams": measured,
+              "unmeasured": unmeasured, "advisory": True,
+              "targets": {"sentence": list(footagekit.ROUGHCUT_SEAM_SENTENCE),
+                          "within": list(footagekit.ROUGHCUT_SEAM_INNER)},
+              "noise_floor_db": round(nf, 2), "threshold_db": round(thr, 2),
+              "pacing": pacing}
+    bs, bi = footagekit.ROUGHCUT_SEAM_SENTENCE
+    wi, wj = footagekit.ROUGHCUT_SEAM_INNER
+    if not bad:
+        return dict(gate="F11", status="pass",
+                    detail="%d/%d 个接缝静音在目标内（句间 %.2f–%.2fs / 句内 %.2f–%.2fs；"
+                           "实测 %.2f–%.2fs；未测 %d）"
+                           % (len(measured), len(lines) - 1, bs, bi, wi, wj,
+                              min(m["seam_s"] for m in measured),
+                              max(m["seam_s"] for m in measured), len(unmeasured)),
+                    values=values)
+    examples = "；".join("#%d %.2fs（%s，目标 %.2f–%.2fs）"
+                          % (m["i"], m["seam_s"], "句间" if m["kind"] == "sentence" else "句内",
+                             m["effective_target"][0], m["effective_target"][1]) for m in bad[:4])
+    return dict(gate="F11", status="fail",
+                detail="%d/%d 个接缝静音超出目标（句间 [%.2f,%.2f]s / 句内 [%.2f,%.2f]s）：%s%s。"
+                       "advisory：不阻断交付（按 pacing 排轴的成片句间天然≈lead+tail=%.2fs；"
+                       "要收敛到快剪目标域就调小 pacing.lead/tail 或套用 roughcut）"
+                       % (len(bad), len(measured), bs, bi, wi, wj, examples,
+                          "；等 %d 处" % (len(bad) - 4) if len(bad) > 4 else "",
+                          float(pacing["lead"] or 0.0) + float(pacing["tail"] or 0.0)),
+                values=values)
+
 GATES = [f1_edl, f2_subtitle_bleed, f3_watermark, f4_av_equal,
          f5_provenance, f6_voice_dominance, f7_signoff, f8_source_variety,
-         f9_subtitle_fit]
+         f9_subtitle_fit, f10_footage_ledger, f11_seam_silence]
 
 
 # ---------------------------------------------------------------- 联系表（F7 证据）
@@ -1075,13 +1469,25 @@ def write_report(out, results, extra, ctx):
     md.append("| 门禁 | 结论 | 实测值 |")
     md.append("|---|---|---|")
     for r in results:
-        md.append("| %s | **%s** | %s |" % (r["gate"], r["status"], r["detail"]))
+        adv = "（advisory）" if r.get("gate") in ADVISORY_GATES else ""
+        md.append("| %s | **%s**%s | %s |" % (r["gate"], r["status"], adv, r["detail"]))
     md.append("")
     n_pass = sum(1 for r in results if r["status"] == "pass")
     n_fail = sum(1 for r in results if r["status"] == "fail")
     n_skip = sum(1 for r in results if r["status"] == "skipped")
     md.append("**PASS %d / FAIL %d / SKIPPED %d**（skipped 不等于通过）"
               % (n_pass, n_fail, n_skip))
+    adv_rows = [r for r in results if r.get("gate") in ADVISORY_GATES]
+    if adv_rows:
+        adv_bad = [r for r in adv_rows if r["status"] == "fail"]
+        md.append("")
+        if adv_bad:
+            md.append("**有条件通过**：advisory 门禁 fail %d 项（%s）——不阻断交付、--strict-qa 也不升级；"
+                      "但必须在上表/交付说明里保留这条告警（新判据先在真实片单标定）"
+                      % (len(adv_bad), "、".join(str(r["gate"]) for r in adv_bad)))
+        else:
+            md.append("advisory 门禁：%s 在目标内（不阻断交付）"
+                      % "、".join("%s=%s" % (r["gate"], r["status"]) for r in adv_rows))
     md.append("")
     deep = (ctx or {}).get("deep")
     if isinstance(deep, dict):
@@ -1133,7 +1539,7 @@ def write_report(out, results, extra, ctx):
 
 
 def run_all(foot, work, out, tl, edl, strict=False, deep=None):
-    """跑 F1..F9 + 通用质检，写 work/footage-gates.json 与 out/QC-REPORT-footage.md。
+    """跑 F1..F11 + 通用质检，写 work/footage-gates.json 与 out/QC-REPORT-footage.md。
 
     deep：帧级深检（qa_frames 的 {ok, summary, errors, report}）。以前 st_qa 是先
     run_all 落盘、再把 deep 塞进 stderr 的返回值里 —— gates 与报告里永远没有它，
@@ -1170,7 +1576,8 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
             r = dict(gate=gate_id, status="fail",
                      detail="门禁执行异常：%s" % e, values={})
         results.append(r)
-        log("  [%s] %-8s %s" % (r["gate"], r["status"], r["detail"]))
+        adv = " (advisory)" if r["gate"] in ADVISORY_GATES else ""
+        log("  [%s] %-8s%s %s" % (r["gate"], r["status"], adv, r["detail"]))
     extra = {}
     try:
         q = filmkit.qa_report(str(out), expected_subtitles=None,
@@ -1186,13 +1593,20 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
     payload = {"schema": 1, "run_id": run_id, "out": str(out), "fingerprint": fp,
                "gates": results, "general": extra, "contact_sheet": sheet,
                # deep 一定要进机器可读的 gates：只打 stderr 的结论无法被交付审计引用。
-               "deep": deep}
+               "deep": deep, "advisory_gates": list(ADVISORY_GATES)}
     (work / "footage-gates.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     rep = write_report(out, results, extra, ctx)
     n_fail = sum(1 for r in results if r["status"] == "fail")
     n_skip = sum(1 for r in results if r["status"] == "skipped")
-    log("  QC 报告 -> %s（FAIL %d / SKIPPED %d）" % (rep, n_fail, n_skip))
+    # advisory 门禁（F11）的 fail/skipped 计入报告数字，但**不阻断交付、--strict-qa 也不升级**
+    # （与零素材线 gates.ADVISORY_GATES 的 G16 同口径；新判据未标定前只报警不改退出码）。
+    blocking = [r for r in results if r.get("gate") not in ADVISORY_GATES]
+    n_fail_b = sum(1 for r in blocking if r["status"] == "fail")
+    n_skip_b = sum(1 for r in blocking if r["status"] == "skipped")
+    n_adv_fail = n_fail - n_fail_b
+    log("  QC 报告 -> %s（FAIL %d / SKIPPED %d%s）"
+        % (rep, n_fail, n_skip, ("；其中 advisory fail %d（不阻断）" % n_adv_fail) if n_adv_fail else ""))
     # 深检的 ok=False 也要进 strict：深检"跑了但有 error"和"没跑"是两件事，
     # 以前只把结论打到 stderr，--strict-qa 对深检完全不设防（闪烁/空窗能随成片交付）。
     deep_bad = isinstance(deep, dict) and not deep.get("ok", True)
@@ -1200,12 +1614,12 @@ def run_all(foot, work, out, tl, edl, strict=False, deep=None):
     # 以前只抄进报告，--strict-qa 完全不看它们，坏成片照样返回 0。qa_report 自身抛错同理。
     general_errors = [str(x) for x in (extra.get("errors") or [])]
     qa_report_error = str(extra.get("qa_report_error") or "").strip()
-    if strict and (n_fail or n_skip or deep_bad or general_errors or qa_report_error):
+    if strict and (n_fail_b or n_skip_b or deep_bad or general_errors or qa_report_error):
         parts = []
-        if n_fail:
-            parts.append("fail %d 项" % n_fail)
-        if n_skip:
-            parts.append("skipped %d 项" % n_skip)
+        if n_fail_b:
+            parts.append("fail %d 项" % n_fail_b)
+        if n_skip_b:
+            parts.append("skipped %d 项" % n_skip_b)
         if deep_bad:
             parts.append("帧级深检未通过（%s）"
                          % (deep.get("error") or deep.get("summary") or "ok=False")[:120])

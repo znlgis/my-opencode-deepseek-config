@@ -381,8 +381,10 @@ def derive_stats(line, limit=3):
     if not hit:
         return []
     notes = _item_texts(line)[:limit - 1]
+    # 不把 sub 当 label：底部字幕会再画一遍 sub，数字卡中间再写同一句就是同屏重复。
+    # 未显式提供 stats.label 时留空，由绘制侧按空 label 跳过说明行。
     got.append({"value": hit["raw"], "unit": hit["unit"],
-                "label": str(line.get("sub") or line.get("big") or ""),
+                "label": "",
                 "note": notes[0] if notes else ""})
     for _i, t in enumerate(notes[1:]):
         got.append({"value": "", "unit": "", "label": t, "note": ""})

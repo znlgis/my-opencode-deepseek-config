@@ -20,6 +20,23 @@
 > **素材不必提前准备好**：sources[] 可以直接写 url，--stage fetch 负责下载；
 > 也可以写本地 path（推荐用于回归与离线复现）。
 
+### 0.1 参考片逆向（用户拿来一条参考片时，先拆片再走本线）
+
+如果用户给的是"照这条片子的节奏/镜头做"的**参考片**，不要直接把它当素材源剪——先跑参考片拆解：
+
+    python <SKILL_DIR>/scripts/refbreak.py --video ref.mp4 --work work
+    # -> work/ref/REFERENCE.md（L0 卡片 -> L1 概览 -> L2 时间线 -> L3 逐镜）+ timeline.json + shots.json
+
+- 先读 L0 卡片与 L1 概览：实测取证（切点/每镜时长/动幅/亮度/饱和/平坦块/边缘/噪声/重复帧更新率/相位相关）
+  不带 `~`；制作方式（代码渲染/录屏/实拍/静图推拉/静态停留/AI/混合）与复刻路线、`user_assets` 全部带 `~ 推断`。
+- 若 `~` 路线是实拍/静图/录屏（R3/R4/R5）：按 L1 的 `user_assets` 让用户提供授权素材（写 `license_note`），
+  再把 L2 的每镜时长/切点当节奏输入填 `lines[].shot.at` 或剪辑表；`timeline.json` 的 `shots[].start/end/dur`
+  可直接消费（目前不自动接入，需手动/脚本对照）。
+- 若 `~` 路线是代码渲染/静态停留（R1/R2）：改走零素材线 `render.py`（见 `references/reference-remake.md`）。
+- `intake.py --ref ref.mp4`（或题材里写视频路径）会在问诊/定稿输出里先给 refbreak 命令；8 题答案与外观 brief
+  不受影响。详见 [reference-remake.md](reference-remake.md)。
+- 提醒：`~` 推断必须人工看 `work/ref/frames/` 复核；"时长/布局相似"不等于复刻成功，不承诺复刻质量。
+
 > **这条线由问诊第 2 题决定**：`intake.py` 的 `mode` 若解析成 `footage`（用户自己选了素材剪辑，
 > 或选了 `auto` 且题材是真实影像），`--finalize` 会直接给出 `footage.py` 的下一步命令，
 > 并提醒**提案层不适用**。走到这里说明产线已经定过了，别再回头跑 `propose.py` 给素材线定外观。
@@ -87,7 +104,7 @@
    --stage probe 会打印建议值，直接粘进 sources[]。
 4. **license_note 与 credit.text 是交付条件**（F5），缺了直接 fail。
 
-## 2. 十二个 stage（`--stage all` 只跑出片必需的 7 个：**fetch**→probe→tts→edl→cut→mix→assemble→qa——`fetch` 只在有源还没落地时才真跑，素材都在本地时自动跳过。**fetch 排在最前是硬依赖**：probe 要量本地文件，纯 `url` 素材没落地时 probe 会把全部源判成缺失并中止，于是"网上下载素材"的首跑连 fetch 都轮不到。transcribe / locate 是**定位镜头的准备阶段**，accept / explain 是**人工闸与诊断**，都必须单跑）
+## 2. 十三个 stage（`--stage all` 只跑出片必需的 7 个：**fetch**→probe→tts→edl→cut→mix→assemble→qa——`fetch` 只在有源还没落地时才真跑，素材都在本地时自动跳过。**fetch 排在最前是硬依赖**：probe 要量本地文件，纯 `url` 素材没落地时 probe 会把全部源判成缺失并中止，于是"网上下载素材"的首跑连 fetch 都轮不到。transcribe / roughcut / locate 是**准备阶段**（定位镜头、口播粗剪），accept / explain 是**人工闸与诊断**，都必须单跑，`--stage all` 不跑它们；已确认的 `work/roughcut.json` 仍会被 edl 自动消费）
 
 `--stage` 接受三种写法：`all`、单个名字、或逗号分隔的多个名前缀（`--stage cut,mix,assemble`，
 按依赖顺序归一，不按书写顺序）。改了一镜素材时用 `--stage cut,mix,assemble,qa`，
@@ -101,14 +118,15 @@ python <SKILL_DIR>/scripts/footage.py --footage footage.json --work work --out o
 |---|---|---|
 | probe | 素材体检（时长/分辨率/有无音轨），给治理建议与声明值 | work/sources.json |
 | fetch | 下载/落地素材（直链走 urllib，页面走 yt-dlp；sections 只下时间窗）；**带素材缓存**（见 2.2） | sources[].path / dl/ |
-| transcribe | faster-whisper 转写（喂 float32 PCM，绕开 PyAV 版本坑） | work/transcripts/*.json |
-| locate | 关键词定位镜头（**中文关键词不要走 shell 参数**） | work/locate.json |
+| transcribe | faster-whisper 转写（喂 float32 PCM，绕开 PyAV 版本坑）；`--asr-words` 保留词级时间戳 | work/transcripts/*.json |
+| roughcut | 口播粗剪候选：停顿/口癖/重拍/假起句（只列不删；`--list` / `--confirm` / `--audition`） | work/roughcut.json、work/roughcut_audition/ |
+| locate | 关键词定位镜头（**中文关键词不要走 shell 参数**）；`--by-scene` 输出 scdet 镜头索引 | work/locate.json、work/scenes.json |
 | tts | 逐句旁白 + 实测时长（复用 filmkit.tts_batch） | work/tts/、work/tts.json |
 | edl | 时间轴 + EDL（越界镜头在这里拦住） | work/timeline.json、work/edl.json |
 | cut | 按 EDL 切镜（统一画幅 + 抽原声当环境层） | work/segs/ |
 | mix | 三总线混音（旁白 1.0 / 原声 0.12 / 配乐 0.10） | work/mix.wav |
 | assemble | 拼接 + ASS 字幕 + 两遍 loudnorm | 成片 |
-| qa | F1..F9 门禁 + 通用质检（含帧级深检，`--no-deep` 可关） | out/QC-REPORT-footage.md |
+| qa | F1..F11 门禁 + 通用质检（含帧级深检，`--no-deep` 可关；F11 为 advisory） | out/QC-REPORT-footage.md、work/footage-gates.json、work/source-ledger.json |
 | accept | 算指纹写 `footage-signoff.json`（`--by` / `--note` / `--reject`） | work/footage-signoff.json |
 | explain | 只报哪些阶段过时、为什么、该跑什么（不跑任何阶段） | 无 |
 
@@ -154,7 +172,7 @@ minimum      = min(recommended, max(3, ceil(分钟数 × 2)))  # 硬下限：2 �
 
 **为什么要两条线**：只留推荐线会把正常片拦死；只留下限线，就会放过"2 张图撑 6 分钟"。
 
-**F8 三档语义**（`footageqa.f8_source_variety`，与 F1–F9 一起注册在 `GATES` 里）：
+**F8 三档语义**（`footageqa.f8_source_variety`，与 F1–F11 一起注册在 `GATES` 里）：
 
 | 判据 | 状态 | 说明 |
 |---|---|---|
@@ -211,6 +229,51 @@ python footage.py --footage footage.json --stage locate --keywords "土城,茅�
    给同义词，或用 --n 多看几条，别只看第一条。
 3. **先用 at 落点，再看 1–2 秒偏移**。电影的镜头切换很密，差 1 秒就换了画面；
    cut 出来的片段先抽帧看一眼，不对就调 at（改一句重跑只要几秒）。
+
+### 3.0 镜头边界索引（`--by-scene`，零新依赖）
+
+关键词定位回答"哪句转写命中"，`--by-scene` 回答"这句话/这个画面落在第几镜"：
+
+```bash
+python footage.py --footage footage.json --stage locate --by-scene                    # 全部源出镜头表
+python footage.py --footage footage.json --stage locate --by-scene --keywords 蓝色    # 只列命中镜头，并写带 [镜N] 的 locate.json
+python footage.py --footage footage.json --stage locate --keywords 茅台               # 默认关键词定位（若 work/scenes.json 已存在会顺带标 [镜N]）
+```
+
+- 实现：`footagekit.detect_scenes()`（ffmpeg `scdet`，默认 threshold=10、最短 1.0s；老 ffmpeg 无 scdet 回退 `select(scene)+showinfo`）。
+- 缓存：按 `(解析路径, size, mtime_ns, threshold, min_duration)` 走 `cache_key("scenes", …)` 存 `<work>/.cache/footage/`（与下载/检索缓存同一套 TTL 与开关）。
+- 产物 `work/scenes.json`：每源 `scenes=[{i,a,b,dur,text,segs,hits}]`（有转写就按镜头对齐文本，没有就只有镜头表）；图片源跳过；`--by-scene` 不改默认关键词定位输出。
+
+### 3.2 口播粗剪决策层（`roughcut`，候选只列不删）
+
+口播/录屏素材里的长停顿、口癖、重拍常占 10%–30% 时长。`--stage roughcut` 扫转写 + 源音频能量，产出**候选** `work/roughcut.json`，不会自动改片：
+
+```bash
+python footage.py --footage footage.json --stage transcribe --asr-words   # 词级时间戳可选：口癖切点用词尾、可压句中停顿、可查切点切词
+python footage.py --footage footage.json --stage roughcut --list          # 只列候选，不写盘
+python footage.py --footage footage.json --stage roughcut --audition      # 另导出每个接缝试听 wav + 切点联系表 -> work/roughcut_audition/
+python footage.py --footage footage.json --stage roughcut --confirm       # 确认候选：写 confirmed=true，edl 才会按 timemap 映射 shot.at
+python footage.py --footage footage.json --stage edl                      # shot.at 仍写**原片秒数**，自动映射到粗剪后保留时间轴
+```
+
+| 候选类型 `reason` | 规则（保守） | 置信度 |
+|---|---|---|
+| `pause` 停顿 | 句间停顿 > 0.45s 压到**气口 0.18s**（`pad_in 0.08 + pad_out 0.10` ∈ 0.17–0.30）；句中停顿 > 0.30s 压到 **0.11s**（`0.05 + 0.06` ∈ 0.05–0.15）；从句中压停顿需要词级时间戳，否则整句转写受保护 | high / medium |
+| `lead_silence` / `tail_silence` | 片头留 0.15s 引子、片尾留 0.20s 收尾，多出的静音裁掉（至少 0.10s 才动） | high |
+| `filler` 口癖 | 中文表只认**独立成句**（嗯/啊/呃/额/那个/这个/然后/就是/所以说/怎么说呢…）或**句首**：叹词类可直接删前缀；"那个/这个/然后/就是/就是说"类**必须紧跟标点/空白**（防"那个人"被删）；剩余正文 ≥2 字；句中一律不删；`--filler-lang en` 有英文小表，`none` 关闭 | high（叠词/整句叹词）/ medium |
+| `retake` / `false_start` 重拍/假起句 | 相邻句归一化后完全相同、前缀重拍、或字 bigram Jaccard ≥0.34（紧邻 ≤0.85s；长间隔 ≤2.5s 判假起句）；**删前留后**，且后句内容须 ≥ 前句 80%；后句更短（可能被放弃的重起）只进 `review` 不自动删 | high / medium；低置信只进 `review` |
+| `stutter` 结巴 | 仅词级时间戳：相邻同词间隔 ≤0.5s 删前一个（连续 3 个删前 2 个） | high |
+
+**四条纪律**：
+
+1. **只产候选**：`work/roughcut.json` 含 `schema / params / keeps / removes / review / timemap / reasons / confidence / sources / stats / caps / cut_warnings / confirmed / candidate_sig`。默认 `confirmed=false`；只有 `--confirm`（或人工确认）后 `confirmed=true`，`edl` 才消费；候选一变 `candidate_sig` 变，旧确认失效、F10 会抓到 EDL 映射过期。
+2. **硬上限**：单源删除时长占比 **>35%** 或删除区间 **>400 段** 直接失败（`RoughcutCapError`，提示先 `--list` 看候选再调 `--max-remove-ratio` / `--max-cuts` / `--filler-lang none`）；超限绝不写 `confirmed=true`。
+3. **接缝 0.05–0.30s**：`roughcut_params()` 校验句间气口合计 ∈ [0.17, 0.30]、句中 ∈ [0.05, 0.15]；整段删除（口癖/重拍）会把两侧停顿一并收进删除区间并给相邻保留语音留气口。自然间隔本身 <0.05s 时在 `cut_warnings` 里点名。
+4. **保护词**：删除区间统一从受保护语音里扣掉——有词级时间戳按词区间，否则按整句区间；口癖/重拍只删明确标记的那段，其余语音一律不碰。
+
+**EDL 怎么消费**：`--stage edl` 自动读取**已确认**的 `work/roughcut.json`（`--ignore-roughcut` 可显式不用；未确认/坏文件只提示不套用）。`lines[].shot.at` 仍写**原片秒数**，`make_edl` 经 `roughcut_map_time()` 映射到粗剪后的保留时间轴；`len`（或省略时的 `shot_len`）仍在粗剪后域；`orig_at`、`edl.roughcut.sig/sources[].kept` 写进 `work/edl.json`，越界按**粗剪后保留时长**判。`--audition` 的产物：`work/roughcut_audition/seam_XXX_<源>_<原片秒>.wav`（接缝前后各 0.7s 拼起来试听）+ 切点帧 `*.png` + `sheet.png` + `manifest.json`（最多 40 个接缝，截断写进 manifest）。
+
+切点丢词单独的 advisory 助手（词级时间戳由 `python footage.py --stage transcribe --asr-words` 产出）：`python qaasr.py --cut-word-loss --edl work/edl.json --transcripts work/transcripts --out work/cut-word-loss.json`（给了 `--roughcut work/roughcut.json` 则按 `keeps` 的原片坐标核对）；没有词级时间戳只记"未执行"；默认 exit 0，`--strict` 下切点切词才 exit 1；"未进保留区间"只作信息项（b-roll 源片台词本来就不一定进成片）。
 
 ## 3.1 公有领域素材抓取配方（实测可照抄）
 
@@ -291,7 +354,7 @@ treatment 一次定义、全片复用：
 > 不要写成"向设计主题看齐"的色罩：那会让素材失去自己的色彩，也让后面的 matchstyle
 > 失去可测的基准（它抽帧时会带上 treatment.color，色罩会把测量结果一起带偏）。
 
-## 5. 门禁（F1–F9）
+## 5. 门禁（F1–F11；F11 为 advisory）
 
 ```bash
 python footage.py --footage footage.json --stage qa          # 出 out/QC-REPORT-footage.md
@@ -312,6 +375,8 @@ python footage.py ... --stage qa --strict-qa                 # fail 或 skipped 
 | **F7** | 人工签核 | 联系表存在 + 签核指纹匹配（指纹含 lines/shot/treatment/subtitle/audio/credit/pacing/licensing/sources/video/EDL——改配乐音量、`licensing.allow_sparse_sources` 或片尾出处卡同样失效） | 未签核 / 内容已变 |
 | **F8** | 素材多样性 | `distinct < 硬下限` fail；`< 推荐` pass + warning；单源连续 ≥3 镜 / 重复取景窗 >0 warning | 写了 `licensing.allow_sparse_sources`（需带 `why`）；没有时间轴 |
 | **F9** | 字幕排版 | 每条 ≤2 行、每行 ≤ 安全宽（`w - margin_l - margin_r`，与写入端同口径）、`MarginV + 行数×1.2×字号` 不越画布底 | 没有 sub.ass / sub.ass 里没有 Dialogue 行 / 剧本无字幕 / 没有 filmkit（量不了像素宽） |
+| **F10** | 素材台账 + EDL 不变量 | ① 每个被 EDL 用到的源文件算 sha256 记 `work/source-ledger.json`；size/mtime 未变复用旧哈希，哈希与首次入账基线不一致 = fail（源被换；基线不被重跑洗掉，删台账才重新入账）；② 非图片源同一源区间 `[at,at+len)` 不得重叠 >0.05s（图片源复用合法；确需复用视频段在 `edl.json` 顶层写 `reuse_allow: {why}` 显式降级为提示）；③ 有词级时间戳时跑 `footageedit.edl_word_invariants`（映射误差 ≤6ms、词落本镜窗口、成片时间轴单调；**切点切词只进 advisory**）；④ 套用过粗剪的 EDL 必须与 `work/roughcut.json` 当前 `confirmed` 与 `candidate_sig` 一致，`shot.at` 与 timemap 重算一致 | 没有 EDL；没有词级时间戳只记"未执行"不判 fail |
+| **F11**（advisory） | 接缝静音 | 成片 16k 单声道 10ms 帧，阈值 = 底噪（第 8 百分位）+6 dB；相邻旁白句的 `shot_start` 前后各看 1.2s 量"前段语音结束→后段语音开始"：句间 **0.17–0.30s**（成片按 pacing `lead+tail` 排轴、`lead+tail`>0.30 时窗口并上 `pacing_gap±0.10s` 再核）、句内 **0.05–0.15s**。超区间记 fail 但**不阻断交付、`--strict-qa` 也不升级**，报告写"有条件通过" | 成片不存在 / 少于两句 / 音轨短于 1s / 接缝前后 1.2s 内找不到语音过阈边界（纯静音/纯配乐） |
 
 **F2/F3 为什么是几何判定而不是"看画面像不像有字"**：实测过图像判据（底部/中部能量比、
 亮像素占比、跨帧静止度），在真实素材上正反例区间重叠——已治理的成片 1.41、
@@ -343,6 +408,10 @@ python footage.py ... --stage qa --strict-qa                 # fail 或 skipped 
 | 后段听不清旁白 | 原片自带解说，env_gain 太高 | 降到 0.03–0.06（默认已是 0.05）；F6 会量"旁白/背景差"，余量 <2 dB 会在 detail 里提示 |
 | 转写一条词都没有 | 中文关键词走 shell，或 faster-whisper 没装 | 走 --keywords；或 pip install -U faster-whisper |
 | locate 命中一堆不相干的 | 转写把地名转错 | 给同义词、加时间窗、看上下文再定 |
+| 粗剪候选为 0 / 全是口癖误报 | 音频是数字静音，或口癖表/阈值不合素材 | 看 `work/roughcut.json` 的 `cut_warnings`（能量为空会退回转写句区间）；`--list` 核对候选，`--filler-lang none` 或 `--max-remove-ratio` / `--max-cuts` 调参 |
+| 粗剪后 EDL 越界/总长对不上 | `shot.at/len` 还按原片时长写，或粗剪后可用素材变短 | `shot.at` 写原片秒数由 timemap 映射；`len` 属粗剪后域；看 `edl.roughcut.sources[].kept`；改过 roughcut 要重跑 `--stage edl` |
+| F10 报"源文件哈希变了"/区间重叠 | 换了素材，或两个镜头用了同一段视频画面 | 确认是预期替换就删 `work/source-ledger.json` 重新入账；复用画面改取景窗，或在 `edl.json` 顶层写 `reuse_allow: {"why": "…"}` |
+| F11 报接缝静音超目标 | 旁白按 pacing 排轴或混音底噪高，接缝不在 0.17–0.30s | advisory 不阻断：核对 `pacing.lead/tail` 与 `roughcut` 气口；需要快剪节奏就调小 lead/tail 或直接用 `roughcut` 的气口 |
 | 改了台词但镜头没变 | EDL 用了显式 len（不跟旁白走） | 删掉 shot.len，让镜头跟随实测时长 |
 
 ## 7. 交付前对照清单
@@ -351,8 +420,8 @@ python footage.py ... --stage qa --strict-qa                 # fail 或 skipped 
 2. out/QC-REPORT-footage.md 里的时长/响度/真峰抄进回复，不要凭印象说"没问题"。
 3. work/qa/footage-sheet.png **亲眼看过**，并在回复里说出具体观察（哪几镜、有没有错位）。
 4. 片尾出处卡在成片里（F5 pass 只是"写了"，还要看它真的出现在画面上）。
-5. python <SKILL_DIR>/tools/footage_selftest.py 全绿（该脚本当前 19 个用例；改了这条线的代码就跑一次，离线约 40 秒）。
-6. 素材预算核对过：`distinct ≥ 硬下限`（F8 不是 fail / skipped；豁免必须写了 `licensing.why`）。
+5. `python <SKILL_DIR>/tools/footage_selftest.py` 全绿（该脚本当前 25 个用例；改了这条线的代码就跑一次，离线约 40 秒）；另跑 `python <SKILL_DIR>/scripts/sublint.py --selftest`（字幕可读性）。上游仓库级的 `tools/footage_roughcut_selftest.py`、`tools/footageqa_invariants_selftest.py` 不随本收编版分发。
+6. 素材预算核对过：`distinct ≥ 硬下限`（F8 不是 fail / skipped；豁免必须写了 `licensing.why`）；F10 pass（台账/区间/词级/粗剪一致）；F11 若是 advisory fail 要在交付说明里保留告警。
 
 ## 附：SKILL.md 正文迁入（原 0.1 分诊：有素材走 footage，没素材才自己画）
 

@@ -35,6 +35,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+# ffmpeg/ffprobe 必须走 filmkit 的统一解析（FILMKIT_FFMPEG / 向上找便携版 / PATH / 硬编码）：
+# 以前这里直接写 "ffmpeg"/"ffprobe"，PATH 里没有但 FILMKIT_FFMPEG 已配好时，render 正常而
+# hybrid 直接 FileNotFoundError traceback（或 ffprobe 失败被吞成“无音轨/时长 0”）。
+import filmkit as K          # noqa: E402
+
 STAGES = ("footage", "graphic", "endcard", "normalize", "concat")
 
 # 默认规格：与 render.py 的默认输出一致（footage.json 没写 video 块时用它）。
@@ -99,7 +104,15 @@ AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
 
 def _run(cmd, what):
     print("   [%s] %s" % (what, " ".join(os.path.basename(str(c)) for c in cmd[:2])))
-    p = subprocess.run(cmd)
+    try:
+        p = subprocess.run(cmd)
+    except FileNotFoundError as e:
+        raise SystemExit(
+            "[hybrid] %s 找不到可执行文件：%s。\n"
+            "  ffmpeg/ffprobe 请先安装或设置 FILMKIT_FFMPEG（同目录放 ffprobe），"
+            "不要依赖裸命令在 PATH 里。" % (what, getattr(e, "filename", None) or e)) from None
+    except OSError as e:
+        raise SystemExit("[hybrid] %s 启动失败：%s" % (what, e)) from None
     if p.returncode != 0:
         raise SystemExit("[hybrid] %s 失败（退出码 %d）" % (what, p.returncode))
     return p.returncode
@@ -163,7 +176,7 @@ def stage_endcard(a):
     vf = ("fps=%g,scale=%d:%d:force_original_aspect_ratio=decrease,"
           "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p,"
           "fade=t=in:st=0:d=0.6,fade=t=out:st=%.3f:d=0.8" % (fps, w, h, w, h, fade_out))
-    _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+    _run([K.FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
           "-loop", "1", "-framerate", "%g" % fps, "-t", "%.3f" % dur, "-i", a.end_card,
           "-f", "lavfi", "-t", "%.3f" % dur,
           "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
@@ -176,24 +189,48 @@ def stage_endcard(a):
 
 
 def _has_audio(path):
-    """这一段有没有音轨。用 ffprobe 直接问，别靠猜文件名。"""
+    """这一段有没有音轨。用 ffprobe 直接问，别靠猜文件名。
+
+    ffprobe 缺失/启动失败/报错必须 **raise**：以前 except 后 return False，
+    把“探测不了”当成“没有音轨”，后面静默补静音轨，音轨丢了也不报错。
+    只有 ffprobe 正常返回且输出为空才表示“确实无音轨”。
+    """
     try:
-        p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+        p = subprocess.run([K.ffprobe_path(), "-v", "error", "-select_streams", "a",
                             "-show_entries", "stream=index", "-of", "csv=p=0", path],
                            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        return p.returncode == 0 and bool((p.stdout or "").strip())
-    except Exception:                                       # noqa: BLE001
-        return False
+    except FileNotFoundError as e:
+        raise SystemExit(
+            "[hybrid] 找不到 ffprobe（%s）：无法判断 %s 有没有音轨。"
+            "请设置 FILMKIT_FFPROBE 或在 ffmpeg 同目录放 ffprobe。" % (e, path)) from None
+    except OSError as e:
+        raise SystemExit("[hybrid] ffprobe 启动失败（%s）：%s" % (e, path)) from None
+    if p.returncode != 0:
+        raise SystemExit("[hybrid] ffprobe 读不了 %s（退出码 %d）：%s"
+                         % (path, p.returncode, (p.stderr or "").strip()[:300]))
+    return bool((p.stdout or "").strip())
 
 
 def _duration(path):
+    """读容器时长；ffprobe 失败必须 raise（不能把“没读到”当成 0 交给下游）。"""
     try:
-        p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "csv=p=0", path], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace")
-        return float((p.stdout or "0").strip() or 0.0)
-    except Exception:                                       # noqa: BLE001
-        return 0.0
+        p = subprocess.run([K.ffprobe_path(), "-v", "error", "-show_entries",
+                            "format=duration", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError as e:
+        raise SystemExit(
+            "[hybrid] 找不到 ffprobe（%s）：无法读取 %s 的时长；"
+            "请设置 FILMKIT_FFPROBE 或在 ffmpeg 同目录放 ffprobe。" % (e, path)) from None
+    except OSError as e:
+        raise SystemExit("[hybrid] ffprobe 启动失败（%s）：%s" % (e, path)) from None
+    if p.returncode != 0:
+        raise SystemExit("[hybrid] ffprobe 读不了 %s 的时长（退出码 %d）：%s"
+                         % (path, p.returncode, (p.stderr or "").strip()[:300]))
+    raw = (p.stdout or "").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        raise SystemExit("[hybrid] %s 的时长不是数字：%r" % (path, raw[:80])) from None
 
 
 def stage_normalize(a, segs):
@@ -223,7 +260,7 @@ def stage_normalize(a, segs):
             out.append(n)
             continue
         if _has_audio(p):
-            _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", p]
+            _run([K.FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", p]
                  + vargs + AUDIO_ARGS + [n], "normalize")
         else:
             # 没有音轨的段（例如 --stage frames 的 silent.mp4）如果直接拼，filmkit 会判
@@ -233,7 +270,7 @@ def stage_normalize(a, segs):
             dur = _duration(p)
             if dur <= 0:
                 raise SystemExit("[hybrid] %s 读不出时长，无法补静音轨" % p)
-            _run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", p,
+            _run([K.FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", p,
                   "-f", "lavfi", "-t", "%.3f" % dur,
                   "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
                  + vargs + AUDIO_ARGS + ["-shortest", n], "normalize")
@@ -249,7 +286,6 @@ def stage_concat(a, segs):
     segs = [s for s in segs if s and os.path.exists(s)]
     if len(segs) < 2:
         raise SystemExit("[hybrid] 至少要有两段才能拼接（现在 %d 段）" % len(segs))
-    import filmkit as K
     out_abs = os.path.abspath(a.out)
     os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
     K.concat_segments(segs, a.out, workdir=_seg_dir(a))

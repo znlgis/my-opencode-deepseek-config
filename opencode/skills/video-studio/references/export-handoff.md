@@ -102,6 +102,7 @@ python <SKILL_DIR>/tools/asset_license.py --film film.json --check              
 python <SKILL_DIR>/tools/asset_license.py --film film.json --credits out/CREDITS.txt   # 片尾署名
 python <SKILL_DIR>/tools/asset_license.py --film film.json --ledger work/LICENSE.md     # 台账
 ```
+`--check` 是只读模式：只检查不写任何文件，合规 exit 0、不合规 exit 1；不能与 `--credits` / `--ledger` 同用（冲突 exit 2）。不带 `--check` 时仍按原写出行为生成署名/台账。
 
 判据：
 

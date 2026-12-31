@@ -29,10 +29,11 @@
 | `scripts/layoutkit.py` | **画布/安全区单一真源**：横竖屏两套 profile（尺寸、正文区、字幕带、字号档）都在这里，scenes / filmkit / designkit 共用同一份定义（自检 #73 守住"只能有一个真源"） |
 | `scripts/critic.py` | **审美质检**：离线启发式 0-100 分（安全边距 / 明暗对比 / 色相分散 / 文字密度 / 重心平衡）+ `--vlm-cmd` 挂钩（prompt 走 stdin、stdout 收 JSON，本脚本不联网）。评 `proposals/rev*/<ID>/_sheet.png`；**不写 `proposal.json`**、不进 `--stage qa` 账本 |
 | `scripts/make.py` | **低 token 编排器（推荐主路径）**：`next`（只读：现在到哪一步 + 只该跑的那条命令）/ `new`（生成 film.json 骨架）/ `auto`（问诊→提案→停→确认→出片→质检，一条命令）/ `verify` / `fix` / `report`；只转发给 intake/propose/render，子进程日志落 `work/logs/`，失败才贴尾巴。问诊定稿为 footage/hybrid 后 `next` 给 `step=footage` 或 `hybrid` 的侧线命令（不要求 film.json）：footage→`footage.py`，hybrid 形态 3→`footage.py → compose.py`，仅形态 1（`hybridForm=1`）→`hybrid.py`；`auto --candidate` 与已确认候选不同会停 2 并要求显式重确认 |
+| `scripts/series.py` | **视频合集（系列）层**：合集根 `series.json` + 已确认冻结的系列风格锚点 `series/style.json`；`new`（建合集与分集 film.json 骨架）/ `add` / `remove` / `reorder`（维护集序，文件不删）/ `propose`（多集并排的锚点候选与联系表）/ `confirm`（冻结锚点 + anchorHash）/ `plan`（派生每集 design、有效剧本、绑锚点 proposal，校验 override 白名单）/ `render`（全量预检 + 逐集隔离出片 + 增量复用）/ `verify`（S1–S5 系列门禁 + `series/gates.json` / `QC-REPORT.md`，`--review`/`--full-qa` 生成系列评审包）/ `next` / `status` / `report` / `publish`（系列封面/简介/分集索引/播放顺序，本地不上传）。只支持零素材自绘线；详见 [series.md](series.md) |
 | `scripts/precheck.py` | **Tier 0 静态预检（0 帧、秒级）**：复用 `filmcheck` 的契约判定（不写第二套规则）+ 三条设计/脚本风险（深色主题 + `wipe` 转场、`dip` 过短、同 `type` 连坐 >3 段）。没有 `design.json` 时记 `design_absent` 明说三项没查；退出码 0/1/2，带 `--json`。另做平台交付规格静态校验（`--platform` / `film.json.platform` / `work/intake.json`，尺寸取 film.video、时长只取 timeline），`--json` 带 `platform` 块。剧本写完先跑它，比出片后靠 G13/G9 发现便宜两个数量级 |
 | `scripts/platformcheck.py` | **平台交付规格接入（G17 同源）**：解析 `--platform` > `film.json.platform` > `work/intake.json` 推断（带 `platform_inferred` 警告），调用 `platforms.check_delivery` 判尺寸/比例/时长；无确认项记 skipped、无平台记 n/a（不默认 generic）；保留 observed/inferred 来源与安全区经验值提醒。CLI 可 `--json` / `--out` 生成交付检查单（不联网、不上传，纯标准库） |
 | `scripts/seal.py` | **交付材料冻结**：把 `film.mp4 / QC-REPORT.md / work/review/ / film.json / FACTS.md / design.json / gates.json` 拷进 `--dest` 并写带 sha256 的 `MANIFEST.json`（含 contentHash/runId）；`--verify` 逐字节复验，0=一致 1=有差异 2=包不完整。解决「评审期间 QC 报告被重写、结论作废」 |
-| `scripts/selfcheck.py` | 回归自检：**141 条**针对真实缺陷的断言，不联网、约 10–25 秒出结论（可选模块缺失标 SKIP）。后半段的重点项：**59 逐 stage 可单独跑 / 60 brief 里的要求真的生效 / 61 字幕样式可定制（`visual.subtitle` 真的生效）/ 62 片内版式轮换（`layout_cycle`：换章即换骨架）/ 63 带约束的 brief 不会高概率采样失败 / 64 已移除 API 的 fail-closed（不许 NameError / 假绿 / 静默回落）/ 65 `design.audio` 的音量/音效参数真的落进 script / 66 片间去重台账（确认记账 / 提案避开 / 可关可查）/ 67 时长要求真的被接住（brief 里的「2 分钟 / 90 秒」→ duration_target：决定候选段落数 + 渲染对账，成片长度仍由实测旁白决定）/ 68 缩放取景的帧间稳定性（改回 NEAREST 直采立刻 fail）/ 69 ASR 掉分可定位（低召回必须给出 lost_top 与最差段落）/ 70 出片前问诊（固定 8 题，没答完首次提案必拦）/ 71 默认设计不画装饰细线（母题层/底纹/HUD 全关，按绘制调用断言）/ 72 前景不随镜头位移（1px 台阶回归）/ 91 hybrid 默认形态 / 92 素材预算与 F8 / 93 配色锚点与气质互斥（采样前点名）/ 94 场景代码进内容指纹 / 95 G7 字幕三态 / 96 G8 黑帧结构化 / 97 intake --check 只读** |
+| `scripts/selfcheck.py` | 回归自检：**150 条**针对真实缺陷的断言，不联网、约 10–25 秒出结论（可选模块缺失标 SKIP）。后半段的重点项：**59 逐 stage 可单独跑 / 60 brief 里的要求真的生效 / 61 字幕样式可定制（`visual.subtitle` 真的生效）/ 62 片内版式轮换（`layout_cycle`：换章即换骨架）/ 63 带约束的 brief 不会高概率采样失败 / 64 已移除 API 的 fail-closed（不许 NameError / 假绿 / 静默回落）/ 65 `design.audio` 的音量/音效参数真的落进 script / 66 片间去重台账（确认记账 / 提案避开 / 可关可查）/ 67 时长要求真的被接住（brief 里的「2 分钟 / 90 秒」→ duration_target：决定候选段落数 + 渲染对账，成片长度仍由实测旁白决定）/ 68 缩放取景的帧间稳定性（改回 NEAREST 直采立刻 fail）/ 69 ASR 掉分可定位（低召回必须给出 lost_top 与最差段落）/ 70 出片前问诊（固定 8 题，没答完首次提案必拦）/ 71 默认设计不画装饰细线（母题层/底纹/HUD 全关，按绘制调用断言）/ 72 前景不随镜头位移（1px 台阶回归）/ 91 hybrid 默认形态 / 92 素材预算与 F8 / 93 配色锚点与气质互斥（采样前点名）/ 94 场景代码进内容指纹 / 95 G7 字幕三态 / 96 G8 黑帧结构化 / 97 intake --check 只读** |
 | `scripts/footage.py` | **素材线一条龙**（12 个 stage：`probe/fetch/transcribe/locate/tts/edl/cut/mix/assemble/qa` + `accept/explain`）；契约是 `footage.json`（`schemas/footage.schema.json`），画面治理走 `treatment`，门禁是 F1–F9；素材预算与 F8 见 footage.md §2.1 |
 | `scripts/footagekit.py` | 素材线核心 I：`load_footage`（结构硬错误）/ `probe_file` / `fetch_all`（yt-dlp + 直链）/ `transcribe` / `locate` / `build_treatment_filter`（crop→scale→pad→color→fps，切镜与抽帧共用一份，避免"预览和成片不一样"） |
 | `scripts/footageedit.py` | 素材线核心 II：`build_edl` / `check_edl`（越界与总长）/ `cut_shots`（按镜切 + 抽原声）/ `mix_tracks`（旁白 + 环境层 + 配乐，采样级叠加）/ `write_ass` + `assemble`（ASS 字幕按 PlayResY=1080 排版） |
@@ -59,6 +60,8 @@
 | `<SKILL_DIR>/schemas/design.schema.json` | **设计 DSL 契约**（draft-07 子集）：六块字段、`visual.subtitle` / `layout_cycle`、fail-closed 规则 |
 | `<SKILL_DIR>/schemas/proposal.schema.json` | **提案契约**：候选 + 确认状态 + `designHash` / `scriptHash` |
 | `<SKILL_DIR>/schemas/film.schema.json` | **film.json 的契约**（JSON Schema draft-07 子集）。校验器见 `scripts/filmcheck.py`；schema 的枚举由 selfcheck 第 54 条与 `filmcheck.SCENE_TYPES` 对账 |
+| `schemas/series.schema.json` | **合集清单契约**（`series.json` 的字段/枚举/校验口径；执行校验仍以 `series.py` 的 `validate_series` 为准） |
+| `schemas/series-style.schema.json` | **系列风格锚点契约**（`series/style.json`：冻结设计 + `anchorHash` + 确认记录） |
 | `<SKILL_DIR>/tools/estimate.py` | **开渲前预演**：帧数 / 各阶段耗时 / 磁盘峰值 / 分块建议，`--json` 可机读。基准常量集中在文件顶部，换机请重测后回填 |
 | `<SKILL_DIR>/tools/golden_frames.py` | **金帧像素回归**：渲固定帧号算 SHA-256 与基线 JSON 比对（`--write` 重录 / `--check` 校验）。同环境像素变了是 fail，换了机器（字体指纹不同）是 skipped——跨机不误报。**两组基线**：`--layout landscape\|portrait` 切整片时刻基线（`golden_frames.json` / `golden_frames_portrait.json`）；`--compose` 切构图层基线（`golden_frames_compose*.json`，按 scene_type 逐类渲一帧，覆盖夹具片没有的 `compare`/`process`/`chart`） |
 | `<SKILL_DIR>/tools/silhouette_qa.py` | **剪影可区分门禁（S13）**：不同设计渲染出的画面骨架必须两两可区分，防止「换设计只是换色」。S = silhouette 离线检查编号，**不进 render.py 的 gate matrix**（账本里的 `G13` 是版式文字冲突） |
@@ -104,7 +107,8 @@
 | 素材线核心：取材 / 剪辑 / 专属门禁（`footageqa.py` 的 F1–F9；`footagekit.source_budget` 素材预算） | `footagekit.py` `footageedit.py` `footageqa.py` |
 | **hybrid 形态 3 合成**（素材打底 + 小面积叠加 + 强制响度归一） | `scripts/compose.py` |
 | **hybrid 风格对齐**（素材画像 -> 图文段配色/画幅；素材本身不上色） | `scripts/matchstyle.py` |
-| 回归自检（141 条断言） | `selfcheck.py` |
+| 回归自检（150 条断言） | `selfcheck.py` |
+| **视频合集（系列）：锚点 / 派生 / S1–S5 门禁 / 评审包 / 发布物料** | `scripts/series.py`（详见 [series.md](series.md)） |
 
 内置资产：`assets/scenes.py`（默认渲染器；要改画面就拷成自己的 `scenes.py`）、
 `assets/film.json`（测试夹具，不是模板）、`assets/design_fixture.json`（金帧基准）、
@@ -114,4 +118,6 @@
 `silhouette_qa.py` 剪影可区分（S13，离线检查，不进账本）、`audio_similarity.py` 音频相似度、
 `audio_offset.py` 音轨偏移实测、`asset_license.py` 素材授权台账、`refscan.py` 参考片逆向、
 `matchstyle_selftest.py` hybrid 风格对齐自检、`footage_selftest.py` 素材线自检、
-`scenes_hybrid_selftest.py` 形态 3 模板帧纯度自检。`selfcheck.py` 是唯一可用性判据。
+`scenes_hybrid_selftest.py` 形态 3 模板帧纯度自检。`selfcheck.py` 是唯一可用性判据；
+上游仓库级的 `ci_check.py` / `selftest_noscipy.py` / `series_selftest.py` / `plugin_entry_check.mjs` /
+`host_contract_check.mjs` 不随本收编版分发。

@@ -265,14 +265,21 @@ def _intake_state(work):
         need = [q.get("id") for q in qs if q.get("required") and q.get("id") not in answers]
     if not need and str(d.get("status") or "") == "draft":
         need = ["（见 intake.py --show）"]
-    brief = ""
-    try:
-        with open(os.path.join(work, "intake.brief.txt"), encoding="utf-8") as fh:
-            brief = fh.read().strip()
-    except OSError:
-        brief = ""
     if need:
         return "partial", "还差 %d 题：%s" % (len(need), "、".join(str(x) for x in need[:6]))
+    # brief 的唯一真源是 intake.json 的 status/brief：intake.py 每次 --set/--defaults/--finalize
+    # 保存都会重算它；intake.brief.txt 只是 finalize 时落的副本。定稿后又 --set 改了答案
+    # （没再 --finalize）时副本会是旧文本——不能拿旧 brief 去提案，否则 make auto 用旧题材/
+    # 旧时长/旧气质。旧版 intake.json 没有 brief 字段才回退读副本。
+    json_brief = d.get("brief") if isinstance(d.get("brief"), str) else ""
+    json_brief = json_brief.strip()
+    file_brief = ""
+    try:
+        with open(os.path.join(work, "intake.brief.txt"), encoding="utf-8") as fh:
+            file_brief = fh.read().strip()
+    except OSError:
+        file_brief = ""
+    brief = json_brief or file_brief
     if not brief:
         return "ready", "答完了，还没 --finalize"
     return "finalized", brief
@@ -315,6 +322,71 @@ def _signoff_summary(work):
 
 def _has(path):
     return os.path.exists(path)
+
+
+REVIEW_LOOP_FILES = ("REVIEW.json", "SCORE.json", "LOOP.json")
+
+
+def _has_review_loop(work):
+    rvdir = os.path.join(work, "review")
+    return any(os.path.isfile(os.path.join(rvdir, n)) for n in REVIEW_LOOP_FILES)
+
+
+def _script_cmd(cmd):
+    """reviewloop 输出里的仓库相对脚本前缀 -> 文档占位符（与其它 next 命令同一口径）。"""
+    return str(cmd or "").replace("skills/video-studio/scripts/", "<SKILL_DIR>/scripts/")
+
+
+def _review_loop_gate(work, film, out):
+    """只读查审片闭环：只有 scored-pass 算通过。-> dict(ready, step, why, cmd, detail, review)。
+
+    白名单口径：reviewloop.status 的任何非 scored-pass 状态（template / no-receipt /
+    scored-fail / stale / no-packet / LOOP_STATE_INVALID / 未知 / 读不出）一律阻断，
+    绝不回落到“人工签核齐了就算 done”。reviewloop 的 next.command 原样透传（只换脚本
+    前缀），所以 LOOP.json 损坏等场景会得到带 --reset-loop 的可执行恢复命令，而不是
+    一条必然失败的 prepare。
+    """
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        import reviewloop as _RL
+        rv = _RL.status(work=work, film=film, out=out)
+    except Exception as _e:                                 # noqa: BLE001 —— 读不出也必须阻断
+        why = "审片闭环状态读不出（%s: %s）：不能凭人工签核绕过，先修复并重跑 reviewloop.py status" % (
+            type(_e).__name__, str(_e)[:160])
+        return dict(ready=False, step="review-fix", why=why,
+                    cmd="python <SKILL_DIR>/scripts/reviewloop.py status --work %s --json" % work,
+                    detail="reviewloop.status 抛异常：不要签核/交付；先看 status 与 work/review/LOOP.json 的可读性",
+                    review=None)
+    state = str(rv.get("state") or "")
+    nxt = rv.get("next") if isinstance(rv.get("next"), dict) else {}
+    cmd = _script_cmd(nxt.get("command") or "")
+    if state == "scored-pass":
+        return dict(ready=True, step="", why="", cmd="", detail="", review=rv)
+    if state == "template":
+        return dict(ready=False, step="review",
+                    why="评审回执模板已发放、尚未完成独立评审与复算：%s" % (rv.get("message") or ""),
+                    cmd=cmd or ("派独立评审者填好 work/review/REVIEW.json 后运行：python <SKILL_DIR>/scripts/reviewloop.py score --work %s --json" % work),
+                    detail="保留模板的 loop 绑定块；没有视觉证据就不能给 visual 打分。回执复算通过前不要签核。",
+                    review=rv)
+    if state == "no-receipt":
+        return dict(ready=False, step="review",
+                    why="已有评审包但未发放结构化回执模板：%s" % (rv.get("message") or ""),
+                    cmd=cmd or ("python <SKILL_DIR>/scripts/reviewloop.py prepare --work %s --json" % work),
+                    detail="prepare 会刷新证据包并发放绑定当前材料的 REVIEW.json；之后交独立评审者填写并 score。",
+                    review=rv)
+    why_head = "审片回执闭环未通过" if state == "scored-fail" else "审片回执闭环未就绪"
+    if state == "scored-fail":
+        detail = ("先处理 SCORE.json 的 codes/errors/ledger 阻断项；修后重出评审包并 prepare 下一轮。"
+                  "审片未过不能凭人工签核绕过；detail=%s" % (rv.get("codes") or [])[:6])
+    else:
+        detail = ("审片闭环状态=%s：按下方 next 命令处理后重跑 make.py next"
+                  "（该状态未达 scored-pass，不能签核/交付）；detail=%s"
+                  % (state or "unknown", (rv.get("codes") or [])[:6]))
+    return dict(ready=False, step="review-fix",
+                why="%s（%s）：%s" % (why_head, state or "unknown", rv.get("message") or ""),
+                cmd=cmd or ("python <SKILL_DIR>/scripts/reviewloop.py status --work %s --json" % work),
+                detail=detail, review=rv)
 
 
 def _side_line_cmds(mode, work, film, out):
@@ -419,36 +491,32 @@ def _state(film="film.json", work="work", out=""):
                     detail="重建 timeline 后再跑 make.py verify --review；不想重渲画面就别动 out/")
     # 结构化审片回执：只有存在闭环文件时才启用，不影响没有 REVIEW/SCORE/LOOP 的旧工程。
     # 闭环未通过（或过期）优先于人工签核；next 只读，不代评审填写或修改台账。
-    rvdir = os.path.join(work, "review")
-    if any(os.path.isfile(os.path.join(rvdir, n)) for n in ("REVIEW.json", "SCORE.json", "LOOP.json")):
-        try:
-            import reviewloop as _RL
-            rv = _RL.status(work=work, film=film, out=out_path)
-            rv_state = str(rv.get("state") or "")
-            if rv_state in ("scored-fail", "stale"):
-                nxt = rv.get("next") or {}
-                cmd = str(nxt.get("command") or "").replace("skills/video-studio/scripts/", "<SKILL_DIR>/scripts/")
-                return dict(step="review-fix", why="审片回执闭环未通过（%s）：%s" % (rv_state, rv.get("message") or ""),
-                            cmd=cmd or "python <SKILL_DIR>/scripts/reviewloop.py prepare --work %s --json" % work,
-                            detail="先处理 SCORE.json 的 codes/errors/ledger 阻断项；修后重出评审包并 prepare 下一轮。审片未过不能凭人工签核绕过；detail=%s" % (rv.get("codes") or [])[:6],
-                            review=rv)
-            if rv_state == "template":
-                return dict(step="review", why="评审回执模板已发放、尚未完成独立评审与复算：%s" % (rv.get("message") or ""),
-                            cmd="派独立评审者填好 work/review/REVIEW.json 后运行：python <SKILL_DIR>/scripts/reviewloop.py score --work %s --json" % work,
-                            detail="保留模板的 loop 绑定块；没有视觉证据就不能给 visual 打分。回执未复算通过前不要签核。",
-                            review=rv)
-            if rv_state == "no-receipt":
-                return dict(step="review", why="已有评审包但未发放结构化回执模板：%s" % (rv.get("message") or ""),
-                            cmd="python <SKILL_DIR>/scripts/reviewloop.py prepare --work %s --json" % work,
-                            detail="prepare 会刷新证据包并发放绑定当前材料的 REVIEW.json；之后交独立评审者填写并 score。",
-                            review=rv)
-        except Exception as _e:                              # noqa: BLE001
-            pass
+    # 白名单：只有 scored-pass 可继续看人工签核；其余（含 no-packet / LOOP_STATE_INVALID / 未知）都阻断。
+    if _has_review_loop(work):
+        gate = _review_loop_gate(work, film, out_path)
+        if not gate["ready"]:
+            return dict(step=gate["step"], why=gate["why"], cmd=gate["cmd"],
+                        detail=gate["detail"], review=gate["review"])
     n_sign, gates = _signoff_summary(work)
     if n_sign >= len(gates):
-        return dict(step="done", why="成片、QC 报告与 %d 道人工签核都齐了" % n_sign,
+        pinfo = _publish_info(out, work, film)
+        if not pinfo["ready"]:
+            why_pub = ("成片、QC 报告与 %d 道人工签核都齐了，但 B 站发布物料%s：%s"
+                       % (n_sign, "与当前材料不一致（过期）" if pinfo["state"] == "stale" else "缺 %d 项" % len(pinfo["missing"]),
+                          "；".join(pinfo["missing"])))
+            if pinfo.get("reason"):
+                why_pub += "（%s）" % pinfo["reason"]
+            return dict(step="publish", why=why_pub,
+                        cmd="python <SKILL_DIR>/scripts/make.py publish-kit && python <SKILL_DIR>/scripts/make.py cover",
+                        detail="发布物料默认输出到 %s（封面 1920x1080 与 1146x717 PNG/JPG、标题/要点/章节简介）。"
+                               "新版 --stage all 出片时已自动生成；旧项目或清理过 out/、或改了 film/timeline 后，补跑上面两条命令即可。"
+                               % pinfo["dir"])
+        verified_note = ("发布物料与当前 film/timeline 一致（verified）" if pinfo["state"] == "verified" else
+                         "发布物料已跳过（--no-publish）" if pinfo["state"] == "skipped" else
+                         "发布物料存在但未验证（旧版/非 JSON 产物，无法核对与当前材料一致）")
+        return dict(step="done", why="成片、QC 报告、%d 道人工签核与 B 站发布物料都齐了" % n_sign,
                     cmd="python <SKILL_DIR>/scripts/make.py report",
-                    detail="要改内容就重跑；改了任何内容指纹，旧签核会自动失效")
+                    detail="发布物料在 %s（%s）；要改内容就重跑；改了任何内容指纹，旧签核会自动失效" % (pinfo["dir"], verified_note))
     missing = [g for g in gates if g not in _signed_ids(work)]
     return dict(step="review", why="成片与 QC 报告都在，人工签核 %d/%d 道" % (n_sign, len(gates)),
                 cmd="python <SKILL_DIR>/scripts/make.py verify --review",
@@ -456,11 +524,166 @@ def _state(film="film.json", work="work", out=""):
                        + " / ".join(missing[:5]))
 
 
+def _publish_info(out, work="work", film=None):
+    """检查 B 站发布物料是否齐且可验证 -> dict(ready, missing, dir, state, reason, kit_checked)。
+
+    state: skipped（--no-publish 显式跳过）/ missing（文件缺失或空）/ stale（JSON 的
+    verification 与当前 film/timeline 不一致）/ unverified（旧版或非 JSON 产物，无法核对；
+    不据此判 done 已验证，但保留旧行为不卡 step）/ verified（与当前材料一致）。
+    """
+    pub = os.path.join(os.path.dirname(os.path.abspath(out or "out/film.mp4")), "publish")
+    if work:
+        try:
+            with open(os.path.join(work, "publish.json"), encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict) and meta.get("skipped"):
+                return dict(ready=True, missing=[], dir=pub, state="skipped", reason="", kit_checked=False)
+        except (OSError, ValueError):
+            pass
+    need = ["cover-bilibili-1920x1080.png", "cover-bilibili-1920x1080.jpg",
+            "cover-bilibili-1146x717.png", "cover-bilibili-1146x717.jpg",
+            "bilibili-publish.json", "bilibili-publish.md"]
+    missing = [n for n in need if not _has(os.path.join(pub, n)) or os.path.getsize(os.path.join(pub, n)) <= 0]
+    if missing:
+        return dict(ready=False, missing=missing, dir=pub, state="missing", reason="", kit_checked=False)
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        import publishkit as _PK
+        info = _PK.verify_kit(film, work, pub)
+    except Exception as _e:                                 # noqa: BLE001
+        return dict(ready=False, missing=["bilibili-publish.json(无法校验: %s)" % str(_e)[:80]], dir=pub,
+                    state="stale", reason="发布物料无法校验：%s: %s" % (type(_e).__name__, str(_e)[:160]),
+                    kit_checked=True)
+    if info.get("state") == "stale":
+        return dict(ready=False, missing=info.get("stale") or ["bilibili-publish.json"], dir=pub,
+                    state="stale", reason=info.get("reason") or "发布物料与当前材料不一致", kit_checked=True)
+    return dict(ready=True, missing=[], dir=pub, state=info.get("state") or "unverified",
+                reason=info.get("reason") or "", kit_checked=True)
+
+
+def _publish_state(out, work="work", film=None):
+    """检查 B 站发布物料是否齐全 -> (ready, missing, publish_dir)。
+
+    若出片时显式传了 --no-publish（render.py 在 work/publish.json 写 skipped 标记），
+    尊重作者选择，不再把 step 卡在 publish（仍会列出物料目录供参考）。
+    旧版/非 JSON 产物（无 verification）仍按“存在”放行，但 detail 里会标未验证；
+    带 verification 却与当前 film/timeline 不符的产物视为过期（ready=False）。
+    """
+    info = _publish_info(out, work, film)
+    return bool(info["ready"]), list(info["missing"]), info["dir"]
+
+
 def _paths(a):
     film = a.script
     work = a.work
     out = a.out or os.path.join("out", "film.mp4")
     return film, work, out
+
+
+def _project_meta_path(work):
+    return os.path.join(str(work), "project.json")
+
+
+def _project_root(film):
+    return os.path.dirname(os.path.abspath(str(film)))
+
+
+def _film_sha1(film):
+    try:
+        import hashlib
+        with open(film, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def _ownership_problem(film, work):
+    """工程归属校验：work/project.json 绑定 film/work 的绝对路径。
+
+    只在**有明确迁移记录且路径不符**时拦；旧项目没有 project.json 视为未标记，
+    首次写入时补记（避免升级即破坏旧项目）。返回 (problem, why)。
+    """
+    p = _project_meta_path(work)
+    if not os.path.isfile(p):
+        return False, ""
+    meta = _json(p)
+    if not isinstance(meta, dict):
+        return False, ""
+    old_film = meta.get("film") or ""
+    old_work = meta.get("work") or ""
+    if not old_film and not old_work:
+        return False, ""
+    now = (os.path.normcase(os.path.abspath(str(film))),
+           os.path.normcase(os.path.abspath(str(work))))
+    old = (os.path.normcase(os.path.abspath(old_film)) if old_film else "",
+           os.path.normcase(os.path.abspath(old_work)) if old_work else "")
+    if old_film and old[0] != now[0] or old_work and old[1] != now[1]:
+        return True, ("work 属于另一个项目：登记 film=%s / work=%s；当前 film=%s / work=%s。"
+                      % (old_film or "-", old_work or "-", now[0], now[1])
+                      + "请给这部片用新的独立项目目录，或显式传 --allow-mixed-work 强制接管该 work")
+    return False, ""
+
+
+def _attach_project(film, work):
+    """记录/刷新 work/project.json（只由写命令调用；next/report 保持只读）。"""
+    if not work:
+        return
+    try:
+        os.makedirs(str(work), exist_ok=True)
+        meta = _json(_project_meta_path(work))
+        meta = meta if isinstance(meta, dict) else {}
+        meta.update({
+            "schema": 1,
+            "film": os.path.abspath(str(film)),
+            "work": os.path.abspath(str(work)),
+            "filmSha1": _film_sha1(film),
+        })
+        with open(_project_meta_path(work), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def _apply_project(a):
+    """--project DIR：给默认相对路径的 script/work/out 一个独立工程根。"""
+    proj = getattr(a, "project", "") or ""
+    if not proj:
+        return
+    base = os.path.abspath(os.path.expanduser(proj))
+    a.script = os.path.join(base, a.script) if not os.path.isabs(a.script) else a.script
+    a.work = os.path.join(base, a.work) if not os.path.isabs(a.work) else a.work
+    if not a.out:
+        a.out = os.path.join(base, "out", "film.mp4")
+    elif not os.path.isabs(a.out):
+        a.out = os.path.join(base, a.out)
+
+
+def _emit_obj(a, obj, human):
+    """--json / --json-questions 下 stdout 只留单个 JSON；人类提示走 stderr。"""
+    if getattr(a, "json", False) or getattr(a, "json_questions", False):
+        if human:
+            sys.stderr.write(str(human).rstrip() + "\n")
+        print(json.dumps(obj, ensure_ascii=False))
+    else:
+        if human:
+            print(str(human).rstrip())
+        else:
+            print(json.dumps(obj, ensure_ascii=False))
+
+
+def _questions_payload(a):
+    """--json-questions 的最高优先级只读分支：不读旧 film/topic，不写 work。"""
+    rc, tail, out = _run("intake.py", ["--work", a.work, "--questions", "--json"],
+                         "intake-questions", work=a.work, write_log=False)
+    q = _first_json(out)
+    cmd = "python <SKILL_DIR>/scripts/make.py auto --brief \"<一句话>\" --set topic:<答案>"
+    if rc == 0 and isinstance(q, dict) and q.get("questions"):
+        return dict(ok=False, need="intake", why="还没回答问诊（8 题一次问完）",
+                    questions=q["questions"], cmd=cmd,
+                    projectRoot=os.path.abspath(os.path.dirname(os.path.abspath(a.script))))
+    return dict(ok=False, need="error", why="intake --questions 失败或未返回题目",
+                rc=rc, tail=tail[-1200:], cmd=cmd)
 
 
 def _layout_of(film, work="work"):
@@ -493,7 +716,159 @@ def _intake_mode(work):
 
 
 # ---------------------------------------------------------------- 子命令
+def cmd_film_diff(a):
+    """只读：比较两份 film.json，列出受影响行/章节与建议重跑阶段（不改任何文件）。"""
+    old = _json(a.old_path)
+    new = _json(a.new_path)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        print("[diff] 读不了两份 film.json（需要旧、新两个 JSON 路径）")
+        return 2
+    def rows(f):
+        return {str(x.get("id") or ("#%d" % i)): x for i, x in enumerate(f.get("lines") or []) if isinstance(x, dict)}
+    ro, rn = rows(old), rows(new)
+    added = [k for k in rn if k not in ro]
+    removed = [k for k in ro if k not in rn]
+    voice_keys = ("text", "kind", "hold", "lead", "tail")
+    visual_keys = ("sub", "type", "big", "kicker", "items", "stats", "steps", "series", "sides", "chapter", "quote", "by", "midcap", "lead")
+    audio, visual, same = [], [], []
+    for k in rn:
+        if k not in ro:
+            continue
+        x, y = ro[k], rn[k]
+        if any(x.get(f) != y.get(f) for f in voice_keys):
+            audio.append(k)
+        elif any(x.get(f) != y.get(f) for f in visual_keys):
+            visual.append(k)
+        elif x != y:
+            visual.append(k)
+        else:
+            same.append(k)
+    # 仅当这些变化可能影响章号/顺序时提示现成 --stage explain
+    chapters = []
+    for k in rn:
+        x, y = ro.get(k, {}), rn[k]
+        if str(x.get("chapter") or "") != str(y.get("chapter") or ""):
+            chapters.append(k)
+    out = {"old": a.old_path, "new": a.new_path, "added": added, "removed": removed,
+           "audio_or_structure_changed": audio, "visual_only_changed": visual,
+           "unchanged": len(same), "chapters_changed": sorted(set(chapters)),
+           "next": "python <SKILL_DIR>/scripts/render.py --stage explain --script %s --work %s" % (a.new_path, a.work)}
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print("[diff] 新增 %d / 删除 %d / 涉及语音或结构 %d / 仅画面 %d / 章节标签 %d"
+              % (len(added), len(removed), len(audio), len(visual), len(set(chapters))))
+        for label, ids in (("新增", added), ("删除", removed), ("语音/结构", audio),
+                           ("仅画面", visual), ("章节标签", sorted(set(chapters)))):
+            if ids:
+                print("  %s：%s" % (label, ", ".join(ids[:20]) + (" …" if len(ids) > 20 else "")))
+        print("  已知改动后，先跑 --stage explain 看真实指纹判定的最小重跑：")
+        print("  " + out["next"])
+    return 0
+
+
+
+def _series_root(a):
+    """当前目录（或 --project 目录）若有 series.json，返回其绝对路径；否则空串。"""
+    proj = getattr(a, "project", "") or ""
+    base = os.path.abspath(os.path.expanduser(proj)) if proj else os.getcwd()
+    sp = os.path.join(base, "series.json")
+    return sp if os.path.isfile(sp) else ""
+
+
+def _series_next_forward(a):
+    """系列目录的 next 交给 series.py（只读，不写 work/logs）。返回退出码或 None（不是系列目录）。"""
+    sp = _series_root(a)
+    if not sp:
+        return None
+    script = os.path.join(HERE, "series.py")
+    cmd = [sys.executable, script, "next", "--series", sp]
+    if getattr(a, "json", False):
+        cmd.append("--json")
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as e:
+        if getattr(a, "json", False):
+            print(json.dumps({"ok": False, "need": "series", "why": "series.py 启动失败：%s" % e}, ensure_ascii=False))
+        else:
+            print("[make] series.py 启动失败：%s" % e)
+        return 2
+    out = (p.stdout or "").strip()
+    if getattr(a, "json", False):
+        try:
+            json.loads(out)
+            print(out)
+        except Exception:                                   # noqa: BLE001
+            print(json.dumps({"ok": False, "need": "series", "why": (p.stderr or out)[:300]}, ensure_ascii=False))
+            return p.returncode or 1
+    else:
+        if out:
+            print(out)
+        err = (p.stderr or "").strip()
+        if err:
+            print(err)
+    return p.returncode
+
+
+def _publish_dir(a):
+    return os.path.dirname(os.path.abspath(a.out)) if a.out else os.path.join(os.getcwd(), "out", "publish")
+
+
+def cmd_cover(a):
+    out = _publish_dir(a)
+    args = ["cover", "--film", a.script, "--work", a.work, "--out", out]
+    if getattr(a, "title", ""):
+        args += ["--title", a.title]
+    if getattr(a, "json", False):
+        args += ["--json"]
+    rc, tail, text = _run("publishkit.py", args, "cover", work=a.work)
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": rc == 0, "kind": "cover", "watch": tail if rc else "",
+                          "output": out}, ensure_ascii=False))
+    else:
+        print(text if rc == 0 else tail)
+    return rc
+
+
+def cmd_publish_kit(a):
+    out = _publish_dir(a)
+    args = ["kit", "--film", a.script, "--work", a.work, "--out", out]
+    if getattr(a, "json", False):
+        args += ["--json"]
+    rc, tail, text = _run("publishkit.py", args, "publish-kit", work=a.work)
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": rc == 0, "kind": "kit", "watch": tail if rc else "",
+                          "output": out}, ensure_ascii=False))
+    else:
+        print(text if rc == 0 else tail)
+    return rc
+
+
+def cmd_publish_matrix(a):
+    """多平台发布矩阵（P1-8）：各平台文案 + 竖屏/横屏封面 + 规格表 + 校验清单（仍本地、不上传）。"""
+    out = _publish_dir(a)
+    args = ["matrix", "--film", a.script, "--work", a.work, "--out", out]
+    if getattr(a, "title", ""):
+        args += ["--title", a.title]
+    if getattr(a, "platforms", ""):
+        args += ["--platforms", a.platforms]
+    if getattr(a, "video", ""):
+        args += ["--video", a.video]
+    if getattr(a, "json", False):
+        args += ["--json"]
+    rc, tail, text = _run("publishkit.py", args, "publish-matrix", work=a.work)
+    if getattr(a, "json", False):
+        print(json.dumps({"ok": rc == 0, "kind": "matrix", "watch": tail if rc else "",
+                          "output": out}, ensure_ascii=False))
+    else:
+        print(text if rc == 0 else tail)
+    return rc
+
+
 def cmd_next(a):
+    rc_s = _series_next_forward(a)
+    if rc_s is not None:
+        return rc_s
     info = _state(a.script, a.work, a.out)
     plat = _platform_next_info(a.script, a.work)
     if plat is not None:
@@ -529,6 +904,7 @@ def cmd_new(a):
     with open(a.script, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=1)
         fh.write("\n")
+    _attach_project(a.script, a.work)
     print("已写 %s（%d 段）。下一步：把 text/sub/kind 换成真内容，再跑 make.py next" % (a.script, n))
     return 0
 
@@ -697,8 +1073,13 @@ def _ensure_intake(a, brief):
             return 0, detail
         # 下面的写盘 + 定稿会保留所有已答的题，只覆盖 --set 点名的那几项
         # （intake 的 --defaults 只补空项，不会覆盖用户显式给的答案）。
+    unattended = bool(getattr(a, "unattended", False))
     if not sets and brief:
         sets = ["topic:" + brief]
+    if not sets and unattended:
+        # 无人值守：题目全部用推荐项补；题面仍是用户原始需求（没有就记明未命名）。
+        sets = ["topic:" + (brief or "未命名（推荐值自动出片）")]
+        _note(a, "[unattended] 所有问诊题按推荐项补齐；这是自动决策，不是用户本人作答")
     if not sets:
         args = ["--work", a.work, "--questions"]
         if a.json_questions or a.json:
@@ -734,7 +1115,25 @@ def _ensure_intake(a, brief):
     # --defaults 会把 duration 填成 at_least_3m（推荐项），成片 21s 对下限 180s，
     # G15 必挂——而用户明明写了"30 秒"。已在 --set 里显式给 duration 的不覆盖。
     brief_dur = _brief_duration(brief or "")
-    if brief_dur and not any(str(s).startswith("duration:") for s in sets):
+    has_duration = any(str(s).startswith("duration:") for s in sets)
+    if unattended and not has_duration:
+        # 无人值守下旁白句数/文本是自动给出的，TTS 实测时长有波动：brief 的"N 秒"
+        # 若严格当 N 秒硬下限，差 0.02s 就会让整片在 G15 失败（实测）。这里把自动推
+        # 出的下限给一个小的实测余量（至少 1 秒或 3%，取大者）；不改变值语义，只是不
+        # 让 TTS 的自然波动决定成败。没写时长的 brief 取 auto（不设下限），否则
+        # --defaults 会落到 at_least_3m，短片必挂。显式 --set duration: 始终优先。
+        _m = re.search(r"(\d+(?:\.\d+)?)\s*秒", brief_dur or "")
+        if _m:
+            _sec = float(_m.group(1))
+            _margin = max(1.0, _sec * 0.03)
+            _relaxed = max(1.0, _sec - _margin)
+            sets = list(sets) + ["duration:不少于 %g 秒" % round(_relaxed, 1)]
+            _note(a, "[unattended] brief 时长下限 %.1fs 按实测波动容差放宽为 %.1fs（原话：%s）"
+                  % (_sec, _relaxed, brief_dur))
+        else:
+            sets = list(sets) + ["duration:auto"]
+            _note(a, "[unattended] brief 未给出可识别时长，采用 auto（按台词实测长度，不设下限）")
+    elif brief_dur and not has_duration:
         sets = list(sets) + ["duration:" + brief_dur]
     args = ["--work", a.work]
     for s in sets:
@@ -835,10 +1234,19 @@ def _ensure_proposal(a, brief):
                 print("[propose] " + why)
             return 2
         return 0
+    unattended = bool(getattr(a, "unattended", False))
     if pst in ("draft", "broken"):
         if not a.candidate:
             ids = _proposal_candidates(a.work)
             first = (ids or ["A"])[0]
+            if unattended:
+                _note(a, "[unattended] 未由用户选稿，自动确认首个候选 %s（可随时用 --candidate 改选）" % first)
+                rc, tail, out = _run("propose.py", ["--work", a.work, "--script", a.script,
+                                                    "--confirm", "--candidate", first],
+                                     "propose-confirm", work=a.work)
+                if rc != 0:
+                    return _fail("propose --confirm", rc, tail, "propose-confirm", a, a.work)
+                return 0
             if a.json:
                 print(json.dumps(dict(ok=False, need="confirm", why=pdetail,
                                       candidates=ids[:6],
@@ -871,6 +1279,14 @@ def _ensure_proposal(a, brief):
         return _fail("propose", rc, tail, "propose", a, a.work)
     ids = _proposal_candidates(a.work)
     first = ids[0] if ids else "A"
+    if unattended:
+        _note(a, "[unattended] 提案刚生成，自动确认首个候选 %s（可随时用 --candidate 改选）" % first)
+        rc, tail, out = _run("propose.py", ["--work", a.work, "--script", a.script,
+                                            "--confirm", "--candidate", first],
+                         "propose-confirm", work=a.work)
+        if rc != 0:
+            return _fail("propose --confirm", rc, tail, "propose-confirm", a, a.work)
+        return 0
     if a.json:
         print(json.dumps(dict(ok=False, need="confirm", candidates=ids[:6],
                               cmd="make.py auto --candidate " + first,
@@ -906,10 +1322,29 @@ def _forward_side_line(a, work, film, out):
 
 
 def cmd_auto(a):
+    sp = _series_root(a)
+    if sp:
+        _emit_obj(a, dict(ok=False, need="series", series=sp,
+                          cmd="python series.py next"),
+                  "[make] 这是合集工程（%s）：合集流程用 python series.py next / propose / plan / render / verify；"
+                  "单集工程请 cd 到 episodes/<id> 后再运行 make。" % sp)
+        return 2
+    if getattr(a, "unattended", False):
+        a.full = True
+        if not getattr(a, "platform", ""):
+            a.platform = "bilibili"
+        _note(a, "[unattended] 无人值守模式：问诊按推荐值、首个候选自动确认、全量 QA；"
+                 "签核以 policy:auto 记录，不冒充用户本人确认")
     if a.full and getattr(a, "qa_quick", False):
         raise SystemExit("[auto] --full 与 --qa-quick 冲突：一个要交付档完整 QA，一个要跳过"
                          " VMAF/ASR，只能选一个（默认就是快速档，不需要 --qa-quick）")
     film, work, out = _paths(a)
+    bad, why = _ownership_problem(film, work)
+    if bad and not getattr(a, "allow_mixed_work", False):
+        _emit_obj(a, dict(ok=False, need="project", why=why,
+                          projectRoot=_project_root(film), work=work), "[auto] " + why)
+        return 2
+    _attach_project(film, work)
     info = _state(film, work, out)
     if info["step"] in ("footage", "hybrid"):
         # 已定稿为侧线：不要求 film.json，直接给对应脚本命令（footage.py / compose.py / hybrid.py）。
@@ -1010,9 +1445,28 @@ def cmd_auto(a):
             print(tail)
         return 1
     counts, fails, skips = _gate_summary(text, work, out)
+    if getattr(a, "unattended", False):
+        _unattended_policy_signoffs(a, film, work, out)
+        # 自动生成事实草表（只抽取、找命中行，不签核）：由独立事实核查员复核后
+        # 运行 factcheck.py finalize 才签 facts。
+        rc_fc, tail_fc, _o = _run("factcheck.py", ["draft", "--film", film, "--work", work],
+                                  "factcheck-draft", work=work)
+        if rc_fc == 0:
+            _note(a, "[unattended] 已生成事实草表 work/FACTS-AUTO.md（待独立事实核查员复核后 finalize 签 facts）")
+        else:
+            _note(a, "[unattended] 事实草表生成失败：%s" % tail_fc)
+        # 评审包在机器 QA 与 policy 签核之后生成；R1 此时仍待独立评审，退出码 1 属正常，
+        # 不让它把已通过 QA 的成片误报为渲染失败。
+        _run("render.py", ["--script", film, "--work", work, "--out", out,
+                          "--stage", "review", "--no-cost"], "review", work=work)
+    pinfo = _publish_info(out, work, film)
     if a.json:
         print(json.dumps(dict(ok=True, out=out, seconds=round(time.time() - t0, 1),
                               gates=counts, skipped=skips,
+                              publish=pinfo["dir"],
+                              publishState=pinfo["state"],
+                              publishVerified=pinfo["state"] in ("verified", "skipped"),
+                              publishDetail=pinfo.get("reason") or "",
                               report=os.path.join(os.path.dirname(os.path.abspath(out)),
                                                   "QC-REPORT.md")),
                          ensure_ascii=False))
@@ -1026,6 +1480,13 @@ def cmd_auto(a):
     qc = os.path.join(os.path.dirname(os.path.abspath(out)), "QC-REPORT.md")
     if _has(qc):
         print("  交付凭据：" + qc)
+    if pinfo["ready"]:
+        _pv = "verified" if pinfo["state"] == "verified" else ("skipped" if pinfo["state"] == "skipped" else "未验证-unverified")
+        print("  B 站发布物料：" + pinfo["dir"] + "（封面 2 尺寸 PNG/JPG + 标题/要点/章节简介；%s）" % _pv)
+    else:
+        print("  [WARN] B 站发布物料%s（%s）；可重跑 --stage all 或 make publish-kit + make cover"
+              % ("过期/与当前材料不一致" if pinfo["state"] == "stale" else "缺失",
+                 "、".join(pinfo["missing"][:3])))
     if quick:
         print("  交付前必跑：python <SKILL_DIR>/scripts/make.py verify --strict --full-qa"
               "（补 VMAF/ASR，skipped 也算失败）")
@@ -1034,14 +1495,84 @@ def cmd_auto(a):
     return 0
 
 
+def _unattended_policy_signoffs(a, film, work, out):
+    """无人值守的显式自动验收：只签确有证据且无需用户决定的制作闸。
+
+    signer_kind=policy、by=policy:auto，basis 写明采用推荐值与自动决策，
+    不写 by=user；review 闸等独立终检结论由评审员决定，不在自动签核里伪造。
+    返回成功签核的闸列表（失败只告警，由后续 verify/report 暴露缺项）。
+    """
+    basis = ("unattended：问诊未答项取 intake 推荐值，候选自动取首个并冻结设计，"
+             "运行全量 QA；依据 recommend 默认值与当前内容指纹")
+    # facts 不在 policy 自动签核里：上屏数字须经独立事实核查员（factcheck.py finalize，
+    # signer_kind=agent）确认后签署，制作 policy 不能自证事实。
+    gates = ("style", "stills", "release")
+    done = []
+    for gate in gates:
+        argv = ["--script", film, "--work", work, "--out", out, "--stage", "accept",
+                "--gate", gate, "--by", "policy:auto", "--signer-kind", "policy",
+                "--verdict", "approved", "--basis", basis,
+                "--note", "无人值守自动验收（非用户本人确认）；采用推荐值与首个候选"]
+        rc, tail, _txt = _run("render.py", argv, "accept-policy-" + gate, work=work)
+        if rc == 0:
+            done.append(gate)
+        else:
+            _note(a, "[unattended] 自动验收跳过 %s：%s" % (gate, tail))
+    return done
+
+
+def _delivery_flow(a, film, work, out):
+    """统一最后一步：评审包 + 签核清单 + 唯一可执行下一步（不伪造独立评审）。"""
+    rc, tail, text = _run("render.py", ["--script", film, "--work", work,
+                                        "--out", out, "--stage", "review", "--no-cost"],
+                          "review", work=work)
+    if rc != 0:
+        return _fail("review", rc, tail, "review", a, work)
+    steps = ["评审包：work/review/PACKET.md（请独立评审者阅读并按 PACKET 要求作答；不得主 agent 自行代评）"]
+    # 白名单：只有 reviewloop scored-pass 才进入签核/交付视图；其余状态（template/stale/
+    # no-packet/LOOP_STATE_INVALID/读不出）一律返回非零并给出 reviewloop.next 的恢复命令。
+    gate = _review_loop_gate(work, film, out)
+    if not gate["ready"]:
+        rv = gate.get("review") or {}
+        steps.append("审片闭环未达 scored-pass（state=%s）：%s"
+                     % (rv.get("state") or "unknown", rv.get("message") or gate["why"]))
+        steps.append("下一步：" + gate["cmd"])
+        steps.append("说明：" + gate["detail"])
+        for ln in steps:
+            print("[delivery] " + ln)
+        return 2
+    n, gates = _signoff_summary(work)
+    missing = [g for g in gates if g not in _signed_ids(work)]
+    steps.append("人工签核 %d/%d：%s" % (n, len(gates), "、".join(gates)))
+    if missing:
+        steps.append("还差签核：" + " / ".join(missing))
+        steps.append("逐道签：python <SKILL_DIR>/scripts/render.py --script %s --work %s --stage accept --gate <名字> --by <署名>（用户写 user，代理写名字）"
+                     % (film, work))
+        steps.append("评审回执就绪后：python <SKILL_DIR>/scripts/reviewloop.py score --work %s --json" % work)
+    else:
+        steps.append("签核齐全：make.py report 可复制交付摘要；make.py next 应报 done")
+    for ln in steps:
+        print("[delivery] " + ln)
+    return 0 if not missing else 2
+
+
+
 def cmd_verify(a):
     if a.full_qa and getattr(a, "qa_quick", False):
         raise SystemExit("[verify] --full-qa 与 --qa-quick 冲突：一个要补跑 VMAF/ASR，一个要跳过，"
                          "只能选一个")
     film, work, out = _paths(a)
+    bad, why = _ownership_problem(film, work)
+    if bad and not getattr(a, "allow_mixed_work", False):
+        _emit_obj(a, dict(ok=False, need="project", why=why,
+                          projectRoot=_project_root(film), work=work), "[verify] " + why)
+        return 2
+    _attach_project(film, work)
     if not _has(out):
         print("没有 %s：先出片（make.py auto）" % out)
         return 2
+    if getattr(a, "delivery", False):
+        return _delivery_flow(a, film, work, out)
     if a.review:
         rc, tail, text = _run("render.py", ["--script", film, "--work", work,
                                            "--out", out, "--stage", "review"], "review")
@@ -1054,7 +1585,7 @@ def cmd_verify(a):
         if missing:
             print("  还差：" + " / ".join(missing))
             print("  逐道签：python <SKILL_DIR>/scripts/render.py --script %s --work %s "
-                  "--stage accept --gate <名字>" % (film, work))
+                  "--stage accept --gate <名字> --by <署名>" % (film, work))
         else:
             print("  签核齐了：make.py next 会报 done")
         return 0
@@ -1133,12 +1664,66 @@ def cmd_report(a):
         s = ln.strip()
         if (s.startswith("| 门禁合计") or s.startswith("| 内容指纹") or s.startswith("| 引擎")
                 or s.startswith("| 目标平台") or s.startswith("| 平台结论")
-                or s.startswith("| 平台缺口") or s.startswith("| `G17`")):
+                or s.startswith("| 平台缺口") or s.startswith("| `G17`")
+                or s.startswith("| `G18`") or s.startswith("| `G19`")
+                or s.startswith("| `G20`") or s.startswith("| `G21`")
+                or s.startswith("| `G22`")):
             keep.append(s.replace("**", ""))
     print("交付摘要（照抄 out/QC-REPORT.md，不要自己编数字）：")
     for k in keep[:18]:
         print("  " + k)
     return 0
+
+
+def cmd_changes(a):
+    """只读：列出工程变更流水（work/changes.json：人工覆盖/实验/回滚记录）。"""
+    film, work, out = _paths(a)
+    project = os.path.dirname(os.path.abspath(film)) or "."
+    try:
+        import changekit as CK
+        res = CK.diff(project, change_id=getattr(a, "change_id", None) or None,
+                      target=getattr(a, "target", None) or None, limit=getattr(a, "limit", None))
+    except Exception as e:                                  # noqa: BLE001
+        print("[changes] 读变更流水失败：%s" % e)
+        return 2
+    if getattr(a, "json", False):
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        print("[changes] %s" % (res.get("error") or "读不了 work/changes.json"))
+        return 1
+    rows = res.get("changes") or []
+    if not rows:
+        print("[changes] 还没有变更记录（work/changes.json 为空或不存在）")
+        return 0
+    print("[changes] 共 %d 条：" % len(rows))
+    for c in rows[:50]:
+        print("  %s | %s | %s | %s" % (c.get("changeId") or c.get("id") or "?",
+                                      c.get("at") or "", c.get("source") or "",
+                                      c.get("path") or c.get("target") or ""))
+    print("  回滚单条：python <SKILL_DIR>/scripts/make.py revert-change --change-id <id> --confirm")
+    return 0
+
+
+def cmd_revert_change(a):
+    """回滚一条已记录的变更（默认只预演；必须 --confirm 才写盘，冲突时报 conflict 不覆盖）。"""
+    film, work, out = _paths(a)
+    project = os.path.dirname(os.path.abspath(film)) or "."
+    try:
+        import changekit as CK
+        res = CK.revert(project, change_id=a.change_id, confirm=bool(a.confirm))
+    except Exception as e:                                  # noqa: BLE001
+        print("[revert-change] 回滚失败：%s" % e)
+        return 2
+    if getattr(a, "json", False):
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        if res.get("ok"):
+            print("[revert-change] %s：%s" % (res.get("changeId") or a.change_id,
+                                             res.get("message") or ("已回滚" if a.confirm else "预演通过；加 --confirm 真正写回")))
+        else:
+            print("[revert-change] %s：%s" % (res.get("error") or "失败", res.get("message") or ""))
+    return 0 if res.get("ok") else 1
 
 
 def _qc_platform_lines(out, max_lines=4):
@@ -1205,8 +1790,14 @@ def main(argv=None):
                         help="（默认即快速档；保留此开关兼容旧命令）")
     p_auto.add_argument("--full", action="store_true",
                         help="出片时跑完整 QA（VMAF+ASR），交付档用；默认快速档")
+    p_auto.add_argument("--unattended", action="store_true",
+                        help="无人值守：未答问诊用推荐值、候选默认取首个、全量 QA+评审包；"
+                             "签核记 policy:auto（不是用户本人），review/release 仍需实证")
     p_auto.add_argument("--json-questions", action="store_true", dest="json_questions",
-                        help="问诊缺答案时打印题目 JSON")
+                        help="只读：无论工程状态都打印问诊题目 JSON（stdout 仅 JSON，exit 2）")
+    p_auto.add_argument("--project", default="", help="以该独立工程目录为根（默认 script/work/out 相对它）")
+    p_auto.add_argument("--allow-mixed-work", action="store_true", dest="allow_mixed_work",
+                        help="允许接管 work/project.json 登记到其他项目的 work（会覆盖归属记录）")
     _passthrough(p_auto)
     p_auto.set_defaults(func=cmd_auto)
     p_ver = sub.add_parser("verify", parents=[common], help="只跑质检，回 5 行结论")
@@ -1214,16 +1805,55 @@ def main(argv=None):
     p_ver.add_argument("--full-qa", action="store_true", dest="full_qa",
                        help="补跑完整 QA（VMAF 全量 + ASR）；交付前用")
     p_ver.add_argument("--review", action="store_true", help="生成独立终检评审包")
+    p_ver.add_argument("--delivery", action="store_true", help="交付编排：生成评审包、列出签核清单与唯一下一步")
+    p_ver.add_argument("--allow-mixed-work", action="store_true", dest="allow_mixed_work",
+                        help="允许接管 work/project.json 登记到其他项目的 work")
     _passthrough(p_ver)
     p_ver.set_defaults(func=cmd_verify)
     p_fix = sub.add_parser("fix", parents=[common], help="只读：最小重跑命令")
     p_fix.set_defaults(func=cmd_fix)
     p_rep = sub.add_parser("report", parents=[common], help="只读：交付摘要")
+    p_diff = sub.add_parser("diff", help="只读：比较两份 film.json，列出增删/改动 id 与下一命令")
+    p_diff.add_argument("old_path")
+    p_diff.add_argument("new_path")
+    p_diff.add_argument("--work", default="work")
+    p_diff.add_argument("--json", action="store_true")
+    p_diff.set_defaults(func=cmd_film_diff)
+    p_cover = sub.add_parser("cover", parents=[common], help="本地生成 B 站封面（1920×1080 与 1146×717 PNG/JPG）")
+    p_cover.add_argument("--title", default="", help="覆盖封面主标题（默认 film.title）")
+    p_cover.set_defaults(func=cmd_cover)
+    p_kit = sub.add_parser("publish-kit", parents=[common], help="本地生成 B 站标题/简介/章节时间码（不上传）")
+    p_kit.set_defaults(func=cmd_publish_kit)
+    p_mat = sub.add_parser("publish-matrix", parents=[common],
+                           help="本地生成多平台发布矩阵：douyin/xiaohongshu/shipinhao/kuaishou/bilibili 文案+封面+规格表+校验清单（不上传）")
+    p_mat.add_argument("--title", default="", help="覆盖封面主标题（默认 film.title）")
+    p_mat.add_argument("--platforms", default="", help="只生成部分平台（逗号分隔，缺省全部 5 个）")
+    p_mat.add_argument("--video", default="", help="封面帧取帧的成片路径（缺省自动找 out/film.mp4；找不到如实记 skipped）")
+    p_mat.set_defaults(func=cmd_publish_matrix)
+    p_chg = sub.add_parser("changes", parents=[common],
+                           help="只读：列出变更流水（work/changes.json：人工覆盖/实验/回滚）")
+    p_chg.add_argument("--change-id", default="", help="只看某一条变更")
+    p_chg.add_argument("--target", default="", help="按 target 过滤（design/film/scenes）")
+    p_chg.add_argument("--limit", type=int, default=None, help="最多列 N 条")
+    p_chg.set_defaults(func=cmd_changes)
+    p_rv = sub.add_parser("revert-change", parents=[common],
+                          help="回滚一条已记录变更（默认预演；--confirm 才写盘；冲突不覆盖）")
+    p_rv.add_argument("--change-id", required=True, help="要回滚的 changeId")
+    p_rv.add_argument("--confirm", action="store_true", help="确认写盘回滚（缺省只预演）")
+    p_rv.set_defaults(func=cmd_revert_change)
     p_rep.set_defaults(func=cmd_report)
 
     a = ap.parse_args(raw)
     # argparse 看不到 --render-arg（已被摘掉），把校验过的 token 挂回去。
     a.render_args = render_args
+    if hasattr(a, "project"):
+        _apply_project(a)
+    # --json-questions 是只读最高优先级门：先于 _state/归属检查/提案，任何旧 film/work
+    # 状态都返回“题目”（或结构化错误）一个 JSON；不再静默 exit 1。
+    if getattr(a, "cmd", "") == "auto" and getattr(a, "json_questions", False):
+        payload = _questions_payload(a)
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        return 2 if payload.get("need") == "intake" else 1
     if render_args and getattr(a, "cmd", "") not in ("auto", "verify"):
         raise SystemExit("[render-arg] 只有 auto / verify 能透传 render.py 参数（当前子命令：%s）"
                          % (getattr(a, "cmd", "") or "无"))

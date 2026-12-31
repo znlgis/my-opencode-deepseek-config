@@ -394,9 +394,27 @@ intake 里用户明确回答过「不少于 3 分钟」，但这句话过去只�
 签核同样绑内容指纹——改了剧本 / 场景 / 设计，旧签核自动失效。建议的 note 写法：
 「谁评的、几条阻断项、每条怎么处置（改了 / 反证不成立）」。
 
+**review 闸的语义是「独立终检结论已回收」**（无论结论是通过还是不通过），不是「评审通过」：
+它只证明评审真的发生过、结论被记录；放行与否由 `reviewloop.py score` 的加权分、问题台账和
+`scored-pass` 决定。评审者不要把「review 闸还没签」当作不能给结论的理由（曾导致死锁：
+评审说唯一阻断是该闸未签 -> 制作方等评审通过才敢签 -> 永远不通过）。制作方应在拿到首份结论后
+就按真实结论签核并推动修复/复核，不能等评审通过后再补签，也不能把签核写成“评审通过”。
+
+另外：评审通过后重跑 `--stage review` 会把 R1 从 fail 刷新为 pass，QC 结论行随之从「未通过」
+变为「有条件通过/通过」；reviewloop 已把这种 R1 回声归一化，不再因此判 `QC_REPORT_CHANGED`。
+
 > `--stage review` 还会顺手产出 `work/review/REVIEWER-BRIEF.md`：评审范围（联系表 +
 > 4 张关键帧）、必须回答的 5 问、输出格式、15 分钟时限。实测让评审者逐张看 40 帧会 40 分钟
 > 不返回；收敛成这份任务单后 15 分钟给完整结论。派评审时把它一起发过去。
+
+### 3.8.1 B 站发布物料（默认随 --stage all 生成）
+
+- 时机：`render.py --stage all` 在 **成片 + QA 通过 + editlist** 之后调用 `publishkit`，输出到 `out/publish/`；`--no-publish` 可关闭。失败只打印 `[WARN]`，不阻断成片，但状态机会提示补齐。
+- 文件：`cover-bilibili-1920x1080.png/.jpg`、`cover-bilibili-1146x717.png/.jpg`、`bilibili-publish.json`（标题、时长、要点、章节时间码）、`bilibili-publish.md`（人读版）。
+- 封面字体：优先用工程随附的 Noto Serif/Sans SC VF（按 `VSTUDIO_COVER_FONT*` 环境变量 → `design.visual.cover.font` → work 上级目录字体目录的顺序查找）；找不到才回退 `filmkit` 默认字体链。标题按词/标点边界折行，不拆“更新 / 了什么”。
+- 简介：`film.publish.description/highlights` 可覆盖；否则从各行 `sub`/`big` 自动提炼“本片要点”并附章节表。
+- 状态机：签核齐但缺发布物料时 `make.py next` 报 `step=publish`（不报 done）；补跑 `make.py cover` 与 `make.py publish-kit` 即可，或重跑 `--stage all`。
+- `make.py auto --json` 成功结果含 `publish` 目录；终端会打印物料路径或缺失提醒。`verify --delivery` 仍只做评审与签核编排，不生成物料。
 
 ## 3.9 评审包的门禁摘要是快照，不是现状
 
@@ -503,7 +521,7 @@ stills 也照出，但画的是旧图。
 
 ```bash
 python render.py ... --stage qa     # 只读质检：分辨率/音轨/时长/响度/真峰/锐度比/黑帧/字幕条数 + 帧级深检
-python selfcheck.py                 # 技能自身回归（141 条针对真实缺陷的断言）
+python selfcheck.py                 # 技能自身回归（150 条针对真实缺陷的断言）
 python qa_frames.py out/film.mp4 --cues work/cues.json   # 单独跑帧级深检，出 JSON + 图
 # qa / all 收尾会自动写 out/QC-REPORT.md（机器可读交付结论）
 #       并落 work/gates.json（三档 gate matrix）与 work/cost.jsonl（实测耗时台账）
@@ -526,7 +544,7 @@ python qa_frames.py out/film.mp4 --cues work/cues.json   # 单独跑帧级深检
 ```bash
 cat out/QC-REPORT.md                          # gate matrix + 实测值 + 签核 + 耗时，交付时一起给
 python render.py ... --stage qa --strict-gates   # 交付前：skipped 也算失败
-python render.py ... --stage accept --gate stills --note "看过联系表"   # 人工签核
+python render.py ... --stage accept --gate stills --by <署名> --note "看过联系表"   # 签核（--by 必填）
 ```
 
 **报告头部有「运行编号」与「输入指纹」两行**：前者是 `--run-id`（不给就按时间戳生成），
@@ -561,3 +579,96 @@ python scripts/stagewatch.py --work work --json
 机制：每个 stage 结束往 `work/manifest.json` 记一行 `{stage, at, inputs:{名:指纹}, outputs:{名:指纹}}`；
 下次该 stage 开始前重算上游输入与自己的产物指纹。**默认只告警**（`--strict-stale` 升级为失败，
 `--allow-stale` 显式放行并留痕）。改一句要重跑什么，见 [references/change-impact.md](change-impact.md)。
+
+
+---
+
+## 8. 2026-12 新增门禁 G18–G22（均先以 advisory 落地）
+
+> `gates.ADVISORY_GATES = ("G16", "G18", "G19", "G20", "G21", "G22")`：`fail` 只进报告与修复建议，
+> 不阻断成片输出、也不因 `--strict-gates` 升级；`skipped != pass` 的三态语义不变。
+> 新判据都先做**附加字段 + advisory**，待真实片单标定后再决定是否升级为阻断。
+
+### 8.1 G18 声明式变更校验（`changecheck.py`，P0-5）
+
+回答"**该变的地方确实变了、没声明的地方没动**"：对比变更前（源/上一版）与变更后（成片/新版），
+用 ffmpeg `ssim` + `psnr` 一次调用同时算全帧与声明矩形区域的逐帧指标，音频按 0.1 s 窗算 RMS dB 差与
+波形相关。
+
+```bash
+python scripts/changecheck.py --before work/src.mp4 --after out/film.mp4 \
+    --expect-changed "[1.2,3.4]" --expect-changed "@640,900,640,120" \
+    --expect-audio-changed "[1.2,3.4]" --expect-removed "[5.0,6.0]" \
+    --out work/qa/changecheck.json
+# 退出码：0=pass；1=fail；2=skipped（没执行 != 通过）
+```
+
+声明语法：`[t0,t1]` 时间窗（秒）、`@x,y,w,h` 空间矩形（after 像素坐标）、`@all` 整帧，可组合
+`[1.2,3.4]@100,80,640,360`。`--expect-removed` 同时校验视频区明显变化 + 该时段音频静音且**变更前
+确有声音**（否则无法证明"被移除"）。未声明时段默认按全帧 SSIM/PSNR 下限检查稳定性（含矩形声明时
+无法从全帧统计拆出未声明区域，该项记 `skipped` 并 warning，不改判 pass）。
+
+可调阈值：`--ssim-changed-max`（默认 0.98）、`--ssim-unchanged-min`（默认 0.995）、`--psnr-changed-max`
+（默认 35）、`--psnr-unchanged-min`（默认 38）、`--audio-window`（0.1）、`--audio-diff-db`（3.0；
+另有波形相关 ≤ `AUDIO_CORR_CHANGED=0.85` 判"同响度换音色"）、`--audio-active-dbfs`（-40）、
+`--audio-silent-dbfs`（-45）。注意 SSIM 对重编码敏感：未声明区下限建议先跑一次同源片标定。
+
+接入建议（render.py `st_qa` 或素材线 F2/F3 负对照）：有显式 `--expect-*` 时才记 G18；没有声明时不
+冒充 pass，记 `skipped`（"未声明变更"）。素材线可用 `--expect-removed "@x,y,w,h"` 做"裁剪后字幕带
+确实变干净"的负对照。
+
+### 8.2 G19 首帧与钩子（`qa_frames.report` 的 `first_frame` / `hook`）
+
+`first_frame.status == "empty"` 或 `hook.status == "weak"` → advisory fail（或 pass + 备注，按标定）；
+`fade_in`/`dark_open` 只留 warning。字段与阈值见 frame-qa.md §7。
+
+### 8.3 G20 运动健康 / 纯色闪 / 冻结×有声（`qa_frames.report` 新字段）
+
+读 `deep.json` 的 `motion_health` / `flash_colors` / `freeze_audio` / `bg_cycle`：`motion_health.flat_film`、
+`flash_colors.unexplained>0`、`freeze_audio.strong` 非空、`bg_cycle.status=warn`（或 warnings 含
+「背景周期闪动」）→ advisory fail；纯 warning 的 `hook`/`dead_runs` 等只进 detail。`--no-motion` 时这些字段为 `skipped`，G20 必须记 skipped（不能当 pass）。
+
+### 8.4 G21 屏幕文字真实性与可读性（`qatext.audit_scan`，P0-4）
+
+在既有 G13（只查框相交/越界/截断）之外，**加法式**做四项体检：WCAG 对比度（大字 3:1 / 正文 4.5:1，
+按 854 视宽等效 ≥24px 判大字）、手机宽度等效字号（<16px 告警）、遮挡比例（正文 ≥15%、原子标签
+>1%）、屏幕数字可追溯（口播/剧本/brief；≥2 位有效数字允许四舍五入；忽略编号/时钟/URL/版本号/
+1 位无量纲短数字）。对比度从真实帧像素估计；数字只采每段 ≥30% 段长的**稳定帧**（避免滚动数字的
+中间值误报）。G13 的 `find_conflicts`/`gate_result` 语义不动，G21 是独立 advisory 门禁：
+
+```python
+res = qatext.audit_scan(tl, scenes_mod, script, safe=K.SAFE, sub_band=K.SUB_BAND,
+                        work=work, brief=brief_doc)     # 写 work/qa/text_audit.json
+lg.add("G21", "屏幕文字真实性与可读性", res["gate"]["status"], res["gate"]["detail"])
+```
+
+也可单独取 `res["audit"]`（含 `contrast/readability/occlusion/number_trace/warnings`）。缺帧时对比度
+`judged=False/checked=0` 写明原因；没有任何帧/文字框时 `audit_gate_result` 记 skipped。
+
+### 8.5 G22 音画偏移统计门禁 / 切缝丢词（`qaasr.cut_word_loss`，P1-4 部分）
+
+`qaasr.report` 新增附加字段 `cut_word_loss`（advisory）：对照 `words_abs` 与 ASR 片段，检查切缝是否
+拦腰切断词、切缝 ±0.35 s 内 TTS 词与 ASR 文本字符召回是否 <0.6；warning 并入 `report.warnings`，
+不改 G12 判定。另附 `asr_confidence`（有段级 `avg_logprob` 时为 exp(均值)，否则 None）。G22 的统计
+偏移部分归 review/口径，本包只为它准备 `cut_word_loss.judged/seams/warnings` 数据与 `asr_confidence`。
+
+### 8.6 G11/P1-10：VMAF v1 / CAMBI / 最差帧 / dist-delay
+
+`qavmaf.py` 新增（默认全部关闭，v0 行为逐字节不变；`_build_filtergraph` 默认图不变）：
+
+```bash
+python scripts/qavmaf.py --film out/film.mp4 --timeline work/timeline.json \
+    --scenes scenes.py --script film.json [--vmaf-model v0|v1] \
+    [--vmaf-model-path my_vmaf.json] [--cambi] [--dist-delay 0] --out work/qa/vmaf.json
+```
+
+- `--vmaf-model v1`：要求 libvmaf 能加载 `vmaf_v1.0.0`；本机 ffmpeg 若没有 → **整门 skipped 并写明
+  reason**（绝不拿 v0 冒充 v1）。`--vmaf-model-path` 自定义模型优先；路径会复制进临时目录后以
+  `model=path=` 引用（避免 Windows 盘符冒号破坏滤镜解析）。
+- `--cambi`：加 `feature=name=cambi`，报告 `cambi={enabled,status,mean,min,max,threshold}`；均值
+  > `CAMBI_WARN=5.0` 只 warning，不阻断；不支持 → `skipped` + warning，VMAF 照常判。
+- `--dist-delay N`：整数帧偏移（正=成片滞后 N 帧）；用 trim 物理裁帧对齐（不靠 setpts 偏移，防
+  framesync 凑对错一帧）；|N|>300 拒绝。
+- 逐帧最差与分位：`vmaf.worst_frames`（升序最多 8 条，含 `i/t/frame/vmaf`）、`vmaf.p1/p5/p10`。
+- **非有限指标拒绝**：`_read_vmaf` 把 NaN/inf 逐帧分数记 `nonfinite_frames/nonfinite_at`，`report`
+  直接判 fail 并写 errors（不再可能出现"NaN 比较恒 False → pass"）。

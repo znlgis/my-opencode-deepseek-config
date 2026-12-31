@@ -1,0 +1,550 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "$id": "https://github.com/znlgis/dsh-video-studio-skill/schemas/series.schema.json",
+ "title": "video-studio series（视频合集清单契约）",
+ "description": "series.json：视频合集的清单 / 集序 / 格式 / 一致性档位 / 模板 / QA 阈值 / 发布物料开关。一份合集一次确认风格锚点（series/style.json），每集从锚点派生 design 并独立出片。",
+ "$comment": "JSON Schema draft-07 说明性契约；执行器是 skills/video-studio/scripts/series.py::validate_series（上游仓库级的 tools/series_selftest.py 做字段对齐回归，不随本收编版分发）。schema 可表达的范围/枚举/必填与 validate_series 对齐；跨字段规则由执行器判：episodes[].order 必须从 1 连续、id 唯一、format.video 与 layout 成对匹配（已用 oneOf + if/then 尽量表达）、format.platform 必须是 platforms.py 认识的 id、路径字段必须是合集根内相对路径（禁绝对路径与 ..）、qa.duration_min<duration_max / cps_min<cps_max / loudness_min<loudness_max、qa 默认值见 series._default_qa、模板默认值与占位符见 series._default_templates。下划线开头的键是扩展位（_comment 等）：validate_series 对它们一律豁免（_unknown_keys 跳过 ^_）；本 schema 用 patternProperties '^_' 表达同一豁免，不要删。",
+ "type": "object",
+ "required": [
+  "schema",
+  "id",
+  "title",
+  "level",
+  "format",
+  "episodes"
+ ],
+ "additionalProperties": false,
+ "patternProperties": {
+  "^_": {}
+ },
+ "properties": {
+  "schema": {
+   "type": "integer",
+   "const": 1,
+   "description": "契约版本；当前固定为 1（series.SCHEMA）。"
+  },
+  "id": {
+   "type": "string",
+   "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+   "description": "合集 id（2–64 字符，小写字母/数字/._-；new 缺省由标题与 brief 派生）。"
+  },
+  "title": {
+   "type": "string",
+   "minLength": 1,
+   "pattern": "\\S",
+   "description": "合集标题（非空）。写进模板占位符 {series_title} 与发布物料。"
+  },
+  "brief": {
+   "type": "string",
+   "default": "",
+   "description": "系列风格/题材要求（提案件用；可选，缺省空串，validate_series 只要求若存在必须是字符串）。"
+  },
+  "level": {
+   "type": "string",
+   "enum": [
+    "strict",
+    "balanced",
+    "loose"
+   ],
+   "description": "一致性档位（series.LEVELS）：strict=各集必须与锚点完全一致、禁 override；balanced=按集轮换 seed/layout，白名单 override；loose=额外允许配乐 bpm/mood 与同色系 palette override。"
+  },
+  "format": {
+   "type": "object",
+   "required": [
+    "layout",
+    "video",
+    "episode_seconds"
+   ],
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "properties": {
+    "layout": {
+     "type": "string",
+     "enum": [
+      "landscape",
+      "portrait"
+     ],
+     "description": "画幅：landscape=横屏 16:9；portrait=竖屏 9:16。"
+    },
+    "video": {
+     "oneOf": [
+      {
+       "$ref": "#/definitions/videoLandscape"
+      },
+      {
+       "$ref": "#/definitions/videoPortrait"
+      }
+     ]
+    },
+    "platform": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "投放平台 id（platforms.py canonical id，如 bilibili）；空串/null=不指定。平台合法性由 validate_series 调 platforms.canonical_id 判，schema 不列 enum 以免误杀别名。"
+    },
+    "episode_seconds": {
+     "type": "number",
+     "minimum": 3,
+     "maximum": 1800,
+     "description": "名义单集秒数（3–1800；缺省 45）。用于推导 qa 默认时长范围（×0.6 ~ ×1.5）与采样，不设 G15 硬下限。"
+    }
+   },
+   "allOf": [
+    {
+     "if": {
+      "properties": {
+       "layout": {
+        "const": "landscape"
+       }
+      },
+      "required": [
+       "layout"
+      ]
+     },
+     "then": {
+      "properties": {
+       "video": {
+        "$ref": "#/definitions/videoLandscape"
+       }
+      }
+     }
+    },
+    {
+     "if": {
+      "properties": {
+       "layout": {
+        "const": "portrait"
+       }
+      },
+      "required": [
+       "layout"
+      ]
+     },
+     "then": {
+      "properties": {
+       "video": {
+        "$ref": "#/definitions/videoPortrait"
+       }
+      }
+     }
+    }
+   ],
+   "description": "格式契约：layout 与 video 必须同画幅方向；video 只允许同比例下采样。"
+  },
+  "templates": {
+   "type": "object",
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "properties": {
+    "intro": {
+     "type": "object",
+     "additionalProperties": false,
+     "patternProperties": {
+      "^_": {}
+     },
+     "properties": {
+      "enabled": {
+       "type": "boolean"
+      },
+      "text": {
+       "type": "string"
+      },
+      "sub": {
+       "type": "string"
+      },
+      "big": {
+       "type": "string"
+      },
+      "kicker": {
+       "type": "string"
+      },
+      "chapter": {
+       "type": "string"
+      },
+      "type": {
+       "type": "string"
+      },
+      "kind": {
+       "type": "string"
+      }
+     },
+     "description": "片头模板（缺省 enabled=true、text/sub/big/kicker/chapter/type/kind 见 series._default_templates().intro）。占位符可写 {series_title}/{series_id}/{episode_id}/{episode_title}/{episode_no}/{episode_number}/{total}/{total_no}/{next_title}/{next_id}/{next_no}/{next_number}；未知占位符由 plan 报错。"
+    },
+    "outro": {
+     "type": "object",
+     "additionalProperties": false,
+     "patternProperties": {
+      "^_": {}
+     },
+     "properties": {
+      "enabled": {
+       "type": "boolean"
+      },
+      "next_preview": {
+       "type": "boolean"
+      },
+      "next_text": {
+       "type": "string"
+      },
+      "next_sub": {
+       "type": "string"
+      },
+      "next_big": {
+       "type": "string"
+      },
+      "next_kicker": {
+       "type": "string"
+      },
+      "next_chapter": {
+       "type": "string"
+      },
+      "next_type": {
+       "type": "string"
+      },
+      "next_kind": {
+       "type": "string"
+      },
+      "end_text": {
+       "type": "string"
+      },
+      "end_sub": {
+       "type": "string"
+      },
+      "end_big": {
+       "type": "string"
+      },
+      "end_kicker": {
+       "type": "string"
+      },
+      "end_chapter": {
+       "type": "string"
+      },
+      "end_type": {
+       "type": "string"
+      },
+      "end_kind": {
+       "type": "string"
+      }
+     },
+     "description": "片尾模板（缺省见 series._default_templates().outro）：非末集注入下集预告行（next_*，含 {next_title}），末集注入大结局收束行（end_text）。enabled/next_preview 是布尔，其余为字符串。"
+    }
+   },
+   "description": "片头/片尾模板（可选；缺省用 series._default_templates()；plan 时注入 work/series-film.json，不改原 film.json）。"
+  },
+  "qa": {
+   "type": "object",
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "properties": {
+    "duration_min": {
+     "type": "number",
+     "minimum": 3,
+     "maximum": 1800,
+     "description": "成片总时长下限（秒，含片头/预告）；默认 round(episode_seconds*0.6, 2)。"
+    },
+    "duration_max": {
+     "type": "number",
+     "minimum": 3,
+     "maximum": 1800,
+     "description": "成片总时长上限（秒）；默认 round(episode_seconds*1.5, 2)。"
+    },
+    "avg_scene_min": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "平均镜头时长下限（秒）；默认 1.2。"
+    },
+    "avg_scene_max": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "平均镜头时长上限（秒）；默认 16.0。"
+    },
+    "cps_min": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "旁白语速下限（可见字符/秒）；默认 2.8。"
+    },
+    "cps_max": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "旁白语速上限（可见字符/秒）；默认 6.8。"
+    },
+    "sub_min_dur": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "单条字幕最短停留（秒）；默认 0.5。"
+    },
+    "sub_cps_max": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "字幕峰值阅读速度上限（字符/秒）；默认 9.0。"
+    },
+    "duration_spread_max": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "description": "集间最长/最短时长之比上限；默认 1.8。"
+    },
+    "duplicate_line_max": {
+     "type": "number",
+     "description": "跨集重复台词组数上限（按规范化文本判）；默认 0。"
+    },
+    "opening_similarity_max": {
+     "type": "number",
+     "description": "任意两集开场第一句相似度上限（SequenceMatcher ratio）；默认 0.92。"
+    },
+    "loudness_min": {
+     "type": "number",
+     "description": "积分响度下限（LUFS，来自各集 gates G5 实测）；默认 -17.0。"
+    },
+    "loudness_max": {
+     "type": "number",
+     "description": "积分响度上限（LUFS）；默认 -15.0（目标 -16±1）。"
+    },
+    "true_peak_max": {
+     "type": "number",
+     "description": "真峰上限（dBTP，来自各集 gates G5 实测）；默认 -1.0。"
+    }
+   },
+   "description": "系列 QA 阈值（可选；缺省由 series._default_qa(episode_seconds, layout) 补齐，键集合与之完全一致）。duration_min<duration_max、cps_min<cps_max、loudness_min<loudness_max 等跨字段大小关系由 validate_series 执行。"
+  },
+  "publish": {
+   "type": "object",
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "properties": {
+    "cover": {
+     "type": "boolean",
+     "default": true,
+     "description": "是否生成系列封面（1920x1080 与 1146x717 的 PNG/JPG）。"
+    },
+    "index": {
+     "type": "boolean",
+     "default": true,
+     "description": "保留开关：是否生成系列分集索引（当前 publish 始终写 series-index.md）。"
+    },
+    "description": {
+     "type": "string",
+     "default": "",
+     "description": "系列简介；非空时覆盖自动生成的简介。"
+    },
+    "platforms": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "minLength": 1
+     },
+     "description": "可选：系列发布时额外生成多平台文案矩阵（publishkit 矩阵键：douyin/xiaohongshu/shipinhao/kuaishou/bilibili，也接受 platforms.py 别名）。缺省只按 format.platform 生成系列默认物料；显式给出时每个平台写 out/publish/series-platforms/<key>-series-publish.json/.md，并写 publish-spec.md 与 publish-manifest.json。"
+    }
+   },
+   "description": "发布物料开关（可选；缺省 cover=true、index=true、description=\"\"、platforms=[]）。"
+  },
+  "episodes": {
+   "type": "array",
+   "minItems": 1,
+   "items": {
+    "type": "object",
+    "required": [
+     "id",
+     "order",
+     "title"
+    ],
+    "additionalProperties": false,
+    "patternProperties": {
+     "^_": {}
+    },
+    "properties": {
+     "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$",
+      "description": "分集 id（小写，1–32 字符）；决定默认路径 episodes/<id>/..."
+     },
+     "order": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "集序（>=1 的整数）。必须从 1 连续且不重复（跨字段，由 validate_series 执行）；决定配乐 seed 偏移与 layout_cycle 轮换。"
+     },
+     "title": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "本集标题（非空，不可跨集重复——S5 校验）；写进模板 {episode_title}/{next_title}。"
+     },
+     "mode": {
+      "type": "string",
+      "enum": [
+       "draw",
+       "footage",
+       "hybrid"
+      ],
+      "default": "draw",
+      "description": "单集产线模式（可选，缺省 draw）。draw=零素材自绘线（design+scenes.py+film.json，从锚点派生设计）；footage=素材剪辑线（episodes/<id>/footage.json 或 work/footage.json；锚点只锁声线/配乐参数/节奏/字幕参数，不派生视觉 design，F1–F9 门禁复用）；hybrid=素材打底+overlay.json 小面积叠加（compose.py 形态 3）。未声明 mode 的集出现 footage.json/overlay.json 仍按旧规则被 S1 拒绝。"
+     },
+     "script": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "剧本相对路径（合集根内，默认 episodes/<id>/film.json）；禁绝对路径与 ..（由 validate_series 执行）。"
+     },
+     "work": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "单集 work 目录相对路径（默认 episodes/<id>/work）。"
+     },
+     "out": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "成片相对路径（默认 episodes/<id>/out/<id>.mp4）；单集 QC 报告放在其同目录 QC-REPORT.md。"
+     },
+     "dir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "单集目录相对路径（可选；默认 episodes/<id>，用于解析默认 script/work/out/overrides 及单集 scenes.py）。"
+     },
+     "overrides": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S",
+      "description": "单集覆盖文件相对路径（可选；默认 episodes/<id>/series-overrides.json；strict 档禁止存在/生效）。"
+     }
+    }
+   },
+   "description": "分集列表（非空至少 1 集）。集顺序以 order 为准；id 必须唯一（跨字段，由 validate_series 执行）；mode 缺省 draw，可选 footage/hybrid。"
+  }
+ },
+ "definitions": {
+  "fps": {
+   "type": "integer",
+   "enum": [
+    24,
+    25,
+    30,
+    50,
+    60
+   ],
+   "description": "允许帧率，与 designkit.FPSES / series.FPSES 同源。"
+  },
+  "videoLandscape": {
+   "type": "object",
+   "required": [
+    "width",
+    "height",
+    "fps"
+   ],
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "oneOf": [
+    {
+     "properties": {
+      "width": {
+       "const": 1920
+      },
+      "height": {
+       "const": 1080
+      }
+     }
+    },
+    {
+     "properties": {
+      "width": {
+       "const": 1280
+      },
+      "height": {
+       "const": 720
+      }
+     }
+    },
+    {
+     "properties": {
+      "width": {
+       "const": 960
+      },
+      "height": {
+       "const": 540
+      }
+     }
+    }
+   ],
+   "properties": {
+    "width": {
+     "type": "integer"
+    },
+    "height": {
+     "type": "integer"
+    },
+    "fps": {
+     "$ref": "#/definitions/fps"
+    }
+   },
+   "description": "横屏 16:9 允许画幅（只许同比例下采样）：1920x1080 / 1280x720 / 960x540。"
+  },
+  "videoPortrait": {
+   "type": "object",
+   "required": [
+    "width",
+    "height",
+    "fps"
+   ],
+   "additionalProperties": false,
+   "patternProperties": {
+    "^_": {}
+   },
+   "oneOf": [
+    {
+     "properties": {
+      "width": {
+       "const": 1080
+      },
+      "height": {
+       "const": 1920
+      }
+     }
+    },
+    {
+     "properties": {
+      "width": {
+       "const": 720
+      },
+      "height": {
+       "const": 1280
+      }
+     }
+    },
+    {
+     "properties": {
+      "width": {
+       "const": 540
+      },
+      "height": {
+       "const": 960
+      }
+     }
+    }
+   ],
+   "properties": {
+    "width": {
+     "type": "integer"
+    },
+    "height": {
+     "type": "integer"
+    },
+    "fps": {
+     "$ref": "#/definitions/fps"
+    }
+   },
+   "description": "竖屏 9:16 允许画幅（只许同比例下采样）：1080x1920 / 720x1280 / 540x960。"
+  }
+ }
+}

@@ -14,11 +14,11 @@ description: 做中文视频的两条生产线：(A) 素材剪辑 footage——�
 ## 铁律（违反任意一条，成片一定出问题）
 
 1. **先分诊**：给了素材/链接 → footage 线（`footage.py`，契约 `footage.json`）；都没有且题材不该用现成画面 → 零素材线（`render.py` + `work/design.json`）；两边都占 → 默认 hybrid 形态 3（`compose.py`），按段拼必须显式 `--hybrid-form 1`。
-2. **先问诊**：`intake.py` 固定 8 题**一次问完**（别一句一轮）；没答完 `propose.py` 会拦。
+2. **先问诊**：`intake.py` 固定 8 题**一次问完**；没答完 `propose.py` 会拦。
 3. **先提案再出片**（不论用户是否要求）：`propose.py` 采样候选 → 用户挑 → `--confirm` 冻结 `work/design.json` → 才允许渲染。纯修复/重渲可跳过并说明原因。
 4. **音频先做**：时间轴由 TTS **实测时长**反推，**绝不按字数估算**。
 5. **每帧是纯函数**：禁 `random`/`time()`，要随机用 `filmkit.hash2/hash3/vnoise`；同一帧号永远同一张图。
-6. **文字落在安全区**：正文 `y ∈ [58, 974]`，字幕带 `y ∈ [872, 1030]`，永不超过 1030。
+6. **文字落在安全区**：正文 `y ∈ [58, 974]`，字幕带 `y ∈ [872, 1030]`。
 7. **原始帧直通**：PIL 帧 → `rawvideo` → libx264（CRF18）；**不要**用 `cv2.VideoWriter` 做中间文件。
 8. **混音用 numpy 采样级叠加**，别用一条 ffmpeg 命令喂上百个输入（Windows 上会非确定性静音）；母带两遍 `loudnorm` 到 -16 LUFS / 真峰 ≤ -1 dBTP。
 9. **声音跟着画面走**：提示点写在 `scenes.py` 的 `cues()` 或 `film.json` 的 `sfx.cues`，画面改了提示点自动跟。
@@ -31,14 +31,14 @@ description: 做中文视频的两条生产线：(A) 素材剪辑 footage——�
 ## 一条命令（推荐主路径）
 
 ```bash
-python <SKILL_DIR>/scripts/make.py next      # 只读：现在到哪一步 + 只该跑的那条命令（省掉自己判断）
+python <SKILL_DIR>/scripts/make.py next      # 只读：现在到哪一步 + 只该跑的那条命令（免判断）
 python <SKILL_DIR>/scripts/make.py new --title "一句话说清这条片子" --lines 6
 #   → 只填 film.json 的 lines[].text（口语旁白 12–40 字）/ sub（字幕 ≤14 字）/ kind
 python <SKILL_DIR>/scripts/make.py auto --brief "题材，时长下限，气质" \
   --set topic:"..." --set duration:at_least_3m --set tone:bright-lively \
   --set voice:female-bright --set music:upbeat     # 一次给全，省往返
 #   → 问答→提案→停（exit 2，打印唯一下一步）；看一眼候选并排图，再：
-python <SKILL_DIR>/scripts/make.py auto --candidate A     # 确认+出片+质检（默认快速档，只回 5~10 行）
+python <SKILL_DIR>/scripts/make.py auto --candidate A     # 确认+出片+质检（默认快速档）
 python <SKILL_DIR>/scripts/make.py verify --review        # 交付前：质检 + 评审包
 #   交付档：加 --full（出片时算 VMAF+ASR，约 +45s）或 verify --strict --full-qa（skipped 也算失败）
 python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照抄 QC 报告的数字）
@@ -55,11 +55,12 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 1. **Tier 0** `precheck.py film.json --design work/design.json`：0 帧秒级，拦 statement 超 24 字被截、构图原料缺失、深色 wipe、同 type 连坐（见 [precheck.md](references/precheck.md)）。
 2. **Tier 1** 亲眼看 3 张静帧（封面/数字卡/收尾）+ 联系表：截断、同句两现、字幕带被占只有眼睛能判。
 3. **Tier 2** `render.py --stage all --qa-quick` 一次全量门禁。**过了别再改内容**，改一句就回 Tier 0。
-4. **Tier 3** 交付档 `--stage qa`（VMAF+ASR）+ `seal.py` 冻结材料 + **一轮**独立评审（只读封存目录）。
+4. **Tier 3** `--stage qa` + `seal.py` + reviewloop 闭环；review 闸=结论已回收；五闸齐放行。
+5. **发布物料**：`--stage all` 末默认生成 B 站封面/简介（`out/publish/`）；缺则 next 报 `publish`。
 
 ## 目录（**卡住/要改这一块时**才读；一行一篇）
 
-> 先 `llmroute.py --budget` 看账、**只挑一篇**读；能靠 `make.py next`、脚本报错、`--help` 解决的不翻文档。
+> 先 `llmroute.py --budget` 看账、只读一篇；能靠 next/报错/--help 解决的不翻文档。
 
 | 何时读 | reference |
 |---|---|
@@ -83,14 +84,17 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 | 交给人在剪映里改 / 用了外部素材 | [export-handoff.md](references/export-handoff.md) |
 | 音乐卡点 / 动作语言不统一 | [beat-sync.md](references/beat-sync.md) |
 | 终检/回执/受控修改 | [final-review.md](references/final-review.md) · [review-loop.md](references/review-loop.md) · [change-experiment.md](references/change-experiment.md) |
-| 字幕按词折行 / cue 打到某个词 / 词级异常 | [word-timeline.md](references/word-timeline.md) |
+| 词级折行 / cue 打词 / words=false 的旁白锚点 | [word-timeline.md](references/word-timeline.md) · [narration-anchors.md](references/narration-anchors.md) |
 | 改了字段不知道要重跑什么 | [change-impact.md](references/change-impact.md) |
 | 怪问题（抖动/音轨断/字幕丢/越跑越慢） | [pitfalls.md](references/pitfalls.md) |
 | 确认这台机器能不能跑 / 换机 / 排期估算 | [machine-facts.md](references/machine-facts.md) |
 | 查某个脚本的完整参数与坑位 | [script-index.md](references/script-index.md) |
 | 竖屏（9:16）/ 亚像素推镜为何不采用 | [portrait-and-motion.md](references/portrait-and-motion.md) |
+| 参考片拆解/复刻 | [reference-remake.md](references/reference-remake.md) |
+| 源级扫描/字体体检 | [sourcelint.md](references/sourcelint.md) |
+| 剧本前置评审 | [script-judge.md](references/script-judge.md) |
 
-**脚本入口**：`make.py`（一条命令）/ `render.py`（17 stage）/ `propose.py` / `intake.py` / `footage.py` / `hybrid.py`（形态 1）/ `compose.py`（形态 3）。完整表见 [script-index.md](references/script-index.md)。
+**脚本入口**：`make.py`（一条命令）/ `render.py`（17 stage）/ `propose.py` / `intake.py` / `footage.py` / `hybrid.py`（形态 1）/ `compose.py`（形态 3）/ `series.py`。完整表见 [script-index.md](references/script-index.md)。
 
 ## 高频分支（细节都在对应 reference）
 
@@ -100,21 +104,21 @@ python <SKILL_DIR>/scripts/make.py report                 # 交付摘要（照�
 **形态 1（按段拼）**：`hybrid.py --footage footage.json --script film.json --work work --out out/film.mp4 --stage all`。
 **别再手拼 ffmpeg**：素材段常 full-range、图文段 limited，copy 会偏色；时基不一致时 `avg_frame_rate` 会走形。
 
-**自己改画面**：剧本同目录放 `scenes.py`（`draw_frame(scene, t_local, dur, t_global, script, frame)`，6 参数少一个就崩）→ 自动被发现；不写就用 `assets/scenes.py`。先抄内置绘制器（`_draw_hero` 之类），它已处理纯函数、排版缓存、预烘焙底版。
+**自己改画面**：剧本同目录放 `scenes.py`（`draw_frame(scene, t_local, dur, t_global, script, frame)`，6 参数少一崩）→ 自动发现；不写用 `assets/scenes.py`。先抄内置绘制器，已处理纯函数、排版缓存、预烘焙底版。
 
-**分阶段**：`--stage style|tts|layout|beats|score|cues|sfx|audio|frames|mux|qa|stills|review|editlist|jianying|accept|explain|all`（以上为**合法值**，不是执行顺序；多值按出片依赖序归一，`cues,score` 会先跑 score）；
+**分阶段**：`--stage style|tts|layout|beats|score|cues|sfx|audio|frames|mux|qa|stills|review|editlist|jianying|accept|explain|all`（合法值，多值按出片依赖序执行）；
 `all` 顺序 `style→tts→layout→score→beats→cues→sfx→audio→frames→mux→qa`（**score 在 cues 前**，cues 解拍用这一版 music.wav）。
 长片：`--stage frames --jobs 4`（缺省自动 `min(4, cpu//2)`）+ `--resume` 断点续跑；改设计后 `--resume` 只重渲受影响段，强制全量用 `--reset-segments`。
 成本预演：`python <SKILL_DIR>/tools/estimate.py --script film.json --jobs 4`。
-交付签核：`cat out/QC-REPORT.md` → `--stage accept --gate review`/`--gate release`；签核绑内容指纹，改任一即失效。
+交付签核：`cat out/QC-REPORT.md` → `--stage accept --gate review`/`release`，**`--by` 必填**（用户写 `user`，代理署名；自动验收见 [review-loop.md](references/review-loop.md) §3.1.3）。
 
 **门禁三档语义**：`pass` 真查了且过；`fail` 查了没过（非 0 退出）；`skipped` 本次没执行（默认不计失败、退出码 0；`--strict-gates` 下算失败）。**skipped ≠ 通过**，报告必须逐条说明。
-PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_REQUIRE_SYNC=1` 把"没查"升级成 error。
+PIL 音画同步默认可能没查：给 cue 写 `visual_at`，或 `QA_REQUIRE_SYNC=1` 升级为 error。
 阈值清单、G0/G10–G17 判据与交付话术见 [delivery-gates.md](references/delivery-gates.md) / [quality-gates.md](references/quality-gates.md) / [frame-qa.md](references/frame-qa.md)。
 
 **画幅/批量/预览**：`film.json` 写 `"video": {"width":1280,"height":720,"fps":24}`（默认 1920x1080@30）；竖屏 1080x1920 加 `--layout portrait`（experimental）；`--batch films.json`（≤100 条，开跑前全量预检、预检不过一条都不跑；开跑后单条失败不阻断其余）；`--preview 15`；`--run-id hero-v3`（`work/runs/<id>/`）。**上采样直接报错**。
 
-**成本与路由（任何模型都走这一节）**：阶段只声明档位 `fast|balanced|quality`，模型名只放在 `assets/llm-routing.example.json`；本收编版没有插件配置注入，执行侧可用 `--routing` 或 `LLM_ROUTING_JSON` 指向本地路由表。
+**成本与路由**：阶段只声明 `fast|balanced|quality`，模型名只放在 `assets/llm-routing.example.json`；本收编版没有插件配置注入，执行侧可用 `--routing` 或 `LLM_ROUTING_JSON` 指向本地路由表。
 `llmroute.py --print-routing` 看实际路由；稳定前缀 `assets/llm-prefix.md`（约 1.0k token）+ 每阶段紧凑契约（70–120 token），**不要把上一阶段原文拼进下一阶段**。
 
 > 省 token 三条命令：`llmroute.py --budget`（常驻/前缀/契约各多少）、`--contracts`（挑一个阶段的契约）、
@@ -122,5 +126,5 @@ PIL 路线音画同步默认可能没在查：给 cue 写 `visual_at`，或 `QA_
 每个模型阶段记一行 `llmroute.py --record ...`，否则 G16 是 skipped（≠ 通过）；纯代码路径用 `--declare-rule-only`。
 
 **换机/环境**：必需 ffmpeg（libx264/aac/loudnorm）+ numpy/Pillow/edge-tts；可选 cv2、scipy、playwright+Chromium、faster-whisper（G12）、libvmaf（G11）。
-依赖清单只有一份：`pip install -r <SKILL_DIR>/requirements.txt`；ffmpeg 路径可用 `FILMKIT_FFMPEG` 覆盖。
-换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 141 条**，不联网；本收编版以它为唯一可用性判据）。
+依赖：`pip install -r <SKILL_DIR>/requirements.txt`；ffmpeg 路径可 `FILMKIT_FFMPEG` 覆盖。
+换机先跑：`cd <SKILL_DIR>/scripts && python selfcheck.py`（**自检 150 条**，不联网；本收编版以它为唯一可用性判据）。

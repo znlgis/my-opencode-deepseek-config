@@ -9,8 +9,11 @@ PATH 往往和用户终端不一样，于是"命令明明装了却找不到"—�
 
 本模块只做一件事：给一个**命令名**，按固定顺序找第一份真的存在的可执行文件，并说清
 "哪一步找到的、哪几步没找到、找不到怎么装"：
+  0) 显式覆盖环境变量：FILMKIT_FFMPEG（ffmpeg）/ FILMKIT_FFPROBE（ffprobe）；设置且文件真实存在时最优先；
   1) shutil.which：当前进程 PATH（最常见，也最快）；
   2) extra_dirs：调用方显式指定的目录（name 与 name+".exe" 都试）；
+     默认 extra 含 Windows WinGet Links（`%LOCALAPPDATA%\\Microsoft\\WinGet\\Links`），
+     winget 刚装完、旧终端 PATH 尚未刷新时也能找到 ffmpeg/ffprobe；
   3) login_shell：登录 shell 才有的 PATH（pyenv / nvm / asdf 的 rc 里 export）；
      按约定 unix 用 zsh -lc 'command -v <name>'，Windows 用 cmd /c where <name>。
      shell 的 banner 会污染输出（nvm/conda 都爱打印一行），所以只认"最后一条像路径且
@@ -65,8 +68,11 @@ _VERSION_FLAGS = {
 }
 _DEFAULT_FLAGS = (("--version",), ("-V",), ("version",))
 
-_SOURCE_TEXT = {"which": "which（当前 PATH）", "extra": "extra（额外目录）",
-                "login-shell": "login-shell（登录 shell 的 PATH）"}
+_SOURCE_TEXT = {"env": "env（显式环境变量覆盖）", "which": "which（当前 PATH）",
+                "extra": "extra（额外目录）", "login-shell": "login-shell（登录 shell 的 PATH）"}
+
+# 可执行文件的显式环境变量覆盖（与 filmkit 同一口径；只在变量指向的文件真实存在时生效）。
+_ENV_OVERRIDE = {"ffmpeg": "FILMKIT_FFMPEG", "ffprobe": "FILMKIT_FFPROBE"}
 
 # 没找到时的安装建议（只列本仓库真的会用到的那几个；其余给通用建议）。
 _INSTALL_HINTS = {
@@ -202,6 +208,21 @@ def _from_login_shell(name, timeout=8.0):
 
 
 # ---------------------------------------------------------------- 定位
+def _default_extra_dirs(name):
+    """常见但当前进程 PATH 里可能没有的安装目录（只对 ffmpeg/ffprobe 生效）。"""
+    stem = os.path.splitext(os.path.basename(str(name or "").strip()))[0].lower()
+    if stem not in ("ffmpeg", "ffprobe"):
+        return []
+    out = []
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or ""
+        if local:
+            links = os.path.join(local, "Microsoft", "WinGet", "Links")
+            if os.path.isdir(links):
+                out.append(links)
+    return out
+
+
 def locate(name, *, extra_dirs=(), login_shell=False, timeout=8.0):
     """返回 (路径|None, 来源|"", 试过的步骤列表)。来源是 which / extra / login-shell。
 
@@ -214,16 +235,28 @@ def locate(name, *, extra_dirs=(), login_shell=False, timeout=8.0):
         d = str(d or "").strip()
         if d:
             dirs.append(os.path.abspath(os.path.expanduser(d)))
-    key = (raw, tuple(dirs), bool(login_shell))
-    if key in _CACHE:
-        return _CACHE[key]
-    tried = []
     bad = _bad_name_reason(raw)
     if bad:
-        tried.append(("名字校验", bad))
-        result = (None, "", tried)
+        key = (raw, tuple(dirs), bool(login_shell))
+        if key in _CACHE:
+            return _CACHE[key]
+        result = (None, "", [("名字校验", bad)])
         _CACHE[key] = result
         return result
+    tried = []
+    # 0) 显式环境变量覆盖：与 filmkit 同口径；变量变了不读旧缓存。
+    env_var = _ENV_OVERRIDE.get(raw.lower(), "")
+    env_path = (os.environ.get(env_var) or "").strip() if env_var else ""
+    if env_path:
+        if _is_exe(env_path):
+            result = (os.path.abspath(env_path), "env", [("env:%s" % env_var, env_path)])
+            _CACHE[(raw, tuple(dirs), bool(login_shell), env_path)] = result
+            return result
+        tried.append(("env:%s" % env_var, "指向的文件不存在/不可执行：%s" % env_path))
+    dirs += [d for d in _default_extra_dirs(raw) if d not in dirs]
+    key = (raw, tuple(dirs), bool(login_shell), env_path)
+    if key in _CACHE:
+        return _CACHE[key]
     got = _which(raw)
     tried.append(("which", got or "没找到"))
     if got and _is_exe(got):
@@ -371,6 +404,43 @@ def _selftest():
         check("extra_dirs 里 name+.exe 也认",
               bool(got2) and os.path.normcase(got2) == os.path.normcase(os.path.abspath(exe2)),
               "resolve=%r" % (got2,))
+
+    # 3b) 环境变量显式覆盖（FILMKIT_FFMPEG）：真实存在时最优先；失效时回落且不命中旧缓存
+    with tempfile.TemporaryDirectory(prefix="exec-locate-env-") as tmp:
+        saved_env = {k: os.environ.get(k) for k in ("FILMKIT_FFMPEG", "FILMKIT_FFPROBE")}
+        try:
+            fake = os.path.join(tmp, "ffmpeg" + (".exe" if os.name == "nt" else ""))
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            if os.name != "nt":
+                os.chmod(fake, 0o755)
+            os.environ["FILMKIT_FFMPEG"] = fake
+            reset_cache()
+            path, source, tried = locate("ffmpeg")
+            check("FILMKIT_FFMPEG 覆盖优先", bool(path) and source == "env"
+                  and os.path.normcase(path) == os.path.normcase(os.path.abspath(fake)),
+                  "path=%r source=%r" % (path, source))
+            os.environ["FILMKIT_FFMPEG"] = os.path.join(tmp, "no-such-ffmpeg.exe")
+            reset_cache()
+            p2, s2, t2 = locate("ffmpeg", extra_dirs=[tmp])
+            check("失效的 FILMKIT_FFMPEG 不冒充命中且回落别的来源",
+                  s2 != "env" and (p2 is None or s2 != "env"),
+                  "path=%r source=%r tried=%r" % (p2, s2, t2[:2]))
+            # 缓存键包含 env 值：改回有效路径后不必手动 reset 也能立刻读到新值
+            os.environ["FILMKIT_FFMPEG"] = fake
+            p3, s3, _ = locate("ffmpeg")
+            check("env 值变化不读旧缓存", s3 == "env" and bool(p3), "path=%r source=%r" % (p3, s3))
+            if os.name == "nt":
+                links = _default_extra_dirs("ffmpeg")
+                check("Windows 默认 extra 识别 WinGet Links（若存在）",
+                      (not links) or all(os.path.isdir(d) for d in links), "%r" % (links,))
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            reset_cache()
 
     # 4) 缓存生效：第二次不重复 which（计数器 monkeypatch）
     reset_cache()

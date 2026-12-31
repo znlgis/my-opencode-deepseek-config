@@ -45,6 +45,7 @@ __version__ = "1.1.0"
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -73,7 +74,7 @@ except Exception:                       # noqa: BLE001 —— 独立拷走本文
     _K = None
 
 # 检查项 id（checks 里的键，顺序即打印顺序）
-CHECK_IDS = ("script", "glyphs", "tts", "fonts", "web_page")
+CHECK_IDS = ("deps", "script", "glyphs", "tts", "fonts", "web_page")
 
 # 上屏文本字段 -> 该字段实际被绘制的字重（见 assets/scenes.py 的绘制函数）。
 # 为什么要分权重：msyhbd / msyh / msyhl 是三个文件，字形覆盖不完全相同；
@@ -198,6 +199,11 @@ def _ffprobe():
     if _FFPROBE_CACHE:
         return _FFPROBE_CACHE[0]
     cands = []
+    explicit = (os.environ.get("FILMKIT_FFPROBE") or "").strip()
+    if len(explicit) >= 2 and explicit[0] == explicit[-1] and explicit[0] in "\"'":
+        explicit = explicit[1:-1].strip()
+    if explicit:
+        cands.append(explicit)
     ff = _ffmpeg()
     if ff:
         base = os.path.basename(ff)
@@ -473,13 +479,247 @@ def _theme_family(script):
 
 
 # ---------------------------------------------------------------- 检查：字体
-def _check_fonts(errors, warnings, checks):
-    """字体候选必须真的能加载（不只看文件存在）。"""
+# 字体回退映射（P1-7）：系统/商业字体 -> 可自由分发的开源替代。
+# 语义只是"建议替换"：本项目**不打包、不内嵌**任何字体文件；报告里给出映射与许可提示，
+# 方便跨平台（Linux CI / macOS / 无微软字体的机器）把设计里的字体名换成开源字体。
+# 与 hyperframes 的 LOOK_ALIKES 映射思路一致（Apache-2.0，仅借鉴方法，映射表为本项目自定）。
+FONT_FALLBACK_MAP = {
+    "PingFang SC": ["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei"],
+    "PingFang TC": ["Noto Sans TC", "Noto Sans CJK TC", "Source Han Sans TC"],
+    "PingFang HK": ["Noto Sans HK", "Noto Sans CJK HK", "Source Han Sans HK"],
+    "Microsoft YaHei": ["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei"],
+    "Microsoft YaHei UI": ["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC"],
+    "微软雅黑": ["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC"],
+    "SimHei": ["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC"],
+    "黑体": ["Noto Sans SC", "Noto Sans CJK SC"],
+    "SimSun": ["Noto Serif SC", "Noto Serif CJK SC", "Source Han Serif SC"],
+    "宋体": ["Noto Serif SC", "Noto Serif CJK SC"],
+    "KaiTi": ["Noto Serif SC", "LXGW WenKai", "Noto Sans SC"],
+    "楷体": ["LXGW WenKai", "Noto Serif SC"],
+    "DengXian": ["Noto Sans SC", "Noto Sans CJK SC"],
+    "等线": ["Noto Sans SC", "Noto Sans CJK SC"],
+    "Consolas": ["JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"],
+    "Courier New": ["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"],
+    "Arial": ["Liberation Sans", "Noto Sans", "DejaVu Sans"],
+    "Helvetica": ["Liberation Sans", "Noto Sans", "DejaVu Sans"],
+    "Segoe UI": ["Noto Sans", "Source Sans 3", "DejaVu Sans"],
+    "Georgia": ["Noto Serif", "Liberation Serif", "DejaVu Serif"],
+    "Times New Roman": ["Liberation Serif", "Noto Serif", "DejaVu Serif"],
+}
+# 字体文件名/路径子串 -> (许可说明, 是否可随片/包再分发)
+_FONT_LICENSE_HINTS = (
+    ("msyh", "Microsoft YaHei（Windows 系统字体）：仅本机渲染，不随片/包再分发；商用/嵌入按 Microsoft 许可",
+     False),
+    ("simhei", "SimHei / 中易黑体（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("simsun", "SimSun / 中易宋体（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("simkai", "KaiTi / 中易楷体（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("simfang", "FangSong / 中易仿宋（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("deng", "DengXian / 等线（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("consola", "Consolas（Windows 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("pingfang", "PingFang（macOS 系统字体）：仅本机渲染，不随片/包再分发", False),
+    ("notosans", "Noto Sans（SIL OFL 1.1）：可再分发/商用，分发时保留许可文本", True),
+    ("notoserif", "Noto Serif（SIL OFL 1.1）：可再分发/商用，分发时保留许可文本", True),
+    ("sourcehansans", "Source Han Sans（SIL OFL 1.1）：可再分发/商用，保留许可文本", True),
+    ("sourcehanserif", "Source Han Serif（SIL OFL 1.1）：可再分发/商用，保留许可文本", True),
+    ("dejavu", "DejaVu（Bitstream Vera / 自由许可）：可再分发，保留许可文本", True),
+    ("liberation", "Liberation（SIL OFL 1.1）：可再分发，保留许可文本", True),
+    ("jetbrains", "JetBrains Mono（SIL OFL 1.1）：可再分发，保留许可文本", True),
+    ("lxgw", "LXGW WenKai（SIL OFL 1.1）：可再分发，保留许可文本", True),
+    ("wenquanyi", "WenQuanYi（GPL+字体例外）：注意 GPL 条款，随片分发前核对", None),
+    ("wqy", "WenQuanYi（GPL+字体例外）：注意 GPL 条款，随片分发前核对", None),
+)
+
+
+def font_fallbacks(family):
+    """请求的字体族 -> 建议的开源回退列表（大小写不敏感；未知返回 []）。"""
+    name = str(family or "").strip().strip('"').strip("'")
+    if not name:
+        return []
+    for k, v in FONT_FALLBACK_MAP.items():
+        if k.lower() == name.lower():
+            return list(v)
+    return []
+
+
+def font_license_note(path):
+    """按字体文件名/路径推断许可提示 -> (note, redistributable|None)。保守：未知=不判断。"""
+    base = os.path.basename(str(path or "")).lower()
+    for key, note, redist in _FONT_LICENSE_HINTS:
+        if key in base:
+            return note, redist
+    return ("未知字体许可：随片/随包分发前请自行核对字体许可；不要打包授权不明的字体文件", None)
+
+
+def font_file_metadata(path):
+    """单个字体文件元数据（大小/sha256/许可提示）；不存在返回 None。不读取字体内容之外的东西。"""
+    p = str(path or "")
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        size = int(os.path.getsize(p))
+    except OSError:
+        size = 0
+    sha = ""
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            while True:
+                b = fh.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+        sha = h.hexdigest()
+    except OSError:
+        pass
+    note, redist = font_license_note(p)
+    return {"name": os.path.basename(p), "bytes": size, "sha256": sha,
+            "license_note": note, "redistributable": redist, "bundled": False}
+
+
+def _web_font_refs(script):
+    """从 web 入口 HTML/CSS 里提取 font-family 声明与 @font-face 本地字体文件。"""
+    entry = _web_entry(script or {})
+    if not os.path.isfile(entry):
+        return [], [], []
+    root = os.path.dirname(entry)
+    families, faces, missing = [], [], []
+
+    def add_family(name):
+        n = str(name or "").strip().strip('"').strip("'")
+        if n and n.lower() not in ("sans-serif", "serif", "monospace", "cursive", "fantasy",
+                                   "system-ui", "inherit", "initial", "unset"):
+            if n not in families:
+                families.append(n)
+
+    files = []
+    for dp, _dn, fns in os.walk(root):
+        for fn in sorted(fns):
+            if fn.lower().endswith((".html", ".htm", ".css")):
+                files.append(os.path.join(dp, fn))
+        if len(files) > 24:
+            break
+    for fp in sorted(files):
+        try:
+            txt = open(fp, "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for m in re.finditer(r"font-family\s*:\s*([^;}{]+)", txt, re.I):
+            for part in m.group(1).split(","):
+                add_family(part)
+        for m in re.finditer(r"@font-face\s*\{(.*?)\}", txt, re.I | re.S):
+            block = m.group(1)
+            fm = re.search(r"font-family\s*:\s*([^;]+)", block, re.I)
+            fam = fm.group(1).strip().strip('"').strip("'") if fm else ""
+            for um in re.finditer(r"url\(\s*[\"']?([^\"')]+)[\"']?\s*\)", block, re.I):
+                u = um.group(1).strip()
+                if not u or u.startswith(("data:", "http:", "https:", "//")):
+                    continue
+                url = u.split("?", 1)[0].split("#", 1)[0]
+                real = os.path.normpath(os.path.join(os.path.dirname(fp), url))
+                rec = {"family": fam, "url": url, "file": os.path.relpath(real, root).replace("\\", "/"),
+                       "exists": os.path.isfile(real), "declared_in": os.path.relpath(fp, root).replace("\\", "/")}
+                meta = font_file_metadata(real) if rec["exists"] else None
+                if meta:
+                    rec.update({k: meta[k] for k in ("bytes", "sha256", "license_note",
+                                                     "redistributable")})
+                else:
+                    missing.append(rec["file"])
+                faces.append(rec)
+    return families, faces, missing
+
+
+def cjk_readiness(sample="中文测试", weights=("bold", "reg", "light")):
+    """CJK 字形就绪检查：复用 filmkit.glyph_missing_chars 对代表样本文本逐字重检测。
+
+    返回 {"ok": bool, "sample": str, "weights": {w: {"ok", "missing", "font"}}}。
+    缺 filmkit 或字体加载失败时 ok=False 并带 error（不静默当通过）。
+    """
+    out = {"ok": False, "sample": str(sample), "weights": {}, "error": ""}
+    if _K is None:
+        out["error"] = "filmkit.py 缺失"
+        return out
+    all_ok = True
+    for wgt in weights:
+        row = {"ok": False, "missing": [], "font": ""}
+        try:
+            f = _K.font(32, wgt)
+            row["font"] = os.path.basename(str(getattr(f, "path", "") or "?"))
+            row["missing"] = list(_K.glyph_missing_chars(str(sample), 32, wgt))
+            row["ok"] = not row["missing"]
+        except Exception as exc:                            # noqa: BLE001
+            row["error"] = "%s: %s" % (type(exc).__name__, exc)
+        all_ok = all_ok and bool(row["ok"])
+        out["weights"][wgt] = row
+    out["ok"] = bool(all_ok)
+    return out
+
+
+def font_report(script=None, engine="pil"):
+    """字体体检报告（供 preflight.check 结果与文档使用；不打包字体）。
+
+    返回 {"resolved": {bold/reg/light: 元数据}, "cjk": cjk_readiness(), "fallback_map": {...},
+          "requested_families": [...], "web": {families, faces, missing} | None,
+          "bundled": False, "policy": "..."}。
+    """
+    rep = {"resolved": {}, "cjk": None, "fallback_map": {},
+           "requested_families": [], "web": None, "bundled": False,
+           "policy": "不打包/不内嵌字体；只给映射与许可提示，随片分发前请自行核对字体许可"}
+    if _K is not None:
+        for wgt in ("bold", "reg", "light"):
+            try:
+                f = _K.font(32, wgt)
+                meta = font_file_metadata(str(getattr(f, "path", "") or ""))
+                if meta:
+                    rep["resolved"][wgt] = meta
+            except Exception:                               # noqa: BLE001
+                continue
+        try:
+            rep["cjk"] = cjk_readiness()
+        except Exception as exc:                            # noqa: BLE001
+            rep["cjk"] = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc),
+                          "weights": {}}
+    # 请求的字体族：主题字体族 + 默认栈（Microsoft YaHei / PingFang SC）+ web 页面声明
+    fam = _theme_family(script or {})
+    req = []
+    try:
+        import stylekit as _ST                              # noqa: PLC0415
+        plan = _ST.resolve_script_style(script or {}) if script else None
+        th = (plan or {}).get("theme") if isinstance(plan, dict) else None
+        for key in ("font", "webFont", "fontStack"):
+            v = (th or {}).get(key)
+            if isinstance(v, str) and v.strip():
+                req.append(v.strip())
+    except Exception:                                       # noqa: BLE001
+        pass
+    for base in ("Microsoft YaHei", "PingFang SC"):
+        if base not in req:
+            req.append(base)
+    if str(engine or "").lower() == "web":
+        try:
+            wf, faces, missing = _web_font_refs(script or {})
+        except Exception as exc:                            # noqa: BLE001
+            wf, faces, missing = [], [], []
+            rep["web"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+        else:
+            rep["web"] = {"families": wf, "faces": faces, "missing": missing}
+            for x in wf:
+                if x not in req:
+                    req.append(x)
+    rep["requested_families"] = req
+    rep["fallback_map"] = {x: font_fallbacks(x) for x in req if font_fallbacks(x)}
+    rep["theme_family"] = fam
+    return rep
+
+
+def _check_fonts(errors, warnings, checks, script=None, engine="pil"):
+    """字体候选必须真的能加载（不只看文件存在）；同时返回字体体检报告（P1-7）。"""
+    rep = font_report(script, engine=engine) if script is not None else {"resolved": {}, "bundled": False}
     if _K is None:
         _err(errors, "filmkit_missing",
              "找不到同目录的 filmkit.py，无法校验字体（fail-closed）", "fonts")
         _check(checks, "fonts", "fail", "filmkit.py 缺失")
-        return
+        return rep
     cands = {}
     for wgt, paths in (getattr(_K, "FONT_CANDIDATES", {}) or {}).items():
         cands[wgt] = [p for p in (paths or []) if os.path.exists(p)]
@@ -488,7 +728,7 @@ def _check_fonts(errors, warnings, checks):
              "filmkit.FONT_CANDIDATES 里没有任何字体文件存在（渲染会抛「找不到中文字体」）",
              "fonts")
         _check(checks, "fonts", "fail", "0 个候选存在")
-        return
+        return rep
     resolved, bad = {}, []
     for wgt in ("bold", "reg", "light"):
         try:
@@ -499,10 +739,17 @@ def _check_fonts(errors, warnings, checks):
     if bad:
         _err(errors, "font_unusable", "字体加载失败：%s" % "；".join(bad), "fonts")
         _check(checks, "fonts", "fail", "；".join(bad)[:160])
-        return
+        return rep
     _check(checks, "fonts", "pass",
            "bold=%s / reg=%s / light=%s" % (resolved.get("bold"), resolved.get("reg"),
                                             resolved.get("light")))
+    # web 字体文件缺失是 warning（页面会裂字体）；不阻断，但在报告里点名
+    web = rep.get("web") if isinstance(rep, dict) else None
+    if isinstance(web, dict) and web.get("missing"):
+        _warn(warnings, "web_font_missing",
+              "web 页面 @font-face 引用的本地字体不存在：%s（页面会回退到系统字体/缺字）"
+              % "、".join(web["missing"][:6]), "fonts", files=web["missing"][:6])
+    return rep
 
 # ---------------------------------------------------------------- 检查：TTS
 def _check_tts(script, work, errors, warnings, checks):
@@ -614,6 +861,20 @@ def _check_tts(script, work, errors, warnings, checks):
                   max(durs.values()) if durs else 0.0))
 
 
+def _check_deps(errors, warnings, checks):
+    """ffmpeg 与 ffprobe 都是必需依赖：启动即检查，不能等有 TTS 音频才查 ffprobe。"""
+    ff = _ffmpeg()
+    fp = _ffprobe()
+    if not ff:
+        _err(errors, "ffmpeg_missing",
+             "找不到可用的 ffmpeg：设置 FILMKIT_FFMPEG 指向 ffmpeg.exe，或把 ffmpeg 放进 PATH", "deps")
+    if not fp:
+        _err(errors, "ffprobe_missing",
+             "找不到可用的 ffprobe：设置 FILMKIT_FFPROBE 指向 ffprobe.exe（或放在 ffmpeg 同目录 / PATH）", "deps")
+    _check(checks, "deps", "pass" if ff and fp else "fail",
+           "ffmpeg=%s；ffprobe=%s" % (ff or "缺失", fp or "缺失"))
+
+
 # ---------------------------------------------------------------- 检查：web 页面
 def _web_entry(script):
     """engine=web 的入口页：film.json 的 web.entry，或 <剧本目录>/web/index.html。
@@ -707,6 +968,7 @@ def check(script, *, work=None, engine="pil", timeline=None) -> dict:
         for cid in CHECK_IDS:
             _check(checks, cid, "skipped", "剧本不可用，未执行")
         return dict(ok=False, errors=errors, warnings=warnings, checks=checks, engine=eng)
+    _check_deps(errors, warnings, checks)
     tl = _load_timeline(timeline, warnings)
     if script_obj.get("lines"):
         lines = script_obj["lines"]
@@ -721,12 +983,21 @@ def check(script, *, work=None, engine="pil", timeline=None) -> dict:
         _err(errors, "bad_engine", "engine 只能是 pil 或 web（收到 %r）" % (engine,), "engine")
     _check_glyphs(script_obj, tl, errors, warnings, checks)
     _check_tts(script_obj, work, errors, warnings, checks)
-    _check_fonts(errors, warnings, checks)
+    fonts_rep = _check_fonts(errors, warnings, checks, script=script_obj, engine=eng)
     _check_web_page(script_obj, eng, errors, warnings, checks)
     _timeline_hint(script_obj, tl, warnings)
+    # 字体体检（P1-7）：只新增字段，不改变既有 checks/ok 语义；没有字体加载时也给出
+    # 回退映射与许可提示（bundled=False：本仓库不打包任何字体）。
+    try:
+        if isinstance(fonts_rep, dict) and fonts_rep.get("policy"):
+            fonts_full = fonts_rep                           # 复用 _check_fonts 已算好的报告（不重复哈希字体）
+        else:
+            fonts_full = font_report(script_obj, engine=eng)
+    except Exception as exc:                                # noqa: BLE001 —— 报告失败不影响闸门结论
+        fonts_full = {"error": "%s: %s" % (type(exc).__name__, exc), "bundled": False}
     return dict(ok=not errors, errors=errors, warnings=warnings, checks=checks,
                 engine=eng, script=str(script_obj.get("_path") or ""),
-                work=str(work) if work else "")
+                work=str(work) if work else "", fonts=fonts_full)
 
 
 # ---------------------------------------------------------------- CLI
@@ -738,6 +1009,24 @@ def _print_human(res):
         c = res["checks"].get(cid) or {}
         print("  %-4s %-8s %s" % (order.get(c.get("status"), "?"), cid,
                                   c.get("detail") or ""))
+    fonts = res.get("fonts") if isinstance(res.get("fonts"), dict) else {}
+    if fonts.get("resolved"):
+        parts = []
+        for wgt in ("bold", "reg", "light"):
+            m = fonts["resolved"].get(wgt) or {}
+            if m:
+                parts.append("%s=%s(%dKB,sha:%s)" % (wgt, m.get("name"), int(m.get("bytes") or 0) // 1024,
+                                                     str(m.get("sha256") or "")[:8]))
+        print("  [font] " + " / ".join(parts) + "（不打包字体；许可提示见 --json 的 fonts.resolved）")
+    cjk = fonts.get("cjk") if isinstance(fonts.get("cjk"), dict) else {}
+    if cjk:
+        bad = [w for w, row in (cjk.get("weights") or {}).items() if not (row or {}).get("ok")]
+        print("  [font] CJK 字形就绪：%s%s"
+              % ("通过" if cjk.get("ok") else "未通过",
+                 ("（缺字/加载失败字重：%s）" % "、".join(bad)) if bad else ""))
+    if fonts.get("fallback_map"):
+        for fam, alts in list(fonts["fallback_map"].items())[:4]:
+            print("  [font] 回退映射：%s → %s" % (fam, " / ".join(alts)))
     for w in res.get("warnings") or []:
         print("  [WARN] %s  %s" % (w.get("where") or "", w.get("msg") or ""))
     if res.get("errors"):

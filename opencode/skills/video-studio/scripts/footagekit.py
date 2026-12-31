@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,18 @@ def _now():
 # ============================================================================
 # 1. 契约
 # ============================================================================
+_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def valid_id(value):
+    """契约里的 id 是否合法（schema: ^[A-Za-z0-9_.-]+$）。
+
+    id 不是只给人看的标签：它会拼进 dl/<id>_<文件名>（source_path）、
+    work/segs/<n>_<id>.mp4（cut_shots）和 work/tts/<id>.mp3。带路径分隔符 / .. 的
+    id 能把下载或切镜写出项目与 work 目录，所以运行期必须和 schema 同口径校验。
+    """
+    return isinstance(value, str) and bool(_ID_RE.fullmatch(value))
+
 
 def load_footage(path):
     """读 footage.json（或直接给 dict）。
@@ -83,9 +96,14 @@ def load_footage(path):
     for ln in lines:
         if not isinstance(ln, dict):
             raise SystemExit("lines[] 里有一项不是对象")
-        lid = str(ln.get("id") or "").strip()
+        raw_lid = ln.get("id")
+        lid = str(raw_lid or "").strip()
         if not lid:
             raise SystemExit("lines[] 有一项缺 id")
+        if not valid_id(raw_lid):
+            raise SystemExit("lines[%s].id=%r 非法：只允许字母、数字、下划线、点、连字符"
+                             "（^[A-Za-z0-9_.-]+$），首尾不能有空白（id 会拼进 tts/segs 文件名）"
+                             % (lid, raw_lid))
         if lid in seen:
             raise SystemExit("lines[] 的 id 重复：%s" % lid)
         seen.add(lid)
@@ -96,9 +114,14 @@ def load_footage(path):
         raise SystemExit("footage.json 的 sources 必须是非空数组（至少一个素材源）")
     ids = set()
     for s in srcs:
-        sid = str(s.get("id") or "").strip()
+        raw_sid = s.get("id")
+        sid = str(raw_sid or "").strip()
         if not sid:
             raise SystemExit("sources[] 有一项缺 id")
+        if not valid_id(raw_sid):
+            raise SystemExit("sources[%s].id=%r 非法：只允许字母、数字、下划线、点、连字符"
+                             "（^[A-Za-z0-9_.-]+$），不能用路径分隔符或 ..（id 会拼进 dl/ 文件名）"
+                             % (sid, raw_sid))
         if sid in ids:
             raise SystemExit("sources[] 的 id 重复：%s" % sid)
         ids.add(sid)
@@ -110,6 +133,16 @@ def load_footage(path):
         if kind not in ("video", "audio", "image"):
             raise SystemExit("sources[%s].kind=%r 非法（video / audio / image）"
                              % (sid, s.get("kind")))
+        # clean 的布尔值不能靠 bool() 猜：字符串 "false" 是真值，会被 F2/F3 当成"已核实干净"。
+        # 与 footageqa._clean_claim 同口径：不是 dict / 不是真布尔，直接当契约硬错误拒绝。
+        clean = s.get("clean")
+        if clean is not None:
+            if not isinstance(clean, dict):
+                raise SystemExit("sources[%s].clean 必须是对象（收到 %r）" % (sid, clean))
+            for ck in ("burned_subs", "watermark"):
+                if ck in clean and clean.get(ck) is not None and not isinstance(clean.get(ck), bool):
+                    raise SystemExit("sources[%s].clean.%s 必须是 true/false（收到 %r）"
+                                     % (sid, ck, clean.get(ck)))
     for ln in lines:
         shot = ln.get("shot")
         if not shot:
@@ -1363,17 +1396,29 @@ def _cache_key(items):
 
 
 def transcribe(media, work, *, model="small", lang="zh", force=False,
-               allow_missing=False, source_id=None):
+               allow_missing=False, source_id=None, words=False):
     """转写音轨/视频 -> work/transcripts/<key>.json，带内容指纹缓存。
 
-    缓存键 = 文件名 + 大小 + mtime + 模型 + 语种。改素材或换模型都不会复用旧转写
-    （"文件存在就用"这种缓存是会骗人的，TTS 那边踩过一次）。
+    缓存键 = 解析后的绝对路径 + 大小 + mtime_ns + 模型 + 语种。改素材或换模型都不会
+    复用旧转写（"文件存在就用"这种缓存是会骗人的，TTS 那边踩过一次）。
+    必须带路径：只按 basename+size+mtime 时，两个目录下同名同大小且恰好同一秒 mtime 的
+    文件会撞键，第二个文件直接拿到第一个的转写（src 还指着另一个文件）。
+
+    words=True（--asr-words）才请求词级时间戳，写顶层 "words": [{a,b,w}]（源时间轴绝对秒）。
+    默认 False：既有缓存键与输出结构逐字节不变（不把词级时间戳强加给所有调用方）。
+    词级时间戳是 roughcut 词级口癖/结巴与 EDL 词级不变量的输入；没有它时粗剪退化为
+    句级 + 能量/停顿规则（仍可用，只是句中停顿与切点切词看不到）。
     """
     media = Path(media)
     if not media.exists():
         raise SystemExit("要转写的文件不存在：%s" % media)
     st = media.stat()
-    key = _cache_key([media.name, st.st_size, int(st.st_mtime), model, lang])
+    try:
+        resolved = str(media.resolve())
+    except OSError:
+        resolved = os.path.abspath(str(media))
+    key = _cache_key([resolved, st.st_size, st.st_mtime_ns, model, lang]
+                     + (["words"] if words else []))
     out = Path(work) / "transcripts" / (key + ".json")
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and not force:
@@ -1416,17 +1461,26 @@ def transcribe(media, work, *, model="small", lang="zh", force=False,
     from faster_whisper import WhisperModel
     m = WhisperModel(model, device="cpu", compute_type="int8")
     it, info = m.transcribe(audio, language=(lang or None), vad_filter=True,
-                            beam_size=1, condition_on_previous_text=False)
-    segs = []
+                            beam_size=1, condition_on_previous_text=False,
+                            word_timestamps=bool(words))
+    segs, words_out = [], []
     for s in it:
         segs.append({"a": round(float(s.start), 2), "b": round(float(s.end), 2),
                      "t": (s.text or "").strip()})
+        if words:
+            for w in (getattr(s, "words", None) or []):
+                wt = str(getattr(w, "word", "") or "").strip()
+                if wt:
+                    words_out.append({"a": round(float(w.start), 3),
+                                      "b": round(float(w.end), 3), "w": wt})
         if len(segs) % 200 == 0:
             log("  [asr] %d 句 @ %.0fs" % (len(segs), time.time() - t0))
     data = {"schema": 1, "enabled": True, "src": str(media), "source_id": source_id,
             "dur": round(dur, 2), "model": model, "lang": lang,
             "lang_detected": getattr(info, "language", None),
             "cost_s": round(time.time() - t0, 1), "created": _now(), "segs": segs}
+    if words:
+        data["words"] = words_out
     out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     log("  [asr] %d 句 -> %s（%.0fs）" % (len(segs), out.name, data["cost_s"]))
     return data
@@ -1436,7 +1490,8 @@ def transcribe(media, work, *, model="small", lang="zh", force=False,
 # 6. locate：关键词定位（内容 -> 时间码）
 # ============================================================================
 
-def locate(transcript, keywords, *, n=12, min_dur=0.0, max_dur=60.0, window=None):
+def locate(transcript, keywords, *, n=12, min_dur=0.0, max_dur=60.0, window=None,
+           scenes=None):
     """在转写里按关键词找候选时间码，按命中数排序。
 
     中文关键词**不要走 shell 命令行参数**：Windows 控制台是 GBK，
@@ -1446,6 +1501,9 @@ def locate(transcript, keywords, *, n=12, min_dur=0.0, max_dur=60.0, window=None
 
     window=(a, b) 先把范围收敛到某段时间——比堆关键词有效得多
     （地名容易转错，"茅台/毛台"、"娄山关/楼山关"混着出现）。
+
+    scenes：detect_scenes 的返回或场景列表（可选）。给了就在命中里附 scene/scene_a/scene_b，
+    报告前面带 [镜N]；不给时输出与历史完全一致（关键词定位默认行为不变）。
     """
     segs = transcript.get("segs") or []
     hits = []
@@ -1463,6 +1521,12 @@ def locate(transcript, keywords, *, n=12, min_dur=0.0, max_dur=60.0, window=None
                       for j in range(max(0, i - 1), min(len(segs), i + 2)))
         hits.append({"a": s["a"], "b": s["b"], "text": text, "score": len(matched),
                      "matched": matched, "context": ctx[:160]})
+        if scenes is not None:
+            sc = scene_of(scenes, s["a"])
+            if sc is not None:
+                hits[-1].update({"scene": int(sc.get("i", 0)),
+                                 "scene_a": round(float(sc.get("a", 0.0)), 3),
+                                 "scene_b": round(float(sc.get("b", 0.0)), 3)})
     hits.sort(key=lambda h: (-h["score"], h["a"]))
     return hits[:n]
 
@@ -1476,12 +1540,1548 @@ def locate_report(hits, keywords=None):
         lines.append("（无命中。先确认转写是否覆盖该时间窗；中文关键词不要走 shell 参数）")
         return "\n".join(lines)
     for h in hits:
-        lines.append("%8.2f-%8.2f  score=%d  %s" % (h["a"], h["b"], h["score"], h["text"][:60]))
+        pre = ("[镜%02d] " % int(h["scene"])) if h.get("scene") is not None else ""
+        lines.append("%s%8.2f-%8.2f  score=%d  %s"
+                     % (pre, h["a"], h["b"], h["score"], h["text"][:60]))
     return "\n".join(lines)
 
 
 # ============================================================================
-# 7. selftest：素材缓存三件套的回归（--selftest 用）
+# 7. 粗剪决策层（roughcut）：静音 / 口癖 / 重拍 / 假起句 候选（P0-2）
+# ============================================================================
+# 定位：素材线原来的时间轴完全由旁白（TTS 实测时长）反推，没有"口播原片去停顿/
+# 去口癖/去重拍"这一层。真实口播素材里，停顿、口癖、重拍常占 10%–30% 时长；
+# 不先粗剪，成片要么拖沓，要么靠人手在几十个镜头里逐个猜切点。
+#
+# 纪律（为什么不是"扫描完直接剪"）：
+#   * 只产候选：本模块只回答"哪里值得剪、为什么、有多确定"，落 work/roughcut.json；
+#     只有 footage.py --stage roughcut --confirm（或人工把 confirmed 改成 true）之后，
+#     edl 才按 timemap 把 shot.at 从原片秒数映射到粗剪后的保留时间轴。
+#   * 硬上限：单源删除时长 > 35% 或删除区间 > 400 段直接拒绝（防参数写错把整片台词
+#     当"口癖"删光）；报错前先用 --list 看候选。
+#   * 接缝气口：句间停顿压到 0.17–0.30s（默认 pad_in=0.08 + pad_out=0.10 = 0.18s），
+#     句中停顿压到 0.05–0.15s（默认 0.05 + 0.06 = 0.11s）；和 F11 接缝静音同一目标。
+#   * 保护词：任何删除区间都会从"受保护语音区间"里扣掉——转写词级时间戳在就用词区间，
+#     没有就用整句区间；口癖/重拍只删明确标记的那一段，其余语音一律不碰。
+#   * 中文口癖表保守：只认**独立成句**或**句首**（且句首"那个/这个/然后/就是"这类
+#     必须紧跟标点，避免把"那个人"的"那个"当口癖）；句中出现一律不删。
+#
+# 借鉴（只借思路与阈值，Python 标准库 + numpy 重写，未搬运代码；许可为 MIT/兼容）：
+#   * ffmpeg-skill silence.rs：--list/--timemap/--audition/--max-cuts/--protect-ranges 语义；
+#   * ghost-editor takes.py / subcheck.py：重拍/假起句候选 + 置信度、接缝静音；
+#   * herk-edit-kit find-cut-candidates.mjs：结巴/立即重复/前缀 Jaccard 重拍，只提议不剪；
+#   * reels-edit joincheck.py：句间 0.17–0.30s / 句中 0.05–0.15s、底噪 + 6 dB 阈值；
+#   * contentskills edl.json：去停顿默认 padIn/padOut 保守气口。
+
+ROUGHCUT_SCHEMA = 1
+ROUGHCUT_MAX_REMOVE_RATIO = 0.35
+ROUGHCUT_MAX_REMOVE_SEGMENTS = 400
+ROUGHCUT_SEAM_SENTENCE = (0.17, 0.30)   # 句间接缝气口目标区间（joincheck 口径）
+ROUGHCUT_SEAM_INNER = (0.05, 0.15)      # 句中接缝气口目标区间
+
+ROUGHCUT_DEFAULT_PARAMS = {
+    # 句间：前一段语音结束后留 pad_in、下一段语音开始前留 pad_out，合计即接缝气口 0.18s。
+    "pad_in": 0.08, "pad_out": 0.10,
+    # 句中：合计 0.11s（落在 0.05–0.15s）。
+    "inner_pad_in": 0.05, "inner_pad_out": 0.06,
+    # 停顿超过阈值才压：<=0.45s 的句间呼吸 / <=0.30s 的句中停顿不动，避免把正常节奏剪碎。
+    "sentence_gap_max": 0.45, "inner_gap_max": 0.30,
+    "head_keep": 0.15, "tail_keep": 0.20, "edge_min_trim": 0.10,
+    "min_remove": 0.12,
+    "max_remove_ratio": ROUGHCUT_MAX_REMOVE_RATIO,
+    "max_remove_segments": ROUGHCUT_MAX_REMOVE_SEGMENTS,
+    "filler_lang": "zh", "extra_fillers": [], "keep_words": [],
+    "strip_fillers": True, "strip_takes": True, "compress_pauses": True,
+    "trim_edges": True,
+    "word_gap_max": 0.50,          # 词级结巴：相邻同词间隔 <0.5s
+    "retake_gap_max": 0.85,        # 紧邻重拍（herk 0.85s 口径）
+    "retake_long_gap": 2.50,       # 长间隔假起句（herk 0.85–2.5s + Jaccard 0.34）
+    "retake_sim": 0.34,
+    "retake_prefix_min": 2,
+    "noise_pct": 8.0,              # 底噪取第 8 百分位
+    "speech_margin_db": 6.0,       # 语音阈值 = 底噪 + 6 dB（joincheck 口径）
+    "speech_floor_db": -55.0,      # 数字静音（-90dBFS）时的阈值兜底
+    "min_speech": 0.08, "min_gap": 0.06,
+}
+
+# 中文口癖（保守）：独立成句 = 整段只有它；句首 = 出现于句首且有足够正文剩余。
+ZH_FILLER_STANDALONE = (
+    "嗯嗯", "啊啊", "嗯", "啊", "呃", "额", "唔", "哦", "噢", "哎", "诶", "唉",
+    "那个", "这个", "然后", "就是", "所以说", "怎么说呢", "就是那个",
+)
+ZH_FILLER_INTERJ = ("嗯", "啊", "呃", "额", "唔", "哦", "噢", "哎", "诶", "唉")
+ZH_FILLER_INITIAL = tuple(ZH_FILLER_INTERJ) + (
+    "那个", "这个", "就是", "就是说", "然后呢", "怎么说呢", "就是那个",
+)
+EN_FILLER_STANDALONE = ("um", "uh", "uhm", "erm", "hmm", "like", "you know",
+                        "so", "okay so", "i mean")
+EN_FILLER_INITIAL = EN_FILLER_STANDALONE
+_RC_PUNCT = set("，。！？；：、,.!?;:…—\"'“”‘’()（）[]【】 \t\u3000")
+
+
+class RoughcutCapError(ValueError):
+    """粗剪删除量超过硬上限（>35% 时长 / >400 段）。str(e) 是给人看的完整说明。"""
+
+
+def roughcut_params(**overrides):
+    """合并并校验粗剪参数。接缝目标必须落在 0.17–0.30（句间）/ 0.05–0.15（句中）内。"""
+    p = dict(ROUGHCUT_DEFAULT_PARAMS)
+    p["extra_fillers"] = list(p.get("extra_fillers") or [])
+    p["keep_words"] = list(p.get("keep_words") or [])
+    for k, v in (overrides or {}).items():
+        if v is None:
+            continue
+        if k not in ROUGHCUT_DEFAULT_PARAMS:
+            raise ValueError("roughcut 未知参数 %r（可选：%s）"
+                             % (k, "、".join(sorted(ROUGHCUT_DEFAULT_PARAMS))))
+        p[k] = v
+    for k in ("pad_in", "pad_out", "inner_pad_in", "inner_pad_out",
+              "sentence_gap_max", "inner_gap_max", "head_keep", "tail_keep",
+              "edge_min_trim", "min_remove", "max_remove_ratio", "word_gap_max",
+              "retake_gap_max", "retake_long_gap", "retake_sim", "noise_pct",
+              "speech_margin_db", "speech_floor_db", "min_speech", "min_gap"):
+        p[k] = float(p[k])
+    p["max_remove_segments"] = int(p["max_remove_segments"])
+    p["retake_prefix_min"] = int(p["retake_prefix_min"])
+    p["filler_lang"] = str(p.get("filler_lang") or "zh").strip().lower()
+    if p["filler_lang"] not in ("zh", "en", "none"):
+        raise ValueError("filler_lang 只能是 zh / en / none（收到 %r）" % p["filler_lang"])
+    if p["max_remove_segments"] <= 0:
+        raise ValueError("max_remove_segments 必须为正整数（收到 %r）" % p["max_remove_segments"])
+    if not (0.0 < p["max_remove_ratio"] <= 1.0):
+        raise ValueError("max_remove_ratio 必须落在 (0, 1]（收到 %r）" % p["max_remove_ratio"])
+    seam_s = p["pad_in"] + p["pad_out"]
+    if not (ROUGHCUT_SEAM_SENTENCE[0] - 1e-9 <= seam_s <= ROUGHCUT_SEAM_SENTENCE[1] + 1e-9):
+        raise ValueError("句间接缝 pad_in+pad_out=%.3fs 不在目标区间 [%.2f, %.2f]s 内"
+                         % (seam_s, ROUGHCUT_SEAM_SENTENCE[0], ROUGHCUT_SEAM_SENTENCE[1]))
+    seam_i = p["inner_pad_in"] + p["inner_pad_out"]
+    if not (ROUGHCUT_SEAM_INNER[0] - 1e-9 <= seam_i <= ROUGHCUT_SEAM_INNER[1] + 1e-9):
+        raise ValueError("句内接缝 inner_pad_in+inner_pad_out=%.3fs 不在目标区间 [%.2f, %.2f]s 内"
+                         % (seam_i, ROUGHCUT_SEAM_INNER[0], ROUGHCUT_SEAM_INNER[1]))
+    if p["pad_in"] < 0 or p["pad_out"] < 0 or p["inner_pad_in"] < 0 or p["inner_pad_out"] < 0:
+        raise ValueError("气口 pad 不能为负")
+    return p
+
+
+# ---------------------------------------------------------------- 能量 / 静音度量
+def frame_db(samples, sr=16000, hop=0.01):
+    """PCM（float，单声道；多声道按帧平均）-> 每 hop 秒一帧的 RMS dBFS（下限 -90）。
+
+    与 reels-edit joincheck / ghost-editor plan_cut 同口径：10 ms 非重叠帧；
+    不引 librosa / silero，纯 numpy。"""
+    import numpy as np
+    x = np.asarray(samples, dtype=np.float32)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    x = x.ravel()
+    hop_n = max(1, int(round(float(hop) * float(sr))))
+    if x.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    n = int(np.ceil(x.size / float(hop_n)))
+    pad = n * hop_n - x.size
+    xd = np.pad(x.astype(np.float64), (0, pad)).reshape(n, hop_n)
+    rms = np.sqrt(np.mean(xd * xd, axis=1))
+    db = 20.0 * np.log10(np.maximum(rms, 1e-9))
+    return np.maximum(db, -90.0).astype(np.float32)
+
+
+def frame_noise_floor(db, noise_pct=8.0):
+    """底噪估计：dB 帧的第 noise_pct 百分位（默认第 8 百分位；不被长静音拉低到 -90）。"""
+    import numpy as np
+    a = np.asarray(db, dtype=np.float32)
+    if a.size == 0:
+        return -90.0
+    pct = min(100.0, max(0.0, float(noise_pct)))
+    return float(np.percentile(a, pct))
+
+
+def speech_regions(db, hop=0.01, *, noise_floor_db=None, noise_pct=8.0,
+                   margin_db=6.0, floor_db=-55.0, min_speech=0.08, min_gap=0.06):
+    """dB 帧数组 -> 语音岛 [(a, b)]（秒）。阈值 = max(底噪 + margin_db, floor_db)。"""
+    import numpy as np
+    a = np.asarray(db, dtype=np.float32)
+    if a.size == 0:
+        return []
+    nf = frame_noise_floor(a, noise_pct) if noise_floor_db is None else float(noise_floor_db)
+    thr = max(nf + float(margin_db), float(floor_db))
+    above = a >= thr
+    runs, start = [], None
+    for i in range(a.size):
+        if above[i]:
+            if start is None:
+                start = i
+        elif start is not None:
+            runs.append((start * hop, i * hop))
+            start = None
+    if start is not None:
+        runs.append((start * hop, a.size * hop))
+    merged = []
+    for r in runs:
+        if merged and r[0] - merged[-1][1] < float(min_gap):
+            merged[-1] = (merged[-1][0], r[1])
+        else:
+            merged.append(r)
+    return [(round(x, 3), round(y, 3)) for x, y in merged if y - x >= float(min_speech)]
+
+
+def measure_speech(audio_path, *, sr=16000, hop=0.01, params=None):
+    """解音轨算 10ms 能量 -> 语音岛 + 底噪/阈值（粗剪与 F11 共用的度量入口）。"""
+    p = params or ROUGHCUT_DEFAULT_PARAMS
+    samples = _decode_pcm(audio_path, sr=sr)
+    db = frame_db(samples, sr=sr, hop=hop)
+    nf = frame_noise_floor(db, p.get("noise_pct", 8.0))
+    thr = max(nf + float(p.get("speech_margin_db", 6.0)), float(p.get("speech_floor_db", -55.0)))
+    speech = speech_regions(db, hop=hop, noise_floor_db=nf,
+                            margin_db=float(p.get("speech_margin_db", 6.0)),
+                            floor_db=float(p.get("speech_floor_db", -55.0)),
+                            min_speech=float(p.get("min_speech", 0.08)),
+                            min_gap=float(p.get("min_gap", 0.06)))
+    return {"speech": speech, "dur": round(samples.size / float(sr), 3),
+            "noise_floor_db": round(nf, 2), "threshold_db": round(thr, 2),
+            "frames": int(db.size), "hop": hop}
+
+
+def measure_seam_gap(db, hop, boundary, *, threshold_db, lookback=1.2, lookahead=1.2):
+    """在 dB 帧上量 boundary 附近的接缝静音：前一段语音结束 -> 后一段语音开始。
+
+    前后各回看 / 前看 lookback/lookahead 秒；两边都找到过阈值帧才算测到，
+    否则返回 None（没测到 != 静音为 0）。voice 跨过边界时接缝按 0 计。"""
+    import numpy as np
+    a = np.asarray(db, dtype=np.float32)
+    if a.size == 0:
+        return None
+    idx = int(round(float(boundary) / float(hop)))
+    lo = max(0, idx - int(round(float(lookback) / float(hop))))
+    hi = min(a.size, idx + int(round(float(lookahead) / float(hop))) + 1)
+    if hi <= lo:
+        return None
+    prev_i = None
+    for i in range(min(idx, a.size) - 1, lo - 1, -1):
+        if a[i] >= threshold_db:
+            prev_i = i
+            break
+    next_i = None
+    for i in range(max(0, idx), hi):
+        if a[i] >= threshold_db:
+            next_i = i
+            break
+    if prev_i is None or next_i is None:
+        return None
+    prev_end = (prev_i + 1) * float(hop)
+    next_start = next_i * float(hop)
+    return {"seam_s": round(max(0.0, next_start - prev_end), 3),
+            "prev_end": round(prev_end, 3), "next_start": round(next_start, 3)}
+
+
+# ---------------------------------------------------------------- 文本 / 区间小工具
+def _rc_norm(text):
+    """归一化：只留字母数字（中文按字），小写。"""
+    out = []
+    for ch in str(text or ""):
+        if ch.isalnum():
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def _rc_bigrams(norm):
+    if len(norm) < 2:
+        return {norm} if norm else set()
+    return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+
+def _rc_sim(a, b):
+    ba, bb = _rc_bigrams(a), _rc_bigrams(b)
+    if not ba or not bb:
+        return 0.0
+    return len(ba & bb) / float(len(ba | bb))
+
+
+def _rc_merge_intervals(intervals, gap=1e-6):
+    xs = sorted((float(a), float(b)) for a, b in intervals if float(b) - float(a) > 1e-9)
+    out = []
+    for a, b in xs:
+        if out and a <= out[-1][1] + gap:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _rc_subtract(a, b, spans):
+    """(a,b) 减去若干保护区 -> 剩余片段列表（保护词不变量的执行点）。"""
+    pieces = [(float(a), float(b))]
+    for p0, p1 in _rc_merge_intervals(spans or []):
+        nxt = []
+        for x0, x1 in pieces:
+            if p1 <= x0 or p0 >= x1:
+                nxt.append((x0, x1))
+                continue
+            if p0 > x0:
+                nxt.append((x0, min(p0, x1)))
+            if p1 < x1:
+                nxt.append((max(p1, x0), x1))
+        pieces = nxt
+    return [(x0, x1) for x0, x1 in pieces if x1 - x0 > 1e-6]
+
+
+def _rc_clean_intervals(items, dur):
+    out = []
+    for it in items or []:
+        if isinstance(it, dict):
+            a, b = it.get("a", it.get("orig_a")), it.get("b", it.get("orig_b"))
+        elif isinstance(it, (list, tuple)) and len(it) >= 2:
+            a, b = it[0], it[1]
+        else:
+            continue
+        try:
+            a_f, b_f = float(a), float(b)
+        except (TypeError, ValueError):
+            continue
+        a_f = max(0.0, min(float(dur), a_f))
+        b_f = max(0.0, min(float(dur), b_f))
+        if b_f - a_f > 1e-6:
+            out.append((a_f, b_f))
+    return _rc_merge_intervals(out)
+
+
+def _rc_segs(transcript):
+    segs = []
+    for s in (transcript or {}).get("segs") or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            a, b = float(s.get("a")), float(s.get("b"))
+        except (TypeError, ValueError):
+            continue
+        if not (b > a):
+            continue
+        segs.append({"a": round(a, 3), "b": round(b, 3),
+                     "t": str(s.get("t") if s.get("t") is not None else (s.get("text") or "")).strip()})
+    segs.sort(key=lambda x: (x["a"], x["b"]))
+    return segs
+
+
+def _rc_word_entry(w):
+    if isinstance(w, dict):
+        a = w.get("a", w.get("start"))
+        b = w.get("b", w.get("end"))
+        t = w.get("w", w.get("word", w.get("text", "")))
+    elif isinstance(w, (list, tuple)) and len(w) >= 3:
+        a, b, t = w[0], w[1], w[2]
+    else:
+        return None
+    try:
+        a_f, b_f = float(a), float(b)
+    except (TypeError, ValueError):
+        return None
+    if not (b_f > a_f):
+        return None
+    return {"a": round(a_f, 3), "b": round(b_f, 3), "w": str(t or "").strip()}
+
+
+def _rc_words(transcript):
+    """取词级时间戳（源时间轴绝对秒）：优先顶层 words，其次 segs[].words。"""
+    raw = (transcript or {}).get("words")
+    docs = []
+    if isinstance(raw, (list, tuple)) and raw:
+        docs.extend(raw)
+    else:
+        for s in (transcript or {}).get("segs") or []:
+            if isinstance(s, dict) and isinstance(s.get("words"), (list, tuple)):
+                docs.extend(s["words"])
+    out = []
+    for w in docs:
+        e = _rc_word_entry(w)
+        if e is not None:
+            out.append(e)
+    out.sort(key=lambda x: (x["a"], x["b"]))
+    return out
+
+
+def _rc_words_by_seg(segs, words):
+    out = {}
+    for w in words or []:
+        mid = (w["a"] + w["b"]) / 2.0
+        for i, s in enumerate(segs):
+            if s["a"] - 0.02 <= mid <= s["b"] + 0.02:
+                out.setdefault(i, []).append(w)
+                break
+    return out
+
+
+def _rc_filler_tables(lang, extra=()):
+    lang = str(lang or "zh").strip().lower()
+    if lang == "none":
+        standalone, initial, interj = (), (), ()
+    elif lang == "en":
+        standalone, initial, interj = EN_FILLER_STANDALONE, EN_FILLER_INITIAL, ()
+    else:
+        standalone, initial, interj = ZH_FILLER_STANDALONE, ZH_FILLER_INITIAL, ZH_FILLER_INTERJ
+    extra_t = tuple(str(x) for x in (extra or ()) if str(x).strip())
+    standalone = tuple(sorted(tuple(standalone) + extra_t, key=len, reverse=True))
+    initial = tuple(sorted(tuple(initial) + extra_t, key=len, reverse=True))
+    return standalone, initial, set(interj), set(extra_t)
+
+
+def _rc_filler_prefix_match(raw, token, lang, is_interj=False, is_extra=False):
+    """句首口癖匹配：返回 (是否命中, 剩余正文)。保守规则：剩余正文 >=2 字；
+    "那个/这个/然后/就是"这类实词义口癖必须紧跟标点/空白（防"那个人"被删）。"""
+    t = str(raw or "").strip()
+    if not t:
+        return False, ""
+    if lang == "en":
+        f = str(token).lower()
+        if not t.lower().startswith(f):
+            return False, ""
+        rem = t[len(f):]
+        if rem and rem[0].isalnum():
+            return False, ""
+        if len(_rc_norm(rem)) < 2:
+            return False, ""
+        return True, rem
+    f = str(token)
+    if not t.startswith(f):
+        return False, ""
+    rem = t[len(f):]
+    if len(_rc_norm(rem)) < 2:
+        return False, ""
+    if is_interj or is_extra:
+        return True, rem
+    if rem[:1] in _RC_PUNCT:
+        return True, rem
+    return False, ""
+
+
+def _rc_filler_candidates(segs, words, params):
+    """返回 (候选列表, 警告列表)。整段口癖 whole=True（段级删除）；句首口癖只删前缀词，
+    时长优先用词级时间戳；没有词级时间戳时按字数占整句比例估算并记警告（不装精确）。"""
+    lang = params["filler_lang"]
+    standalone, initial, interj, extra_set = _rc_filler_tables(lang, params.get("extra_fillers"))
+    out, warnings = [], []
+    if not standalone and not initial:
+        return out, warnings
+    keep_norm = {_rc_norm(k) for k in (params.get("keep_words") or []) if _rc_norm(k)}
+    standalone_norm = {_rc_norm(x) for x in standalone}
+    interj_norm = {_rc_norm(x) for x in interj}
+    seg_words = _rc_words_by_seg(segs, words)
+    for i, s in enumerate(segs):
+        norm = _rc_norm(s["t"])
+        if not norm or norm in keep_norm:
+            continue
+        if norm in standalone_norm:
+            conf = "high" if norm in interj_norm else "medium"
+            out.append({"seg": i, "a": s["a"], "b": s["b"], "token": s["t"].strip(),
+                        "confidence": conf, "whole": True,
+                        "detail": "整句只有口癖「%s」" % s["t"].strip()[:12]})
+            continue
+        raw = s["t"].strip()
+        for f in initial:
+            fn = _rc_norm(f)
+            if not fn or fn in keep_norm:
+                continue
+            ok, _rem = _rc_filler_prefix_match(raw, f, lang, f in interj,
+                                               f in extra_set)
+            if not ok:
+                continue
+            cut_end, src = None, ""
+            ws = seg_words.get(i) or []
+            if ws:
+                acc, cnt = "", 0
+                for w in ws:
+                    wn = _rc_norm(w["w"])
+                    if not wn:
+                        continue
+                    if (acc + wn) == fn:
+                        acc += wn
+                        cnt += 1
+                        cut_end = w["b"]
+                        src = "words"
+                        break
+                    if fn.startswith(acc + wn):
+                        acc += wn
+                        cnt += 1
+                        continue
+                    break
+            if cut_end is None:
+                cut_end = s["a"] + (s["b"] - s["a"]) * (len(fn) / float(len(norm)))
+                src = "ratio"
+                warnings.append("口癖「%s」@%.2fs 无词级时间戳：切点按字数占比估算（%.3fs），可能有 ±1 字误差"
+                                % (f, s["a"], cut_end))
+            if cut_end <= s["a"] + 0.02:
+                cut_end = min(s["b"], s["a"] + 0.02)
+            out.append({"seg": i, "a": s["a"], "b": round(cut_end, 3), "token": f,
+                        "confidence": "medium", "whole": False,
+                        "detail": "句首口癖「%s」（%s）"
+                                  % (f, "词级时间戳" if src == "words" else "按字数占比估算")})
+            break
+    return out, warnings
+
+
+def _rc_min_conf(confs):
+    order = {"high": 0, "medium": 1, "low": 2}
+    vals = [c for c in confs if c in order]
+    if not vals:
+        return "medium"
+    return sorted(vals, key=lambda c: order[c])[0]
+
+
+def _rc_retake_candidates(segs, params):
+    """相邻句重拍 / 假起句候选。返回 (removed_whole, review)。
+
+    删前留后：后一句内容 >= 前一句 80% 且相同/前缀/相似 -> 删前一句；后一句明显更短
+    （可能被放弃的重起）-> 只进 review（不自动删），并以仍完整的前一句继续当参照。"""
+    removed, review = {}, []
+    if not params.get("strip_takes") or len(segs) < 2:
+        return removed, review
+    gap_max = float(params["retake_gap_max"])
+    long_gap = float(params["retake_long_gap"])
+    sim_thr = float(params["retake_sim"])
+    prefix_min = int(params["retake_prefix_min"])
+    keep_norm = {_rc_norm(k) for k in (params.get("keep_words") or []) if _rc_norm(k)}
+    last_kept = 0
+    for i in range(1, len(segs)):
+        prev, cur = segs[last_kept], segs[i]
+        pn, cn = _rc_norm(prev["t"]), _rc_norm(cur["t"])
+        if len(pn) < 2 or len(cn) < 1 or pn in keep_norm or cn in keep_norm:
+            last_kept = i
+            continue
+        gap = cur["a"] - prev["b"]
+        if gap < -0.05:
+            last_kept = i
+            continue
+        same = pn == cn
+        prefix = (cn.startswith(pn) or pn.startswith(cn)) and min(len(pn), len(cn)) >= max(2, prefix_min)
+        sim = _rc_sim(pn, cn)
+        if same:
+            conf, kind = "high", "retake"
+        elif gap <= gap_max:
+            if cn.startswith(pn) and len(cn) >= len(pn) and len(pn) >= prefix_min:
+                conf, kind = "high", "retake"
+            elif prefix or sim >= 0.60:
+                conf, kind = "medium", "retake"
+            elif sim >= sim_thr and len(pn) >= 4:
+                conf, kind = "low", "retake"
+            else:
+                last_kept = i
+                continue
+        elif gap <= long_gap:
+            if cn.startswith(pn) and len(cn) >= len(pn) and len(pn) >= prefix_min:
+                conf, kind = "medium", "false_start"
+            elif sim >= sim_thr and len(pn) >= 4:
+                conf, kind = "low", "false_start"
+            else:
+                last_kept = i
+                continue
+        else:
+            last_kept = i
+            continue
+        detail = ("前一句「%s」（%.2f–%.2fs）与后一句「%s」（%.2f–%.2fs）%s，间隔 %.2fs，相似度 %.2f"
+                  % (prev["t"][:24], prev["a"], prev["b"], cur["t"][:24], cur["a"], cur["b"],
+                     "完全相同" if same else ("前缀重拍" if prefix else "内容相近"),
+                     max(0.0, gap), sim))
+        if len(cn) < 0.8 * len(pn):
+            # 后一句明显更短：更像被放弃的重起；删前会丢信息 -> 只复核，且不把短句当新参照
+            review.append({"seg": i, "a": cur["a"], "b": cur["b"], "reason": kind,
+                           "confidence": "low", "recommend": "review",
+                           "detail": detail + "；后一句更短，可能是被放弃的重起——默认不删，请人工试听决定删哪一句"})
+            continue
+        rec = {"seg": last_kept, "a": prev["a"], "b": prev["b"], "reason": kind,
+               "confidence": conf, "recommend": "cut" if conf in ("high", "medium") else "review",
+               "detail": detail, "keep_seg": i}
+        if rec["recommend"] == "cut":
+            removed[last_kept] = rec
+        else:
+            review.append(rec)
+        last_kept = i
+    return removed, review
+
+
+def _rc_word_stutter_candidates(words, params):
+    """词级结巴：相邻同词且间隔 <= word_gap_max -> 删前一个（连续 3 个同词删前两个）。"""
+    out = []
+    if not words or not params.get("strip_takes"):
+        return out
+    gap_max = float(params["word_gap_max"])
+    keep_norm = {_rc_norm(k) for k in (params.get("keep_words") or []) if _rc_norm(k)}
+    prev = None
+    for w in words:
+        wn = _rc_norm(w["w"])
+        if prev is not None:
+            pn = _rc_norm(prev["w"])
+            gap = w["a"] - prev["b"]
+            if wn and wn == pn and wn not in keep_norm and -0.05 <= gap <= gap_max:
+                out.append({"a": prev["a"], "b": prev["b"], "reason": "stutter",
+                            "confidence": "high", "detail":
+                            "词级结巴：连续两个「%s」（间隔 %.2fs）→ 删前一个"
+                            % (prev["w"], max(0.0, gap))})
+        prev = w
+    return out
+
+
+def _rc_group_bounds(prev_end, next_start, g0_a, g1_b, p, dur):
+    """整段删除 [g0_a, g1_b] 的展开边界：把被删段连同它两侧的停顿一起收进删除区间，
+    但给相邻保留语音留出目标气口（句间 pad_in+pad_out=0.18s）。"""
+    target = p["pad_in"] + p["pad_out"]
+    if prev_end is None and next_start is None:
+        return 0.0, dur
+    if prev_end is None:
+        gap_after = max(0.0, next_start - g1_b)
+        keep_after = min(gap_after, target)
+        return 0.0, max(0.0, next_start - keep_after)
+    if next_start is None:
+        gap_before = max(0.0, g0_a - prev_end)
+        keep_before = min(gap_before, target)
+        return min(dur, prev_end + keep_before), dur
+    gap_before = max(0.0, g0_a - prev_end)
+    gap_after = max(0.0, next_start - g1_b)
+    want_before = min(gap_before, p["pad_in"])
+    want_after = target - want_before
+    if want_after > gap_after:
+        want_after = gap_after
+        want_before = min(gap_before, target - want_after)
+    lo = prev_end + want_before
+    hi = next_start - want_after
+    if lo > g0_a:
+        lo = g0_a
+    if hi < g1_b:
+        hi = g1_b
+    return max(0.0, min(dur, lo)), max(0.0, min(dur, hi))
+
+
+def _rc_complement(removes, dur):
+    out, cur = [], 0.0
+    for r in removes:
+        if r["a"] - cur > 1e-4:
+            out.append({"a": round(cur, 3), "b": round(r["a"], 3)})
+        cur = max(cur, r["b"])
+    if dur - cur > 1e-4:
+        out.append({"a": round(cur, 3), "b": round(dur, 3)})
+    return out
+
+
+def scan_source(transcript=None, *, dur=None, speech=None, db=None, hop=0.01, sr=16000,
+                audio_path=None, params=None, source_id=None):
+    """粗剪候选扫描（单源；纯逻辑可离线测试，音频路径可选）。
+
+    语音依据优先级：audio_path（ffmpeg 解 PCM -> 10ms 能量 -> 语音岛）> speech=[(a,b)]
+    > db=[...]（10ms dBFS 帧）> transcript.segs（只用转写也能跑，但看不到句中停顿）。
+    返回 {source, dur, keeps, removes, review, reasons, confidence, timemap, stats, cut_warnings}。
+    只产候选：不抛硬上限错误（由 enforce_roughcut_caps 在确认/落盘时统一拦）。"""
+    p = roughcut_params(**(params or {}))
+    segs = _rc_segs(transcript)
+    words = _rc_words(transcript)
+    dur_v = dur
+    if dur_v is None:
+        dur_v = float((transcript or {}).get("dur") or 0.0)
+    if not dur_v:
+        cands = [s["b"] for s in segs] + [w["b"] for w in words]
+        if speech:
+            cands += [float(x[1]) for x in speech]
+        elif db is not None and len(db):
+            cands.append(len(db) * hop)
+        dur_v = max(cands) if cands else 0.0
+    dur_v = round(float(dur_v), 3)
+    if dur_v <= 0:
+        raise ValueError("roughcut 需要正的源时长（dur）或非空 transcript/speech/db")
+    cut_warnings = []
+    meta = {"speech_source": None, "noise_floor_db": None, "threshold_db": None}
+    if speech is None and db is None and audio_path:
+        ms = measure_speech(audio_path, sr=sr, hop=hop, params=p)
+        speech = ms["speech"]
+        meta.update({"speech_source": "energy", "noise_floor_db": ms["noise_floor_db"],
+                     "threshold_db": ms["threshold_db"]})
+        if not dur or abs(ms["dur"] - dur_v) > 0.5:
+            if ms["dur"] > 0:
+                dur_v = round(float(ms["dur"]), 3)
+    elif speech is None and db is not None:
+        nf = frame_noise_floor(db, p["noise_pct"])
+        thr = max(nf + p["speech_margin_db"], p["speech_floor_db"])
+        speech = speech_regions(db, hop=hop, noise_floor_db=nf,
+                                margin_db=p["speech_margin_db"], floor_db=p["speech_floor_db"],
+                                min_speech=p["min_speech"], min_gap=p["min_gap"])
+        meta.update({"speech_source": "energy", "noise_floor_db": round(nf, 2),
+                     "threshold_db": round(thr, 2)})
+    elif speech is not None:
+        meta["speech_source"] = "given"
+        if not speech and (segs or words):
+            # 外部给的语音岛为空 + 有转写：退回转写区间（否则静音/极低音量音频会让粗剪
+            # 静默产出 0 候选，看起来像"没什么可剪"——实际是能量阈值没测到语音）。
+            speech = [(s["a"], s["b"]) for s in segs] if segs else [(w["a"], w["b"]) for w in words]
+            meta["speech_source"] = "transcript_fallback"
+            cut_warnings.append("能量/给定语音岛为空：改用转写句区间当语音岛（停顿/口癖/重拍仍按转写判断）")
+    else:
+        if segs:
+            speech = [(s["a"], s["b"]) for s in segs]
+        elif words:
+            speech = [(w["a"], w["b"]) for w in words]
+        else:
+            speech = []
+        meta["speech_source"] = "transcript"
+        if segs and not words:
+            cut_warnings.append("没有音频能量/词级时间戳：句中停顿看不到，只按转写句边界压缩句间停顿")
+    if not speech and (segs or words):
+        # 能量分支（audio_path / db）测出 0 个语音岛但转写有内容：音频可能是数字静音/极低音量，
+        # 退回转写句区间当语音岛并显式告警（不静默产出 0 候选冒充"无需粗剪"）。
+        speech = [(s["a"], s["b"]) for s in segs] if segs else [(w["a"], w["b"]) for w in words]
+        meta["speech_source"] = "transcript_fallback"
+        cut_warnings.append("能量检测没有语音岛（音轨静音/音量过低？）：退回转写句区间当语音岛，请核对音轨")
+    speech_raw = _rc_clean_intervals(speech, dur_v)
+
+    # ---- 1) 段级候选：重拍 / 假起句（整句）与口癖 ----
+    retake_removed, review = _rc_retake_candidates(segs, p)
+    filler_cands, filler_warn = _rc_filler_candidates(segs, words, p)
+    cut_warnings.extend(filler_warn)
+    whole_removed = dict(retake_removed)
+    partial_cands = []
+    for fc in filler_cands:
+        if fc["seg"] in whole_removed:
+            continue
+        if fc["whole"]:
+            whole_removed[fc["seg"]] = {"seg": fc["seg"], "a": fc["a"], "b": fc["b"],
+                                         "reason": "filler", "confidence": fc["confidence"],
+                                         "detail": fc["detail"]}
+        else:
+            partial_cands.append({"seg": None, "a": fc["a"], "b": fc["b"], "reason": "filler",
+                                  "confidence": fc["confidence"], "detail": fc["detail"]})
+    # 词级结巴（只在有词级时间戳时可用）
+    for st in _rc_word_stutter_candidates(words, p):
+        a, b = float(st["a"]), float(st["b"])
+        if any(wx["a"] - 1e-6 <= a and b <= wx["b"] + 1e-6 for wx in partial_cands):
+            continue
+        partial_cands.append({"seg": None, "a": round(a, 3), "b": round(b, 3),
+                              "reason": "stutter", "confidence": st["confidence"],
+                              "detail": st["detail"]})
+
+    # ---- 2) 受保护语音区间（= 不被任何删除碰到的部分） ----
+    partial_spans = _rc_merge_intervals([(c["a"], c["b"]) for c in partial_cands])
+    seg_words = _rc_words_by_seg(segs, words)
+    protected = []
+    for i, s in enumerate(segs):
+        if i in whole_removed:
+            continue
+        ws = seg_words.get(i) or []
+        my_partial = [(a, b) for a, b in partial_spans if b > s["a"] + 1e-6 and a < s["b"] - 1e-6]
+        if ws:
+            for w in ws:
+                mid = (w["a"] + w["b"]) / 2.0
+                if any(a - 1e-6 <= mid <= b + 1e-6 for a, b in my_partial):
+                    continue
+                protected.append((w["a"], w["b"]))
+        elif my_partial:
+            end_cut = max(b for _, b in my_partial)
+            if s["b"] - end_cut > 1e-6:
+                protected.append((end_cut, s["b"]))
+        else:
+            protected.append((s["a"], s["b"]))
+    protected = _rc_merge_intervals(protected)
+
+    # ---- 3) 整段删除的展开（连同两侧停顿收进同一个删除区间） ----
+    removed_idx = sorted(whole_removed.keys())
+    groups = []
+    for idx in removed_idx:
+        if groups and idx == groups[-1][-1] + 1:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+    group_records = []
+    for grp in groups:
+        g0, g1 = grp[0], grp[-1]
+        prev_end = None
+        for k in range(g0 - 1, -1, -1):
+            if k not in whole_removed:
+                prev_end = segs[k]["b"]
+                break
+        next_start = None
+        for k in range(g1 + 1, len(segs)):
+            if k not in whole_removed:
+                next_start = segs[k]["a"]
+                break
+        lo, hi = _rc_group_bounds(prev_end, next_start, segs[g0]["a"], segs[g1]["b"], p, dur_v)
+        recs = [whole_removed[k] for k in grp]
+        main = max(recs, key=lambda r: (r["b"] - r["a"]))
+        seam = 0.0
+        if prev_end is not None:
+            seam += max(0.0, lo - prev_end)
+        if next_start is not None:
+            seam += max(0.0, next_start - hi)
+        if prev_end is not None and next_start is not None and seam < 0.05:
+            cut_warnings.append("删除「%s」后自然接缝仅 %.2fs（<0.05s）：两侧几乎无停顿，确认听感"
+                                % (main["reason"], seam))
+        detail = "；".join(r["detail"] for r in recs[:2])
+        if len(recs) > 2:
+            detail += "；等 %d 段" % len(recs)
+        group_records.append({"a": round(lo, 3), "b": round(hi, 3), "reason": main["reason"],
+                              "confidence": _rc_min_conf([r["confidence"] for r in recs]),
+                              "detail": detail, "seam_s": round(seam, 3), "segs": list(grp)})
+
+    # ---- 4) 停顿压缩（在保留语音岛之间的静音缝上） ----
+    seed_removes = _rc_merge_intervals([(r["a"], r["b"]) for r in group_records] + partial_spans)
+    islands = []
+    for a, b in speech_raw:
+        for x0, x1 in _rc_subtract(a, b, seed_removes):
+            if x1 - x0 >= 0.03:
+                islands.append((x0, x1))
+    islands = _rc_merge_intervals(islands)
+    pause_cands = []
+    warned_within = False
+    if p["compress_pauses"] and len(islands) >= 2:
+        for k in range(len(islands) - 1):
+            a, b = islands[k][1], islands[k + 1][0]
+            if b - a <= 0.02:
+                continue
+            mid = (a + b) / 2.0
+            inside_seg = any(s["a"] < mid < s["b"] for s in segs)
+            kind = "within" if inside_seg else "sentence"
+            gap_max = p["inner_gap_max"] if kind == "within" else p["sentence_gap_max"]
+            if b - a <= gap_max + 1e-9:
+                continue
+            if kind == "within" and segs and not words:
+                if not warned_within:
+                    cut_warnings.append("句中停顿（%.2fs @%.2fs）没有词级时间戳：转写整句受保护，未压缩"
+                                        "（要压句中停顿请给转录加 --asr-words 重转）" % (b - a, a))
+                    warned_within = True
+                continue
+            pin = p["inner_pad_in"] if kind == "within" else p["pad_in"]
+            pout = p["inner_pad_out"] if kind == "within" else p["pad_out"]
+            ra, rb = max(0.0, a + pin), min(dur_v, b - pout)
+            if rb - ra < p["min_remove"]:
+                continue
+            for x0, x1 in _rc_subtract(ra, rb, protected):
+                if x1 - x0 < p["min_remove"]:
+                    continue
+                if any(x0 < e1 - 1e-6 and x1 > e0 + 1e-6 for e0, e1 in seed_removes):
+                    continue
+                seam_s = round((x0 - a) + (b - x1), 3)
+                conf = "high" if (b - a) >= gap_max + 0.15 else "medium"
+                pause_cands.append({"a": round(x0, 3), "b": round(x1, 3), "reason": "pause",
+                                    "confidence": conf, "kind": kind, "seam_s": seam_s,
+                                    "detail": "%s停顿 %.2fs → 保留气口 %.2fs（目标区间 %s）"
+                                              % ("句中" if kind == "within" else "句间", b - a, seam_s,
+                                                 "0.05–0.15s" if kind == "within" else "0.17–0.30s")})
+
+    # ---- 5) 首尾静音裁短 ----
+    edge_cands = []
+    if p["trim_edges"] and islands:
+        first, last = islands[0][0], islands[-1][1]
+        if first - p["head_keep"] >= p["edge_min_trim"]:
+            for x0, x1 in _rc_subtract(0.0, first - p["head_keep"], protected + seed_removes):
+                if x1 - x0 < p["edge_min_trim"]:
+                    continue
+                if any(x0 < e1 - 1e-6 and x1 > e0 + 1e-6 for e0, e1 in seed_removes):
+                    continue
+                edge_cands.append({"a": 0.0 if x0 < 1e-6 else round(x0, 3), "b": round(x1, 3),
+                                   "reason": "lead_silence", "confidence": "high",
+                                   "detail": "片头静音 %.2fs → 保留 %.2fs 引子" % (first, first - x1),
+                                   "seam_s": round(first - x1, 3)})
+        if dur_v - last - p["tail_keep"] >= p["edge_min_trim"]:
+            for x0, x1 in _rc_subtract(last + p["tail_keep"], dur_v, protected + seed_removes):
+                if x1 - x0 < p["edge_min_trim"]:
+                    continue
+                if any(x0 < e1 - 1e-6 and x1 > e0 + 1e-6 for e0, e1 in seed_removes):
+                    continue
+                edge_cands.append({"a": round(x0, 3), "b": round(x1, 3),
+                                   "reason": "tail_silence", "confidence": "high",
+                                   "detail": "片尾静音 %.2fs → 保留 %.2fs 收尾" % (dur_v - last, dur_v - x0),
+                                   "seam_s": round(dur_v - x0, 3)})
+
+    # ---- 6) 统一归一：硬保护扣减 -> 合并 -> 补集 keeps/timemap ----
+    raw = group_records + partial_cands + pause_cands + edge_cands
+    normalized = []
+    for c in raw:
+        a = max(0.0, min(dur_v, float(c["a"])))
+        b = max(0.0, min(dur_v, float(c["b"])))
+        if b - a <= 1e-6:
+            continue
+        for x0, x1 in _rc_subtract(a, b, protected):
+            if x1 - x0 >= 0.02:
+                rec = dict(c)
+                rec["a"] = round(x0, 3)
+                rec["b"] = round(x1, 3)
+                normalized.append(rec)
+    normalized.sort(key=lambda r: (r["a"], r["b"]))
+    final_removes = []
+    for r in normalized:
+        if final_removes and r["a"] <= final_removes[-1]["b"] + 0.002:
+            prev = final_removes[-1]
+            if r["b"] > prev["b"]:
+                prev["b"] = r["b"]
+            if r.get("detail") and r["detail"] not in prev.get("detail", ""):
+                prev["detail"] = (prev.get("detail") or "") + "；" + r["detail"]
+            prev["confidence"] = _rc_min_conf([prev.get("confidence"), r.get("confidence")])
+            if prev.get("reason") == "pause" and r.get("reason") != "pause":
+                prev["reason"] = r["reason"]
+        else:
+            final_removes.append(r)
+    for r in final_removes:
+        r["source"] = source_id
+        r["recommend"] = "cut"
+        r.setdefault("confidence", "medium")
+    keep_pairs = _rc_complement(final_removes, dur_v)
+    keeps = [{"source": source_id, "a": k["a"], "b": k["b"]} for k in keep_pairs]
+    timemap = []
+    out_t = 0.0
+    for k in keep_pairs:
+        d = round(k["b"] - k["a"], 3)
+        timemap.append({"source": source_id, "orig_a": k["a"], "orig_b": k["b"],
+                        "out_a": round(out_t, 3), "out_b": round(out_t + d, 3), "dur": d})
+        out_t += d
+    review_out = []
+    for r in review:
+        rr = dict(r)
+        rr["source"] = source_id
+        rr.setdefault("recommend", "review")
+        review_out.append(rr)
+    total_removed = round(sum(r["b"] - r["a"] for r in final_removes), 3)
+    kept = round(out_t, 3)
+    reasons, sec_by_reason = {}, {}
+    conf_counts = {"high": 0, "medium": 0, "low": 0}
+    for r in final_removes:
+        reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
+        sec_by_reason[r["reason"]] = round(sec_by_reason.get(r["reason"], 0.0) + (r["b"] - r["a"]), 3)
+        c = r.get("confidence") or "medium"
+        conf_counts[c] = conf_counts.get(c, 0) + 1
+    weights = {"high": 1.0, "medium": 0.75, "low": 0.4}
+    overall = (round(sum(weights.get(r.get("confidence"), 0.75) * (r["b"] - r["a"])
+                         for r in final_removes) / total_removed, 2)
+               if total_removed > 1e-9 else None)
+    stats = {"total": dur_v, "kept": kept, "removed": total_removed,
+             "removed_ratio": round(total_removed / dur_v, 4),
+             "removed_segments": len(final_removes), "keeps_segments": len(keeps),
+             "review_segments": len(review_out),
+             "speech_source": meta.get("speech_source"),
+             "noise_floor_db": meta.get("noise_floor_db"),
+             "threshold_db": meta.get("threshold_db")}
+    return {"source": source_id, "dur": dur_v, "keeps": keeps, "removes": final_removes,
+            "review": review_out, "reasons": reasons, "removed_sec_by_reason": sec_by_reason,
+            "confidence": dict(conf_counts, overall=overall),
+            "timemap": timemap, "stats": stats, "cut_warnings": cut_warnings,
+            "speech_source": meta.get("speech_source"),
+            "noise_floor_db": meta.get("noise_floor_db"),
+            "threshold_db": meta.get("threshold_db")}
+
+
+def roughcut_confirm_sig(doc):
+    """候选签名：只哈希删除/保留区间、参数与源时长——重扫同一批候选签名不变，
+    确认状态可保留；候选一变签名就变，旧的 confirmed 失效、edl 旧映射也被 F10 抓到。"""
+    def _r(x):
+        try:
+            return round(float(x), 3)
+        except (TypeError, ValueError):
+            return 0.0
+    payload = {
+        "removes": [[str(r.get("source") or ""), _r(r.get("a")), _r(r.get("b")),
+                     str(r.get("reason") or "")] for r in (doc or {}).get("removes") or []],
+        "keeps": [[str(k.get("source") or ""), _r(k.get("a")), _r(k.get("b"))]
+                  for k in (doc or {}).get("keeps") or []],
+        "params": (doc or {}).get("params") or {},
+        "sources": {str(sid): _r((s or {}).get("dur", 0.0))
+                    for sid, s in ((doc or {}).get("sources") or {}).items()},
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def enforce_roughcut_caps(doc):
+    """硬上限：删除占比 > max_remove_ratio 或删除区间 > max_remove_segments -> RoughcutCapError。
+    报错文案点名先 --list 看候选并给出调参方向（不静默截断、不偷偷放行）。"""
+    caps = (doc or {}).get("caps") or {}
+    if caps.get("ok", True):
+        return doc
+    raise RoughcutCapError(
+        "粗剪删除量超过硬上限：%s。\n"
+        "  拒绝写入 confirmed=true。先 --stage roughcut --list 看候选；确认是口癖/重拍规则误杀后"
+        "调 --filler-lang none / --max-remove-ratio / --max-cuts，或先用 --list 人工挑段。"
+        % "；".join(caps.get("violations") or ["（无明细）"]))
+
+
+def confirm_roughcut(doc, by="cli", note=""):
+    """显式确认：硬上限通过才写 confirmed=true / confirmed_at；不通过抛 RoughcutCapError。"""
+    enforce_roughcut_caps(doc)
+    out = dict(doc)
+    out["confirmed"] = True
+    out["confirmed_at"] = _now()
+    out["confirmed_by"] = str(by or "cli")
+    if note:
+        out["confirm_note"] = str(note)
+    out.setdefault("candidate_sig", roughcut_confirm_sig(out))
+    return out
+
+
+def build_roughcut(source_inputs, *, params=None, confirmed=False, notes=None):
+    """多源汇总 -> work/roughcut.json 结构。source_inputs: [{source, transcript, dur,
+    speech, db, audio}]（audio 给了且没 speech/db 时现场解码量能量）。
+
+    顶层契约：schema / params / keeps / removes / review / timemap / reasons / confidence /
+    sources / stats / caps / cut_warnings / confirmed / candidate_sig / created。
+    硬上限只写进 caps（不在这里抛）：调用方要先把候选落盘/打印，再 enforce/confirm。"""
+    p = roughcut_params(**(params or {}))
+    per = []
+    for item in source_inputs or []:
+        sid = str(item.get("source") or item.get("id") or "")
+        if not sid:
+            raise ValueError("roughcut source_inputs 每项需要 source（源 id）")
+        per.append(scan_source(item.get("transcript"), dur=item.get("dur"),
+                               speech=item.get("speech"), db=item.get("db"),
+                               hop=float(item.get("hop", 0.01)), sr=int(item.get("sr", 16000)),
+                               audio_path=item.get("audio"), params=p, source_id=sid))
+    keeps, removes, review, timemap = [], [], [], []
+    reasons, sec_by_reason = {}, {}
+    conf_counts = {"high": 0, "medium": 0, "low": 0}
+    sources, cut_warnings = {}, []
+    for r in per:
+        sid = r["source"]
+        keeps.extend(r["keeps"])
+        removes.extend(r["removes"])
+        review.extend(r["review"])
+        timemap.extend(r["timemap"])
+        for k, v in (r.get("reasons") or {}).items():
+            reasons[k] = reasons.get(k, 0) + int(v)
+        for k, v in (r.get("removed_sec_by_reason") or {}).items():
+            sec_by_reason[k] = round(sec_by_reason.get(k, 0.0) + float(v), 3)
+        for k in ("high", "medium", "low"):
+            conf_counts[k] += int((r.get("confidence") or {}).get(k) or 0)
+        st = r["stats"]
+        sources[sid] = {"dur": r["dur"], "kept": st["kept"], "removed": st["removed"],
+                        "removed_ratio": st["removed_ratio"],
+                        "removed_segments": st["removed_segments"],
+                        "keeps_segments": st["keeps_segments"],
+                        "review_segments": st["review_segments"],
+                        "speech_source": st.get("speech_source"),
+                        "noise_floor_db": st.get("noise_floor_db"),
+                        "threshold_db": st.get("threshold_db")}
+        for w in r.get("cut_warnings") or []:
+            cut_warnings.append({"source": sid, "warning": w})
+    total = round(sum(s["dur"] for s in sources.values()), 3)
+    removed_total = round(sum(s["removed"] for s in sources.values()), 3)
+    kept_total = round(sum(s["kept"] for s in sources.values()), 3)
+    n_seg = len(removes)
+    total_ratio = round(removed_total / total, 4) if total > 0 else 0.0
+    weights = {"high": 1.0, "medium": 0.75, "low": 0.4}
+    overall = (round(sum(weights.get(r.get("confidence"), 0.75) * (r["b"] - r["a"]) for r in removes)
+                     / removed_total, 2) if removed_total > 1e-9 else None)
+    stats = {"total": total, "kept": kept_total, "removed": removed_total,
+             "removed_ratio": total_ratio, "removed_segments": n_seg,
+             "keeps_segments": len(keeps), "review_segments": len(review),
+             "sources": len(sources)}
+    violations = []
+    for sid, s in sources.items():
+        if s["dur"] > 0 and s["removed_ratio"] > p["max_remove_ratio"] + 1e-9:
+            violations.append("%s 删除占比 %.1f%% > 上限 %.1f%%（删 %.2fs / 共 %.2fs）"
+                              % (sid, s["removed_ratio"] * 100.0, p["max_remove_ratio"] * 100.0,
+                                 s["removed"], s["dur"]))
+    if len(sources) > 1 and total_ratio > p["max_remove_ratio"] + 1e-9:
+        violations.append("全片删除占比 %.1f%% > 上限 %.1f%%"
+                          % (total_ratio * 100.0, p["max_remove_ratio"] * 100.0))
+    if n_seg > p["max_remove_segments"]:
+        violations.append("删除区间 %d 段 > 上限 %d 段" % (n_seg, p["max_remove_segments"]))
+    caps = {"max_remove_ratio": p["max_remove_ratio"],
+            "max_remove_segments": p["max_remove_segments"],
+            "seam_sentence": list(ROUGHCUT_SEAM_SENTENCE),
+            "seam_within": list(ROUGHCUT_SEAM_INNER),
+            "ok": not violations, "violations": violations}
+    doc = {"schema": ROUGHCUT_SCHEMA, "version": "roughcut-1", "created": _now(),
+           "params": p, "keeps": keeps, "removes": removes, "review": review,
+           "timemap": timemap, "reasons": reasons, "removed_sec_by_reason": sec_by_reason,
+           "confidence": dict(conf_counts, overall=overall),
+           "sources": sources, "stats": stats, "caps": caps,
+           "cut_warnings": cut_warnings, "notes": list(notes or []),
+           "confirmed": False}
+    doc["candidate_sig"] = roughcut_confirm_sig(doc)
+    if confirmed:
+        return confirm_roughcut(doc)
+    return doc
+
+
+def load_roughcut(path):
+    """读 work/roughcut.json；不存在 / 坏 JSON / 结构不对 -> None（调用方按未粗剪处理）。"""
+    p = Path(str(path))
+    if not p.is_file():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or int(d.get("schema") or 0) != ROUGHCUT_SCHEMA:
+        return None
+    if not isinstance(d.get("timemap"), list) or not isinstance(d.get("sources"), dict):
+        return None
+    return d
+
+
+def _rc_timemap_for(doc, source):
+    return [e for e in ((doc or {}).get("timemap") or [])
+            if str(e.get("source") or "") == str(source)]
+
+
+def roughcut_kept_duration(doc, source):
+    """该源粗剪后的总时长（秒）；源不在粗剪里返回 None。"""
+    sid = str(source)
+    entries = _rc_timemap_for(doc, sid)
+    if entries:
+        return round(max(float(e.get("out_b", 0.0)) for e in entries), 3)
+    s = ((doc or {}).get("sources") or {}).get(sid)
+    if isinstance(s, dict) and s.get("kept") is not None:
+        return round(float(s["kept"]), 3)
+    return None
+
+
+def roughcut_map_time(doc, source, t, snap="forward"):
+    """原片秒数 -> 粗剪后保留时间轴的秒数（timemap 映射）。
+
+    snap：落在删除区间/越界时 'forward'（默认，吸附到下一个保留段起点，适合镜头入点）、
+    'backward'（上一保留段终点）、'nearest'、None（返回 None）。
+    该源不在粗剪 timemap 里返回 None（调用方视为"这个源没粗剪"，按恒等处理）。"""
+    entries = _rc_timemap_for(doc, source)
+    tf = float(t)
+    if not entries:
+        s = ((doc or {}).get("sources") or {}).get(str(source))
+        if isinstance(s, dict) and s.get("kept") is not None \
+                and abs(float(s.get("dur", 0.0)) - float(s.get("kept", 0.0))) < 1e-6:
+            return round(tf, 4)
+        return None
+    eps = 1e-6
+    for e in entries:
+        oa, ob = float(e["orig_a"]), float(e["orig_b"])
+        if oa - eps <= tf <= ob + eps:
+            oa2 = min(max(tf, oa), ob)
+            return round(float(e["out_a"]) + (oa2 - oa), 4)
+    if snap is None:
+        return None
+    before = [e for e in entries if float(e["orig_b"]) <= tf + eps]
+    after = [e for e in entries if float(e["orig_a"]) >= tf - eps]
+    if snap == "backward":
+        if before:
+            return round(float(before[-1]["out_b"]), 4)
+        return round(float(after[0]["out_a"]), 4) if after else None
+    if snap == "nearest":
+        b = float(before[-1]["orig_b"]) if before else None
+        a = float(after[0]["orig_a"]) if after else None
+        if b is not None and (a is None or (tf - b) <= (a - tf)):
+            return round(float(before[-1]["out_b"]), 4)
+        return round(float(after[0]["out_a"]), 4) if after else None
+    if after:
+        return round(float(after[0]["out_a"]), 4)
+    return round(float(entries[-1]["out_b"]), 4) if before else None
+
+
+def roughcut_unmap_time(doc, source, t):
+    """粗剪后保留时间轴 -> 原片秒数（逆向映射，F10/词级切点检查用）；越界返回 None。"""
+    entries = _rc_timemap_for(doc, source)
+    if not entries:
+        return None
+    tf = float(t)
+    for e in entries:
+        oa_out, ob_out = float(e["out_a"]), float(e["out_b"])
+        # 输出时间轴的接缝处（前段 out_b == 后段 out_a）归**后一段**起点：与剪辑口径一致，
+        # 也保证 orig->out->orig 往返在采样点 out_a 上回到本段 orig_a 而不是上一段 orig_b。
+        if oa_out - 1e-6 <= tf < ob_out - 1e-6:
+            tf2 = min(max(tf, oa_out), ob_out)
+            return round(float(e["orig_a"]) + (tf2 - oa_out), 4)
+    last = entries[-1]
+    if abs(tf - float(last["out_b"])) <= 1e-6:
+        return round(float(last["orig_b"]), 4)
+    return None
+
+
+def format_roughcut_report(doc):
+    """--list 的人读文本：逐条删/审/告警/硬上限结论（与 work/roughcut.json 同源）。"""
+    p = doc.get("params") or {}
+    lines = ["粗剪候选（候选只列不删；--confirm 后才写 confirmed=true 供 edl 映射）"]
+    lines.append("参数：口癖表=%s；句间气口 %.2f+%.2f=%.2fs；句中气口 %.2f+%.2f=%.2fs；"
+                 "上限 删除占比≤%.0f%% / 区间≤%d 段"
+                 % (p.get("filler_lang"), float(p.get("pad_in", 0.0)), float(p.get("pad_out", 0.0)),
+                    float(p.get("pad_in", 0.0)) + float(p.get("pad_out", 0.0)),
+                    float(p.get("inner_pad_in", 0.0)), float(p.get("inner_pad_out", 0.0)),
+                    float(p.get("inner_pad_in", 0.0)) + float(p.get("inner_pad_out", 0.0)),
+                    float(p.get("max_remove_ratio", 0.0)) * 100.0,
+                    int(p.get("max_remove_segments", 0))))
+    for sid, s in (doc.get("sources") or {}).items():
+        lines.append("")
+        lines.append("### 源 %s  原长 %.2fs → 保留 %.2fs（删 %.2fs / %.1f%%，%d 段删除；语音依据 %s）"
+                     % (sid, float(s.get("dur", 0.0)), float(s.get("kept", 0.0)),
+                        float(s.get("removed", 0.0)), float(s.get("removed_ratio", 0.0)) * 100.0,
+                        int(s.get("removed_segments", 0)), s.get("speech_source") or "-"))
+        for r in [x for x in doc.get("removes") or [] if str(x.get("source")) == sid]:
+            lines.append("  [删] %8.3f–%8.3f (%5.2fs)  %-13s %-6s  %s"
+                         % (float(r["a"]), float(r["b"]), float(r["b"]) - float(r["a"]),
+                            r.get("reason"), r.get("confidence"), r.get("detail", "")))
+    if not doc.get("removes"):
+        lines.append("  （没有需要删的候选）")
+    if doc.get("review"):
+        lines.append("")
+        lines.append("待人工复核（review，不会自动删）：")
+        for r in doc["review"]:
+            lines.append("  [?] %s %8.3f–%8.3f  %-11s %-6s  %s"
+                         % (r.get("source"), float(r["a"]), float(r["b"]),
+                            r.get("reason"), r.get("confidence"), r.get("detail", "")))
+    for w in doc.get("cut_warnings") or []:
+        lines.append("  [warn] %s：%s" % (w.get("source"), w.get("warning")))
+    caps = doc.get("caps") or {}
+    if caps.get("ok"):
+        lines.append("硬上限：OK（删除占比与段数均在限内）")
+    else:
+        lines.append("硬上限：不通过 —— " + "；".join(caps.get("violations") or []))
+    return "\n".join(lines)
+
+
+def roughcut_audition(footage, doc, work, *, seam_pad=0.7, max_clips=40):
+    """--audition：为每个接缝导出试听片段（前段结尾 seam_pad 秒 + 后段开头 seam_pad 秒拼起来）
+    与切点帧联系表 -> work/roughcut_audition/（wav + png + sheet.png + manifest.json）。
+    用 numpy 切片原音轨写 24k 单声道 wav（不依赖网络/额外编码器）；帧用 filmkit.snap。
+    只导出前 max_clips 个接缝，截断写进 manifest（不静默漏）。"""
+    import wave
+    import numpy as np
+    work = Path(work)
+    outdir = work / "roughcut_audition"
+    outdir.mkdir(parents=True, exist_ok=True)
+    srcs = source_map(footage)
+    clips, skipped, joins = [], [], []
+    for sid in (doc.get("sources") or {}):
+        if sid not in srcs:
+            skipped.append("%s：footage.json 里没有这个源" % sid)
+            continue
+        path = source_path(footage, srcs[sid])
+        if not path.exists():
+            skipped.append("%s：文件不存在 %s" % (sid, path))
+            continue
+        try:
+            rec = probe_file(path)
+        except SystemExit:
+            rec = {}
+        if not rec.get("has_audio"):
+            skipped.append("%s：没有音轨，跳过试听" % sid)
+            continue
+        tm = sorted(_rc_timemap_for(doc, sid), key=lambda e: float(e.get("orig_a", 0.0)))
+        for k in range(len(tm) - 1):
+            joins.append({"source": sid, "path": str(path), "is_video": bool(rec.get("video")),
+                          "dur": float(rec.get("dur") or 0.0),
+                          "prev_end": float(tm[k]["orig_b"]), "next_start": float(tm[k + 1]["orig_a"]),
+                          "join_out": float(tm[k + 1]["out_a"]), "idx": len(joins)})
+    total_seams = len(joins)
+    truncated = total_seams > int(max_clips)
+    audio_cache = {}
+    sr = 24000
+    for j in joins[:int(max_clips)]:
+        sid = j["source"]
+        p, q = float(j["prev_end"]), float(j["next_start"])
+        if sid not in audio_cache:
+            try:
+                audio_cache[sid] = _decode_pcm(j["path"], sr=sr)
+            except SystemExit as exc:
+                skipped.append("%s：解码失败 %s" % (sid, exc))
+                audio_cache[sid] = None
+        samples = audio_cache[sid]
+        if samples is None:
+            continue
+        a0 = max(0, int(round((p - seam_pad) * sr)))
+        a1 = min(samples.size, max(0, int(round(p * sr))))
+        b0 = min(samples.size, max(0, int(round(q * sr))))
+        b1 = min(samples.size, int(round((q + seam_pad) * sr)))
+        parts = []
+        if a1 > a0:
+            parts.append(samples[a0:a1])
+        if b1 > b0:
+            parts.append(samples[b0:b1])
+        if not parts:
+            skipped.append("接缝 #%03d（%s @%.2fs）：原音轨切不出片段" % (j["idx"], sid, q))
+            continue
+        seg = np.concatenate(parts)
+        wav = outdir / ("seam_%03d_%s_%08.2fs.wav" % (j["idx"], sid, q))
+        pcm = (np.clip(seg, -1.0, 1.0) * 32767.0).astype(np.int16)
+        with wave.open(str(wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(pcm.tobytes())
+        frame = None
+        if j["is_video"]:
+            png = outdir / ("seam_%03d_%s_%08.2fs.png" % (j["idx"], sid, q))
+            try:
+                t_snap = min(max(0.0, q + 0.05), max(0.0, j["dur"] - 0.05))
+                filmkit.snap(j["path"], t_snap, str(png))
+                if png.is_file():
+                    frame = str(png)
+            except Exception as exc:  # noqa: BLE001 —— 抽帧失败只影响联系表，不丢试听片段
+                skipped.append("接缝 #%03d 抽帧失败：%s" % (j["idx"], exc))
+        rem = None
+        for r in doc.get("removes") or []:
+            if str(r.get("source")) == sid and abs(float(r["a"]) - p) < 0.01 \
+                    and abs(float(r["b"]) - q) < 0.01:
+                rem = {"a": r["a"], "b": r["b"], "reason": r.get("reason"),
+                       "confidence": r.get("confidence"), "detail": r.get("detail")}
+                break
+        clips.append({"idx": j["idx"], "source": sid, "join_orig": round(q, 3),
+                      "join_out": round(j["join_out"], 3), "wav": str(wav),
+                      "frame": frame, "remove": rem})
+    sheet = None
+    frames = [c for c in clips if c.get("frame")]
+    if frames:
+        try:
+            from PIL import Image, ImageDraw
+            cols, tw = 4, 320
+            im0 = Image.open(frames[0]["frame"])
+            th = max(2, int(round(tw * im0.height / float(im0.width))))
+            rows = (len(frames) + cols - 1) // cols
+            bar = 34
+            sh = Image.new("RGB", (cols * tw, rows * (th + bar)), (10, 11, 13))
+            dr = ImageDraw.Draw(sh)
+            for i, c in enumerate(frames):
+                im = Image.open(c["frame"]).convert("RGB").resize((tw, th), Image.LANCZOS)
+                x, y = (i % cols) * tw, (i // cols) * (th + bar)
+                sh.paste(im, (x, y))
+                dr.text((x + 6, y + th + 6),
+                        "#%03d %s orig %.2fs -> out %.2fs"
+                        % (c["idx"], c["source"], c["join_orig"], c["join_out"]),
+                        fill=(230, 230, 230))
+            sheet_p = outdir / "sheet.png"
+            sh.save(str(sheet_p))
+            sheet = str(sheet_p)
+        except Exception as exc:  # noqa: BLE001 —— 缺 PIL/坏帧只跳过联系表
+            skipped.append("联系表生成失败：%s" % exc)
+            sheet = None
+    manifest = {"schema": 1, "created": _now(), "seam_pad": float(seam_pad),
+                "clips": clips, "total_seams": total_seams, "truncated": truncated,
+                "max_clips": int(max_clips), "skipped": skipped, "sheet": sheet}
+    (outdir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return manifest
+
+
+# ============================================================================
+# 8. 镜头边界索引（scdet）与按镜头定位（P1-3）
+# ============================================================================
+# 为什么：关键词 locate 只能回答"哪一句转了写什么"，回答不了"这句落在第几个镜头里"；
+# 长素材内部的硬切点是人工填 lines[].shot.at 时最缺的信息。这里用 ffmpeg 内置 scdet
+# （零新依赖）建镜头边界索引，按 (路径, size, mtime_ns, threshold, min_duration) 走
+# cache_key 复用（与转写/下载缓存同一套 TTL 与目录）。定位仍默认走关键词：--by-scene
+# 是显式开关，不改变既有 --stage locate --keywords 的输出。
+# 借鉴：HKUDS/VideoAgent scenes.py（MIT）的 scdet 命令形态与"镜头边界=可复用索引"。
+SCENES_SCHEMA = 1
+SCDET_THRESHOLD = 10.0
+SCENES_MIN_DURATION = 1.0
+_SCDET_TIME_RE = re.compile(r"lavfi\.scd\.time\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+_SHOWINFO_PTS_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def _scdet_run(path, threshold):
+    """跑 ffmpeg scdet -> (切点秒列表, stderr, backend)。老 ffmpeg 没有 scdet 时退回
+    select(scene)+showinfo（阈值按 scdet=10 折算成 scene=0.3），仍然只用 ffmpeg 内置滤镜。"""
+    vf = "scale='min(iw,320)':-2,scdet=threshold=%g:sc_pass=1" % float(threshold)
+    p = filmkit._run([filmkit.FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
+                      "-an", "-vf", vf, "-f", "null", "-"])
+    err = (p.stderr or b"").decode("utf-8", "replace")
+    if p.returncode == 0:
+        cuts = [float(m.group(1)) for m in _SCDET_TIME_RE.finditer(err)]
+        return cuts, err, "scdet"
+    low = err.lower()
+    if "scdet" in low and ("no such filter" in low or "not found" in low):
+        vf2 = "scale='min(iw,320)':-2,select='gt(scene,0.3)',showinfo"
+        p2 = filmkit._run([filmkit.FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
+                           "-an", "-vf", vf2, "-f", "null", "-"])
+        err2 = (p2.stderr or b"").decode("utf-8", "replace")
+        if p2.returncode == 0:
+            cuts = []
+            for line in err2.splitlines():
+                if "showinfo" in line and "pts_time" in line:
+                    m = _SHOWINFO_PTS_RE.search(line)
+                    if m:
+                        cuts.append(float(m.group(1)))
+            return cuts, err2, "showinfo"
+        raise SystemExit("镜头边界检测失败（scdet 不可用，showinfo 回退也失败，rc=%d）：%s"
+                         % (p2.returncode, err2.strip()[-400:]))
+    raise SystemExit("镜头边界检测失败（ffmpeg rc=%d）：%s" % (p.returncode, err.strip()[-400:]))
+
+
+def detect_scenes(path, *, threshold=SCDET_THRESHOLD, min_duration=SCENES_MIN_DURATION,
+                  work=None, force=False, cache=True, dur=None):
+    """镜头边界索引（scdet，默认 threshold=10、最短 1s）-> work/scenes.json 的数据源。
+
+    缓存：cache_key("scenes", {解析路径, size, mtime_ns, threshold, min_duration}) 存
+    <cache_root>/；命中返回 cached=True。图片源返回空 scenes（is_image=True，不报错）。
+    返回值 {schema, src, dur, threshold, min_duration, backend, cuts, raw_cuts, scenes, cached}；
+    scenes=[{i, a, b, dur}]，边界处归后一镜。"""
+    p = Path(str(path))
+    if not p.exists():
+        raise SystemExit("要建镜头索引的素材不存在：%s" % p)
+    threshold = float(threshold)
+    min_duration = float(min_duration)
+    resolved = str(p.resolve())
+    if p.suffix.lower() in IMAGE_EXT:
+        return {"schema": SCENES_SCHEMA, "src": resolved, "is_image": True, "dur": 0.0,
+                "threshold": threshold, "min_duration": min_duration, "backend": None,
+                "cuts": [], "raw_cuts": [], "scenes": [], "cached": False, "created": _now()}
+    st = p.stat()
+    key = cache_key("scenes", {"path": resolved, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                               "threshold": threshold, "min_duration": min_duration})
+    root = cache_root(work=work, enabled=cache)
+    if root is not None and not force:
+        hit = cache_lookup(root, key, ".json")
+        if hit is not None:
+            try:
+                data = json.loads(Path(str(hit)).read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("scenes"), list):
+                    out = dict(data)
+                    out["cached"] = True
+                    return out
+            except (OSError, ValueError):
+                pass
+            cache_drop(root, key, ".json")
+    dur_v = dur
+    if dur_v is None:
+        try:
+            dur_v = filmkit.media_dur_checked(str(p), "镜头索引")
+        except RuntimeError:
+            try:
+                dur_v = float(probe_file(p).get("dur") or 0.0)
+            except SystemExit:
+                dur_v = 0.0
+    dur_v = round(float(dur_v or 0.0), 3)
+    raw_cuts, _err, backend = _scdet_run(p, threshold)
+    if dur_v <= 0 and raw_cuts:
+        dur_v = round(max(raw_cuts), 3)
+    dedup = []
+    for t in sorted(raw_cuts):
+        t = round(float(t), 3)
+        if t <= 0.0 or (dur_v and t >= dur_v - 0.02):
+            continue
+        if dedup and abs(t - dedup[-1]) < 0.05:
+            continue
+        dedup.append(t)
+    cuts, prev = [], 0.0
+    for t in dedup:
+        if t - prev >= min_duration and (not dur_v or dur_v - t >= min_duration):
+            cuts.append(t)
+            prev = t
+    bounds = [0.0] + cuts + ([dur_v] if dur_v else [])
+    scenes = []
+    for i in range(len(bounds) - 1):
+        a, b = round(bounds[i], 3), round(bounds[i + 1], 3)
+        if b - a > 1e-6:
+            scenes.append({"i": len(scenes), "a": a, "b": b, "dur": round(b - a, 3)})
+    data = {"schema": SCENES_SCHEMA, "src": resolved, "is_image": False, "dur": dur_v,
+            "threshold": threshold, "min_duration": min_duration, "backend": backend,
+            "cuts": cuts, "raw_cuts": dedup, "scenes": scenes, "created": _now(),
+            "cached": False}
+    if root is not None:
+        try:
+            if force:
+                cache_drop(root, key, ".json")
+            cache_json(root, key, lambda: {k: v for k, v in data.items() if k != "cached"},
+                       extra={"kind": "scenes", "src": resolved})
+        except OSError as exc:
+            log("  [WARN] 镜头索引缓存写入失败（不影响本次）：%s" % exc)
+    return data
+
+
+def scene_of(scenes, t):
+    """t 落在哪一镜（边界处归后一镜）；scenes 可传 detect_scenes 返回或场景列表。"""
+    if isinstance(scenes, dict):
+        scenes = scenes.get("scenes") or []
+    items = list(scenes or [])
+    tf = float(t)
+    for s in items:
+        a, b = float(s.get("a", 0.0)), float(s.get("b", 0.0))
+        if a - 1e-6 <= tf < b - 1e-6:
+            return s
+    if items and abs(tf - float(items[-1].get("b", 0.0))) <= 1e-6:
+        return items[-1]
+    return None
+
+
+def locate_by_scene(scenes, transcript=None, keywords=None):
+    """镜头边界 + 转写文本对齐：每镜一行 {i, a, b, dur, text, segs, hits}。
+    没有 transcript 时 text 为空（纯画面镜头表）；keywords 只统计命中数（不过滤行）。"""
+    if isinstance(scenes, dict):
+        scenes = scenes.get("scenes") or []
+    segs = _rc_segs(transcript) if transcript else []
+    kws = [str(k) for k in (keywords or []) if str(k)]
+    rows = []
+    for s in scenes or []:
+        a, b = float(s.get("a", 0.0)), float(s.get("b", 0.0))
+        inside, texts, hits = [], [], 0
+        for sg in segs:
+            mid = (sg["a"] + sg["b"]) / 2.0
+            overlap = min(b, sg["b"]) - max(a, sg["a"])
+            if (a <= mid < b) or (overlap > 0.25 * (sg["b"] - sg["a"])):
+                inside.append({"a": sg["a"], "b": sg["b"], "t": sg["t"]})
+                texts.append(sg["t"])
+                hits += sum(1 for k in kws if k and k in sg["t"])
+        rows.append({"i": s.get("i", len(rows)), "a": round(a, 3), "b": round(b, 3),
+                     "dur": round(b - a, 3), "text": " ".join(texts)[:200],
+                     "segs": inside, "hits": hits})
+    return rows
+
+
+def scene_report(rows, source=None, keywords=None):
+    """locate_by_scene 的行 -> 人读文本（--by-scene 打印用）。"""
+    lines = []
+    if source:
+        lines.append("### %s" % source)
+    if keywords:
+        lines.append("关键词: %s" % " / ".join(keywords))
+    if not rows:
+        lines.append("（没有镜头）")
+        return "\n".join(lines)
+    for r in rows:
+        line = "[镜 %02d] %8.2f-%8.2f (%5.2fs)" % (int(r["i"]), float(r["a"]), float(r["b"]), float(r["dur"]))
+        if keywords:
+            line += "  hits=%d" % int(r.get("hits") or 0)
+        if r.get("text"):
+            line += "  " + str(r["text"])[:60]
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def load_transcripts(work):
+    """读 work/transcripts/*.json（跳过 index.json；enabled=false 的跳过记录不算）。"""
+    tdir = Path(str(work)) / "transcripts"
+    out = []
+    if not tdir.is_dir():
+        return out
+    for p in sorted(tdir.glob("*.json")):
+        if p.name == "index.json":
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("enabled") is not False:
+            out.append(d)
+    return out
+
+
+def match_transcript(transcripts, source_id, path=None):
+    """转写 -> 源：先 source_id；再 src 解析路径相同；再同名 stem（仅在转写无 source_id 时）。"""
+    sid = str(source_id or "")
+    for d in transcripts or []:
+        if str(d.get("source_id") or "") == sid:
+            return d
+    if path is not None:
+        try:
+            target = os.path.normcase(str(Path(str(path)).resolve()))
+        except OSError:
+            target = os.path.normcase(os.path.abspath(str(path)))
+        for d in transcripts or []:
+            src = d.get("src")
+            if not src:
+                continue
+            try:
+                cur = os.path.normcase(str(Path(str(src)).resolve()))
+            except OSError:
+                cur = os.path.normcase(os.path.abspath(str(src)))
+            if cur == target:
+                return d
+        for d in transcripts or []:
+            src = d.get("src")
+            if not src or d.get("source_id"):
+                continue
+            if Path(str(src)).stem == Path(str(path)).stem:
+                return d
+    return None
+
+
+# ============================================================================
+# 9. selftest：素材缓存三件套的回归（--selftest 用）
 # ============================================================================
 
 def _selftest():

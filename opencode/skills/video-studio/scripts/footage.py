@@ -24,7 +24,10 @@ render.py 是"每一帧由代码画出来"的生产线（画面 100% 可控、�
     probe       素材体检（时长/分辨率/有无音轨）-> work/sources.json
     fetch       下载/落地素材 -> dl/ 或 sources[].path
     transcribe  转写 -> work/transcripts/*.json（定位镜头用；可 --allow-missing-asr 跳过）
+    roughcut    口播粗剪候选（停顿/口癖/重拍/假起句）-> work/roughcut.json（只列不删；
+                --confirm 后才被 edl 按 timemap 消费；--list / --audition 先看/试听）
     locate      关键词检索 -> 打印候选时间码（据此填 lines[].shot.at）
+                --by-scene：ffmpeg scdet 镜头边界索引 -> work/scenes.json
     tts         逐句旁白 + 实测时长 -> work/tts/、work/tts.json
     edl         时间轴 + EDL -> work/timeline.json、work/edl.json（越界镜头在这里拦住）
     cut         按 EDL 切镜（统一画幅 + 抽原声）-> work/segs/
@@ -161,7 +164,8 @@ def st_transcribe(foot, work, args):
         out[sid] = footagekit.transcribe(path, work, model=args.model, lang=args.lang,
                                          force=args.force,
                                          allow_missing=args.allow_missing_asr,
-                                         source_id=sid)
+                                         source_id=sid,
+                                         words=bool(getattr(args, "asr_words", False)))
     _write_json(work / "transcripts" / "index.json",
                 {k: {"segs": len(v.get("segs") or []), "dur": v.get("dur"),
                      "enabled": v.get("enabled")} for k, v in out.items()})
@@ -169,10 +173,15 @@ def st_transcribe(foot, work, args):
 
 
 def st_locate(foot, work, args):
-    log("== locate 关键词定位")
-    if not args.keywords:
+    by_scene = bool(getattr(args, "by_scene", False))
+    kws = [k.strip() for k in str(args.keywords or "").replace("，", ",").split(",") if k.strip()]
+    if not kws and not by_scene:
         raise SystemExit("--stage locate 需要 --keywords（逗号分隔，如 茅台,娄山关）"
-                         "  —— 关键词走 Python 内部字符串，不要经 shell 参数（Windows 控制台 GBK 会乱码）")
+                         "  —— 关键词走 Python 内部字符串，不要经 shell 参数（Windows 控制台 GBK 会乱码）；"
+                         "只想看镜头边界索引请加 --by-scene")
+    if by_scene:
+        return _locate_by_scene(foot, work, args, kws)
+    log("== locate 关键词定位")
     tdir = work / "transcripts"
     if not tdir.exists():
         raise SystemExit("缺转写目录：先跑 --stage transcribe")
@@ -185,11 +194,18 @@ def st_locate(foot, work, args):
             trs.append(d)
     if not trs:
         raise SystemExit("没有可用的转写结果（faster-whisper 没装或没跑成功）")
-    kws = [k.strip() for k in str(args.keywords).replace("，", ",").split(",") if k.strip()]
     report = {"keywords": kws, "results": {}}
+    # work/scenes.json 存在（之前跑过 --by-scene）时顺带标注命中落在第几镜；没有则输出不变
+    sc_index = {}
+    if (work / "scenes.json").exists():
+        try:
+            sc_index = (_load_json(work / "scenes.json").get("sources") or {})
+        except (OSError, ValueError):
+            sc_index = {}
     for d in trs:
         name = str(d.get("source_id") or Path(d.get("src") or "src").stem)
-        hits = footagekit.locate(d, kws, n=args.n)
+        scenes = ((sc_index.get(name) or {}).get("scenes")) or None
+        hits = footagekit.locate(d, kws, n=args.n, scenes=scenes)
         report["results"][name] = hits
         log("\n### %s" % name)
         for line in footagekit.locate_report(hits, kws).splitlines():
@@ -197,6 +213,208 @@ def st_locate(foot, work, args):
     _write_json(work / "locate.json", report)
     log("\n定位结果已写 work/locate.json；填进 lines[].shot（source + at）后跑 --stage edl")
     return report
+
+
+def _locate_by_scene(foot, work, args, kws):
+    """--by-scene：scdet 镜头边界索引（work/scenes.json）+ 与转写文本对齐；可叠 --keywords 只看命中镜头。"""
+    log("== locate 镜头边界索引（--by-scene；ffmpeg scdet，带缓存）")
+    info = {}
+    sp = work / "sources.json"
+    if sp.exists():
+        try:
+            info = _load_json(sp)
+        except (OSError, ValueError):
+            info = {}
+    trs = footagekit.load_transcripts(work)
+    out_sources = {}
+    for sid, src in footagekit.source_map(foot).items():
+        path = footagekit.source_path(foot, src)
+        if not path.exists():
+            log("  [skip] %s 没有本地文件（先 --stage fetch）" % sid)
+            continue
+        if path.suffix.lower() in footagekit.IMAGE_EXT:
+            log("  [skip] %s 是图片源，不做镜头索引" % sid)
+            continue
+        rec = info.get(sid) or {}
+        if rec.get("is_image"):
+            log("  [skip] %s 是图片源，不做镜头索引" % sid)
+            continue
+        try:
+            sc = footagekit.detect_scenes(path, threshold=args.scene_threshold,
+                                          min_duration=args.scene_min_dur,
+                                          work=work, force=args.force)
+        except SystemExit as exc:
+            log("  [warn] %s 镜头索引失败：%s" % (sid, exc))
+            continue
+        tr = footagekit.match_transcript(trs, sid, path)
+        rows = footagekit.locate_by_scene(sc["scenes"], tr, kws or None)
+        hit_rows = [r for r in rows if r.get("hits", 0) > 0] if kws else rows
+        out_sources[sid] = {"src": str(path), "dur": sc.get("dur"),
+                            "backend": sc.get("backend"), "threshold": sc.get("threshold"),
+                            "min_duration": sc.get("min_duration"),
+                            "cuts": sc.get("cuts") or [], "cached": bool(sc.get("cached")),
+                            "has_transcript": bool(tr), "scenes": rows}
+        label = "%s（%s，%d 镜%s）" % (sid, path.name, len(rows),
+                                       "，命中 %d 镜" % len(hit_rows) if kws else "")
+        for line in footagekit.scene_report(hit_rows, source=label, keywords=kws or None).splitlines():
+            log("  " + line)
+    if not out_sources:
+        raise SystemExit("没有可索引的视频源（图片源不参与；缺本地文件先 --stage fetch；"
+                         "scdet 不可用看上面的 warn）")
+    out = {"schema": 1, "mode": "by_scene", "keywords": kws, "sources": out_sources,
+           "created": footagekit._now()}
+    _write_json(work / "scenes.json", out)
+    if kws:
+        report = {"keywords": kws, "results": {}, "from_scenes": "work/scenes.json"}
+        for sid, row in out_sources.items():
+            tr = footagekit.match_transcript(trs, sid, Path(row["src"]))
+            if not tr:
+                continue
+            hits = footagekit.locate(tr, kws, n=args.n, scenes=row["scenes"])
+            report["results"][sid] = hits
+            log("\n### 关键词命中（%s）" % sid)
+            for line in footagekit.locate_report(hits, kws).splitlines():
+                log("  " + line)
+        _write_json(work / "locate.json", report)
+        if not any(report["results"].values()):
+            log("  （关键词 0 命中；完整镜头索引已保留在 work/scenes.json）")
+    log("\n镜头边界索引已写 work/scenes.json；填 lines[].shot.at 时可参考 [镜 N] 的起止秒")
+    return out
+
+
+def st_roughcut(foot, work, args):
+    """roughcut 阶段：扫描口播粗剪候选 -> work/roughcut.json（候选只列不删）。
+
+    --list 只打印不写盘；--confirm 才写 confirmed=true（edl 只消费已确认的）；
+    --audition 导出接缝试听 wav + 切点联系表；--max-remove-ratio / --max-cuts 是硬上限，
+    超了直接失败（不写 confirmed=true），报错里提示先 --list 看候选。"""
+    log("== roughcut 粗剪决策层（候选）")
+    if getattr(args, "list_roughcut", False) and getattr(args, "confirm_roughcut", False):
+        raise SystemExit("--list 与 --confirm 不能同时用：--list 只列不写，--confirm 才落盘 confirmed=true")
+    try:
+        params = footagekit.roughcut_params(
+            filler_lang=str(getattr(args, "filler_lang", "zh") or "zh"),
+            max_remove_ratio=(None if getattr(args, "max_remove_ratio", None) is None
+                              else float(args.max_remove_ratio)),
+            max_remove_segments=(None if getattr(args, "max_cuts", None) is None
+                                 else int(args.max_cuts)))
+    except ValueError as exc:
+        raise SystemExit("[roughcut] 参数不合法：%s" % exc) from exc
+    info = {}
+    sp = work / "sources.json"
+    if sp.exists():
+        try:
+            info = _load_json(sp)
+        except (OSError, ValueError):
+            info = {}
+    trs = footagekit.load_transcripts(work)
+    srcs = footagekit.source_map(foot)
+    want = [x.strip() for x in str(getattr(args, "roughcut_source", "") or "").replace("，", ",").split(",")
+            if x.strip()]
+    if want:
+        bad = [x for x in want if x not in srcs]
+        if bad:
+            raise SystemExit("[roughcut] --roughcut-source 里有不存在的源：%s（可选：%s）"
+                             % (bad, "、".join(sorted(srcs))))
+        sids = want
+    else:
+        sids = list(srcs.keys())
+    inputs, skipped = [], []
+    n_tr = 0
+    for sid in sids:
+        src = srcs[sid]
+        path = footagekit.source_path(foot, src)
+        if not path.exists():
+            skipped.append("%s：文件不存在（先 --stage fetch）" % sid)
+            continue
+        if path.suffix.lower() in footagekit.IMAGE_EXT:
+            skipped.append("%s：图片源不参与粗剪" % sid)
+            continue
+        rec = info.get(sid) or {}
+        if not rec:
+            try:
+                rec = footagekit.probe_file(path)
+            except SystemExit as exc:
+                skipped.append("%s：素材不可识别（%s）" % (sid, exc))
+                continue
+        if rec.get("is_image"):
+            skipped.append("%s：图片源不参与粗剪" % sid)
+            continue
+        if not rec.get("has_audio"):
+            skipped.append("%s：没有音轨（视频源缺声轨，口播粗剪不适用）" % sid)
+            continue
+        tr = footagekit.match_transcript(trs, sid, path)
+        if not tr or not tr.get("segs"):
+            if not getattr(args, "allow_missing_asr", False):
+                skipped.append("%s：缺转写（先 --stage transcribe；或加 --allow-missing-asr 只做停顿扫描）" % sid)
+                continue
+            tr = None
+        else:
+            n_tr += 1
+        inputs.append({"source": sid, "transcript": tr, "audio": str(path),
+                       "dur": float(rec.get("dur") or 0.0)})
+    for s in skipped:
+        log("  [skip] " + s)
+    if not inputs:
+        raise SystemExit("[roughcut] 没有可粗剪的源：%s\n"
+                         "  口播粗剪只处理带音轨的视频/音频源；转写缺就先跑 --stage transcribe，"
+                         "或加 --allow-missing-asr 只按停顿/静音扫候选" % "；".join(skipped[:5]))
+    if n_tr == 0 and not getattr(args, "allow_missing_asr", False):
+        raise SystemExit("[roughcut] 这些源都没有可用转写：先跑 --stage transcribe（口癖/重拍依赖转写）；"
+                         "只按停顿/静音扫候选可加 --allow-missing-asr")
+    log("  扫描 %d 个源：%s（含转写 %d 个；口癖表 %s；上限 删除占比≤%.0f%% / 区间≤%d 段）"
+        % (len(inputs), ", ".join(x["source"] for x in inputs), n_tr, params["filler_lang"],
+           params["max_remove_ratio"] * 100.0, params["max_remove_segments"]))
+    doc = footagekit.build_roughcut(inputs, params=params)
+    rc_path = work / "roughcut.json"
+    prev = footagekit.load_roughcut(rc_path) if rc_path.exists() else None
+    sig = doc.get("candidate_sig")
+    if prev and prev.get("confirmed") and str(prev.get("candidate_sig") or "") == str(sig) \
+            and not getattr(args, "list_roughcut", False):
+        # 候选没变且上次已确认：保留确认状态（重扫不该把确认弄丢）
+        doc["confirmed"] = True
+        doc["confirmed_at"] = prev.get("confirmed_at")
+        doc["confirmed_by"] = prev.get("confirmed_by")
+    for line in footagekit.format_roughcut_report(doc).splitlines():
+        log("  " + line)
+    caps = doc.get("caps") or {}
+    if getattr(args, "list_roughcut", False):
+        if getattr(args, "audition", False):
+            man = footagekit.roughcut_audition(foot, doc, work)
+            log("  [audition] %d 个接缝 -> %s（截断=%s，联系表=%s）"
+                % (len(man["clips"]), work / "roughcut_audition", man["truncated"], man["sheet"]))
+        if not caps.get("ok"):
+            try:
+                footagekit.enforce_roughcut_caps(doc)
+            except footagekit.RoughcutCapError as exc:
+                raise SystemExit("[roughcut] --list 模式（未写 work/roughcut.json）：" + str(exc)) from exc
+        log("  --list 只列候选，未写 work/roughcut.json；确认后跑 --stage roughcut --confirm")
+        return doc
+    _write_json(rc_path, doc)
+    if not caps.get("ok"):
+        try:
+            footagekit.enforce_roughcut_caps(doc)
+        except footagekit.RoughcutCapError as exc:
+            raise SystemExit("[roughcut] " + str(exc)) from exc
+    if getattr(args, "audition", False):
+        man = footagekit.roughcut_audition(foot, doc, work)
+        log("  [audition] %d 个接缝试听 -> %s（截断=%s，联系表=%s）"
+            % (len(man["clips"]), work / "roughcut_audition", man["truncated"], man["sheet"]))
+    if getattr(args, "confirm_roughcut", False):
+        doc = footagekit.confirm_roughcut(doc, by=str(getattr(args, "by", "") or "cli"),
+                                          note=str(getattr(args, "note", "") or ""))
+        _write_json(rc_path, doc)
+        log("  [confirm] 已确认 %d 段删除（%.2fs / %.1f%%），confirmed=true；"
+            "重跑 --stage edl 时 shot.at 会按 timemap 从原片秒数映射到粗剪后时间轴"
+            % (len(doc["removes"]), doc["stats"]["removed"],
+               doc["stats"]["removed_ratio"] * 100.0))
+        return doc
+    if doc.get("confirmed"):
+        log("  [keep] 候选未变，保留上次 --confirm 的确认状态（sig=%s）" % sig)
+    else:
+        log("  [candidate] 候选已写 work/roughcut.json（confirmed=false）：只列不删；"
+            "确认请加 --confirm；edl 不会消费未确认候选")
+    return doc
 
 
 def st_tts(foot, work, args):
@@ -258,7 +476,26 @@ def st_edl(foot, work, args):
     sp = work / "sources.json"
     if sp.exists():
         srcs_info = _load_json(sp)
-    edl, problems = footageedit.make_edl(foot, tl, sources_info=srcs_info)
+    # 粗剪 timemap：只消费**已确认**的 work/roughcut.json（未确认只提示，不套用）
+    rc = None
+    if getattr(args, "ignore_roughcut", False):
+        log("  [roughcut] --ignore-roughcut：不套用 work/roughcut.json，shot.at 按原片秒数直接用")
+    else:
+        rc_path = work / "roughcut.json"
+        if rc_path.exists():
+            rc_doc = footagekit.load_roughcut(rc_path)
+            if rc_doc is None:
+                log("  [roughcut] work/roughcut.json 读不出来/结构不对：按未粗剪处理（重跑 --stage roughcut）")
+            elif not rc_doc.get("confirmed"):
+                log("  [roughcut] 有未确认的候选（work/roughcut.json confirmed=false）：不套用；"
+                    "确认后跑 --stage roughcut --confirm")
+            else:
+                rc = rc_doc
+                log("  [roughcut] 套用已确认粗剪（sig=%s）：shot.at 按 timemap 从原片秒数映射到粗剪后时间轴"
+                    % rc_doc.get("candidate_sig"))
+    trs = footagekit.load_transcripts(work)
+    edl, problems = footageedit.make_edl(foot, tl, sources_info=srcs_info, roughcut=rc,
+                                         transcripts=trs)
     _write_json(work / "edl.json", edl)
     if problems:
         log("  [F1] EDL 发现 %d 个问题：" % len(problems))
@@ -273,6 +510,13 @@ def st_edl(foot, work, args):
     else:
         log("  [F1] EDL 通过（%d 镜 / %.2fs）"
             % (len(edl["shots"]), sum(s["len"] for s in edl["shots"])))
+    winv = footageedit.edl_word_invariants(edl, trs, footage=foot, roughcut=rc)
+    if winv.get("checked"):
+        log("  [词级] %s" % winv.get("detail"))
+        for cw in (winv.get("cut_words") or [])[:6]:
+            log("    - [advisory] %s %s 切点 %.2fs 切进词「%s」[%.2f,%.2fs]（原片 %s）"
+                % (cw.get("shot"), cw.get("boundary"), cw.get("t"), cw.get("word"),
+                   cw.get("word_a"), cw.get("word_b"), cw.get("orig_t", "-")))
     # 素材量闸（与 F8 同一口径，但**提前**到切镜之前）：切了 40 个镜头再发现
     # "只有 2 个源"就等于白cut一遍。默认 fail-closed，显式 --allow-sparse-sources 才继续。
     usage = footagekit.source_usage(edl)
@@ -335,6 +579,13 @@ def _run_deep_check(work, out, tl):
     shots_json.parent.mkdir(parents=True, exist_ok=True)
     shots_json.write_text(json.dumps(shots), encoding="utf-8")
     report = Path(work) / "qa" / "deep.json"
+    # 先删旧报告：qa_frames 缺 numpy/Pillow 时会打印 [SKIP] 并 return 0、完全不写 --out
+    # 文件（qa_frames.main 的缺依赖分支）。磁盘上若留着上一轮的 deep.json，就会被当成本次
+    # 结论读取，深检于是"看起来通过"。删掉后"没有新报告"必须判失败，不能退化成 {} -> ok。
+    try:
+        report.unlink()
+    except OSError:
+        pass
     cmd = [sys.executable, str(Path(__file__).with_name("qa_frames.py")), str(Path(out).resolve()),
            "--shots", str(shots_json), "--out", str(report)]
     cues = Path(work) / "cues.json"
@@ -343,7 +594,24 @@ def _run_deep_check(work, out, tl):
     p = _sp.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         return {"ok": False, "error": (p.stderr or p.stdout or "")[-400:].strip()}
-    data = _load_json(report) if report.exists() else {}
+    if not report.is_file():
+        # exit 0 但没有报告 = 深检没有真的运行（qa_frames 缺依赖走 [SKIP] 分支）：
+        # 这是"没查"，不是"查了没问题"。返回 ok=False，让报告与 --strict-qa 都能看见。
+        detail = ((p.stderr or "") + (p.stdout or "")).strip()[-400:]
+        return {"ok": False,
+                "error": "帧级深检没有产出报告（qa_frames exit=0 但缺 %s）：%s"
+                         % (report.name, detail or "无输出")}
+    try:
+        data = _load_json(report)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": "帧级深检报告读不出来：%s（%s）" % (report, exc)}
+    # 结构校验：三个列表是 write_report / summary 与"是否通过"判定的输入。缺了/类型错
+    # 说明这不是一份完整的 qa_frames 报告（或来自别处），不能按"errors=[]"当通过。
+    if not isinstance(data, dict) or not all(
+            isinstance(data.get(k), list) for k in ("errors", "black_windows", "flicker")):
+        return {"ok": False,
+                "error": "帧级深检报告结构不合法（缺 errors/flicker/black_windows 数组）：%s"
+                         % report}
     errs = data.get("errors") or []
     blacks = data.get("black_windows") or []
     fl = data.get("flicker") or []
@@ -382,7 +650,9 @@ def st_accept(foot, work, args):
 
     F7 的签核指纹是"内容指纹"：改了台词/镜头/配乐音量/片尾出处卡都会变。
     手工抄 16 位指纹容易抄错（抄错了 F7 会判"内容已变"→ skipped，看起来像没签）。
-    这里直接从当前契约算指纹写盘，--by 记签核人（默认 user），--note 写备注。
+    这里直接从当前契约算指纹写盘，--by 必须显式署名，--note 写备注。
+    user 是用户本人确认；制作代理写自己的名字（signerKind=agent）；
+    无人值守自动验收写 policy:auto（signerKind=policy）。
     """
     import footageqa
     edl = _load_json(work / "edl.json") if (work / "edl.json").exists() else {}
@@ -391,8 +661,12 @@ def st_accept(foot, work, args):
     fp = footageqa._fingerprint(foot, edl)
     so = work / "footage-signoff.json"
     verdict = "approved" if not args.reject else "rejected"
+    by = str(getattr(args, "by", "") or "").strip()
+    if not by:
+        raise SystemExit("[accept] 必须显式给 --by <署名>：user=本人确认 / 代理写名字 / 自动验收写 policy:auto")
+    kind = "user" if by == "user" else ("policy" if by.lower().startswith("policy:") else "agent")
     payload = {"fingerprint": fp, "verdict": verdict,
-               "by": str(args.by or "user"),
+               "by": by, "signerKind": kind,
                "note": str(args.note or ("看过联系表：%s" % (work / "qa" / "footage-sheet.png").name))}
     so.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     log("== accept 已写签核 %s" % so)
@@ -414,7 +688,8 @@ def st_explain(foot, work, args):
             return None
     arts = [
         ("tts", work / "tts.json", [Path(args.footage)]),
-        ("edl", work / "edl.json", [work / "tts.json", Path(args.footage)]),
+        ("roughcut", work / "roughcut.json", [Path(args.footage)]),
+        ("edl", work / "edl.json", [work / "tts.json", Path(args.footage), work / "roughcut.json"]),
         ("cut", work / "segs", [work / "edl.json", Path(args.footage)]),
         ("mix", work / "mix.wav", [work / "edl.json"]),
         ("assemble", Path(args.out), [work / "mix.wav", work / "edl.json"]),
@@ -448,6 +723,7 @@ def st_explain(foot, work, args):
 
 STAGES = {
     "probe": st_probe, "fetch": st_fetch, "transcribe": st_transcribe, "locate": st_locate,
+    "roughcut": st_roughcut,
     "accept": st_accept, "explain": st_explain,
     "tts": st_tts, "edl": st_edl, "cut": st_cut, "mix": st_mix,
     "assemble": st_assemble, "qa": st_qa,
@@ -459,7 +735,9 @@ STAGES = {
 # fetch 之后不刷新 sources.json，于是 EDL 不判越界、F1 在 qa 里永远 skipped。
 # 反过来 fetch 不读 sources.json（它只按 path/url 落地），所以先 fetch 后 probe 没有副作用，
 # 而且 probe 量到的就是落地后的真实文件。
-ORDER = ["fetch", "probe", "transcribe", "tts", "edl", "cut", "mix", "assemble", "qa"]
+# roughcut 排在 transcribe 之后、edl 之前：它读转写产物与源音频，产物被 edl 可选消费；
+# 但 --stage all 会跳过它（与 transcribe/locate 一样是准备阶段，需单独跑并 --confirm）。
+ORDER = ["fetch", "probe", "transcribe", "roughcut", "tts", "edl", "cut", "mix", "assemble", "qa"]
 # 不参与线性链路、必须单独调用的阶段（accept 是人工闸，explain 只读不跑）
 SIDE_STAGES = ["accept", "explain"]
 
@@ -499,7 +777,12 @@ def _resolve_stages(raw, names):
 
     if "all" in want:
         return "all"
-    return [n for n in ORDER if n in want]
+    # ORDER 只列线性链路阶段；locate 是准备阶段（不在 ORDER，--stage all 也不跑它），
+    # 显式 `--stage locate` 必须能跑：先按 ORDER 归一，再把不在 ORDER 里的合法阶段按书写顺序接上，
+    # 不能像旧实现那样被 [n for n in ORDER if n in want] 静默吞成空列表（exit 0 却什么都没跑）。
+    picked = [n for n in ORDER if n in want]
+    picked += [n for n in want if n not in ORDER]
+    return picked
 
 
 def main(argv=None):
@@ -520,7 +803,7 @@ def main(argv=None):
     ap.add_argument("--no-deep", action="store_true",
                     help="qa 阶段跳过帧级深检（闪烁/空窗/同步）。默认跑；"
                          "改台词后只想快速看门禁时用它省约 3 分钟")
-    ap.add_argument("--by", default="", help="accept 用：签核人（默认 user）")
+    ap.add_argument("--by", default="", help="accept 用：签核人（必填；user=本人确认，代理写名字，自动验收写 policy:auto）")
     ap.add_argument("--note", default="", help="accept 用：签核备注")
     ap.add_argument("--reject", action="store_true",
                     help="accept 用：写 rejected（看过但不同意，F7 会判 fail）")
@@ -531,6 +814,30 @@ def main(argv=None):
                     help="没有 faster-whisper 也继续（定位退化为手填时间码）")
     ap.add_argument("--keywords", default="", help="locate 用：逗号分隔的关键词")
     ap.add_argument("--n", type=int, default=12, help="locate 返回的候选条数")
+    ap.add_argument("--by-scene", action="store_true",
+                    help="locate 用：输出 ffmpeg scdet 镜头边界索引 work/scenes.json（可叠 --keywords 只看命中镜头）")
+    ap.add_argument("--scene-threshold", type=float, default=10.0,
+                    help="locate --by-scene 用：scdet 阈值（默认 10）")
+    ap.add_argument("--scene-min-dur", type=float, default=1.0,
+                    help="locate --by-scene 用：最短镜头秒数（默认 1.0）")
+    ap.add_argument("--asr-words", action="store_true",
+                    help="transcribe 用：保留词级时间戳（供 roughcut 词级口癖/结巴与 EDL 词级不变量用）")
+    ap.add_argument("--roughcut-source", default="",
+                    help="roughcut 用：只粗剪这些源（逗号分隔 id；默认所有带音轨且可用的源）")
+    ap.add_argument("--list", action="store_true", dest="list_roughcut",
+                    help="roughcut 用：只列候选，不写 work/roughcut.json（硬上限超了也照列并报错）")
+    ap.add_argument("--confirm", action="store_true", dest="confirm_roughcut",
+                    help="roughcut 用：确认候选并写 confirmed=true（edl 随后按 timemap 映射 shot.at）")
+    ap.add_argument("--audition", action="store_true",
+                    help="roughcut 用：为每个接缝导出试听 wav 与切点帧联系表 -> work/roughcut_audition/")
+    ap.add_argument("--filler-lang", default="zh", choices=("zh", "en", "none"),
+                    help="roughcut 用：口癖表语种（默认 zh；none 关闭口癖检测）")
+    ap.add_argument("--max-remove-ratio", type=float, default=None,
+                    help="roughcut 硬上限：单源删除时长占比（默认 0.35）")
+    ap.add_argument("--max-cuts", type=int, default=None,
+                    help="roughcut 硬上限：删除区间段数（默认 400）")
+    ap.add_argument("--ignore-roughcut", action="store_true",
+                    help="edl 用：忽略已确认的 work/roughcut.json，不套用 timemap")
     ap.add_argument("--strict-edl", action="store_true", help="EDL 有问题直接失败")
     ap.add_argument("--strict-qa", action="store_true", help="F 门禁 fail/skipped、帧级深检失败或通用质检 error 直接失败")
     ap.add_argument("--allow-sparse-sources", action="store_true",
@@ -562,6 +869,9 @@ def main(argv=None):
         if stages_req == "all":
             stages_req = ORDER[ORDER.index(fs):]
     run_all = stages_req == "all"
+    # roughcut 只有**显式**在 --stage / --from 里点名才跑；否则即使经 --from transcribe 等
+    # 落入线性链路也跳过（准备阶段：需要转写/音频，且超硬上限会 fail，不该悄悄拖住出片）。
+    want_roughcut = (not run_all) and ("roughcut" in stages_req)
     summary, stages = {}, (ORDER if run_all else stages_req)
     for name in stages:
         if run_all:
@@ -576,6 +886,10 @@ def main(argv=None):
             if name in ("transcribe", "locate"):
                 log("== %s 跳过（all 只跑出片必需阶段；定位请单独 --stage locate）" % name)
                 continue
+        if name == "roughcut" and not want_roughcut:
+            log("== roughcut 跳过（可选粗剪阶段：单独跑 --stage roughcut [--list|--confirm]；"
+                "已确认的 work/roughcut.json 会被 edl 自动消费）")
+            continue
         t1 = time.time()
         summary[name] = STAGES[name](foot, work, args)
         log("-- %s 完成（%.1fs）" % (name, time.time() - t1))

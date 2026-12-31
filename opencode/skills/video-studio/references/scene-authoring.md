@@ -254,3 +254,82 @@ def draw_cross(d, x, y, s=12, color=(226,96,92), w=4):
     d.line([(x, y), (x+s, y+s)], fill=color, width=w)
     d.line([(x+s, y), (x, y+s)], fill=color, width=w)
 ```
+
+## 12. 背景环境光：静态预烘焙（防闪动，2026-12-30 课程实测沉淀）
+
+**症状签名**（用户原话“背景闪动还是过于明显，容易让观看视频的人注意力不集中”）：
+多条全屏柔光带以 `u = (t * f) % 1.0` 循环扫过（周期 4–5 s），再 `ImageChops.add` 叠在**内容之后**——
+文字和卡片跟着一起变亮变暗。三个量化特征（160×90 灰度、255 单位）：
+
+| 特征 | 实测值（旧实现） | 为什么观感差 |
+|---|---|---|
+| 整屏平均亮度摆幅 | 0.03–23.58（**23.55 级呼吸**） | 被读成“背景在闪”，与内容无关 |
+| 取模回绕瞬间 | 光带 1 帧内从屏一端跳到另一端，单像素跳 **22.47** 级 | 周期性“暗一下”的可感知节拍 |
+| 帧间平均步进 | 均值 1.08 / 峰值 2.79 | `flicker` 只抓孤立单帧尖峰、`motion_health` 只量均值——两者都放过它，门禁全绿而人眼看着闪 |
+
+**默认做法：背景静止。** 底图（渐变/网格/暗角）本来就该是缓存的静态层；要保留环境光氛围时，
+把每条光带**在时间上取平均**后烘一次，整片恒定——均值亮度与色调不变，时序变化为零：
+
+```python
+_GLOW_CACHE = {}
+
+def _static_glow():
+    """对原扫光带做相位时间平均（Σ amp/N · exp(...)），低分辨率烘一次、恒定叠加。"""
+    im = _GLOW_CACHE.get("static")
+    if im is not None:
+        return im
+    import numpy as _np
+    lw, lh = 160, 90
+    yy, xx = _np.mgrid[0:lh, 0:lw]
+    xx = xx.astype(_np.float32); yy = yy.astype(_np.float32)
+    acc = _np.zeros((lh, lw), _np.float32)
+    for k in range(48):                      # 每条带在自己的周期上均匀采 N 个相位取平均
+        u = (k + 0.5) / 48.0
+        acc += (44.0 / 48.0) * _np.exp(-((xx + 0.55 * yy - (-0.45 * lw + u * 1.90 * lw)) / 24.0) ** 2)
+    for k in range(40):
+        u = (k + 0.5) / 40.0
+        acc += (20.0 / 40.0) * _np.exp(-((yy - 0.30 * xx - (-0.45 * lh + u * 1.80 * lh)) / 18.0) ** 2)
+    for k in range(44):
+        u = (k + 0.5) / 44.0
+        acc += (22.0 / 44.0) * _np.exp(-((xx - 0.35 * yy - (-0.40 * lw + u * 1.80 * lw)) / 20.0) ** 2)
+    _np.clip(acc, 0, 255, out=acc)
+    rgb = _np.stack([acc * 0.55, acc * 1.0, acc * 0.95], axis=-1)
+    _np.clip(rgb, 0, 255, out=rgb)
+    im = Image.fromarray(rgb.astype(_np.uint8), "RGB").resize((W, H), Image.BILINEAR)
+    _GLOW_CACHE["static"] = im
+    return im
+
+def _motion_glow(img, tg):
+    from PIL import ImageChops
+    return ImageChops.add(img, _static_glow())   # tg 仅保留调用兼容
+```
+
+要点：均值亮度基本不变（≈12.7 灰阶），观感上“暗青夜底 + 一团很淡的光晕”，无呼吸；
+仍是纯函数（不读时间），断点续渲/分段并行不受影响；每帧省掉三组 exp + resize + add——
+实测 55 k 帧渲染 520 s → 282 s，成片码率 2.94 → 0.61 Mbps（静态暗底熵低）。
+局部标记的呼吸脉冲同步收敛：`14 + 6*pulse(t, 2.6)` → `16 + 3*pulse(t, 1.8)`
+（只允许 ≤ 几十 px 的局部环缓慢起伏，幅度压到半个字符以内）。
+
+**验收（成片级，量化“闪动已消除”）**：抽若干区段的**纯背景条**逐帧比亮度——
+
+```bash
+ffmpeg -v error -ss 30 -t 4 -i out/film.mp4 -vf "crop=60:800:0:150,format=gray" -f rawvideo -
+# numpy 逐帧均值：背景条亮度范围应 ≤ 0.05 级、帧步进 ≤ 0.01 级（编码噪声级）
+# 对照旧版：帧步进均值 1.08 / 峰值 2.79 / 回绕瞬跳 22.47 —— 一眼分层
+```
+
+同时 `deep.json` 的 `bg_cycle.status` 应为 `ok`（检测判据见 qa_frames.py `bg_cycle_check`，4.8.0 起接入 G20）。
+
+**权衡（必须如实接受，这是本条最容易走偏的地方）**：背景静态化后，`motion_health` 的
+flatFilm / 死时间 / 冻结×有声告警会显著上升——实测静态版全片内容-only 帧间活动度仅 ≈0.02
+（旧版 0.907 里绝大部分就是背景呼吸）。**G20 转 advisory fail 是“删掉假运动”的正确结果**：
+
+- 不要为了门禁绿把扫光加回来（观感劣化 + `bg_cycle` 命中）；“错开周期/降幅度”经验证不可靠，
+  十几级摆幅仍被读成呼吸；
+- 运动感改由内容动效承担（卡片/文字 reveal、地图描线、数字滚动）；确需整屏微动时只用
+  极慢、无回绕、幅度 ≤ 3 级的单一光晕，并过 `bg_cycle` 复核；
+- 交付时在 `--stage accept` 的 note 里显式写“静态低动态风格已接受 + bg_cycle=ok + G20 为预期权衡”，
+  评审侧把 G20 fail 归为可接受的风格选择（独立评审实测像素差 = 0 可作证据）。
+
+参考实现：本项目 `assets/scenes.py` 的 `_bg()` 本就是静态预烘焙；本节配方面向**自写渲染器**
+（课程线 episodes 各自持有 scenes.py）修旧文件时使用。反例复盘见 pitfalls.md #18。

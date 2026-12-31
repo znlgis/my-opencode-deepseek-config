@@ -143,6 +143,11 @@ def look(png):
 
 
 def build_shots(video, cuts, duration, outdir, samples=3, width=480):
+    duration = float(duration or 0.0)
+    if not (duration > 0.0):
+        # duration=0 时 bounds=[0,0]，旧实现一圈都不跑 → shots=[] → main 写 ok:true。
+        # 没有时长就没有任何镜头可拆，必须失败而不是“0 个镜头的成功报告”。
+        raise RuntimeError("视频时长为 %.3fs（ffprobe 没给出有效时长）：无法拆镜头" % duration)
     bounds = [0.0] + [c for c in cuts if 0.0 < c < duration] + [duration]
     shots = []
     for i in range(len(bounds) - 1):
@@ -157,17 +162,35 @@ def build_shots(video, cuts, duration, outdir, samples=3, width=480):
             got = grab(video, t, p, width=width)
             if got:
                 pngs.append(got)
-        mob = 0.0
-        for k in range(len(pngs) - 1):
-            mob = max(mob, motion_score(pngs[k], pngs[k + 1]))
-        lk = look(pngs[len(pngs) // 2]) if pngs else dict(luma=0.0, sat=0.0)
-        shots.append(dict(i=i + 1, start=round(st, 3), end=round(en, 3),
-                          dur=round(en - st, 3), motion=mob,
-                          luma=lk["luma"], sat=lk["sat"],
-                          frames=pngs, sample_t=[round(t, 3) for t in times]))
+        frames_ok, frames_total = len(pngs), len(times)
+        degraded = frames_ok < frames_total
+        if frames_ok >= 1:
+            mob = 0.0
+            for k in range(len(pngs) - 1):
+                mob = max(mob, motion_score(pngs[k], pngs[k + 1]))
+            # 只有一帧可用时 motion 没有帧对可算：记 None（没测到），不是 0.0（测出没动）。
+            mob = mob if frames_ok >= 2 else None
+            lk = look(pngs[len(pngs) // 2])
+            shots.append(dict(i=i + 1, start=round(st, 3), end=round(en, 3),
+                              dur=round(en - st, 3), motion=mob,
+                              luma=lk["luma"], sat=lk["sat"],
+                              frames=pngs, frames_ok=frames_ok, frames_total=frames_total,
+                              degraded=degraded,
+                              sample_t=[round(t, 3) for t in times]))
+        else:
+            # 这一镜抽帧全失败：指标必须留 None（不是 0.0 假指标），并标 degraded；
+            # main / 人读报告会把缺失镜头单独点名，不得混进均值或冒充“画面全黑/静止”。
+            shots.append(dict(i=i + 1, start=round(st, 3), end=round(en, 3),
+                              dur=round(en - st, 3), motion=None, luma=None, sat=None,
+                              frames=[], frames_ok=0, frames_total=frames_total,
+                              degraded=True,
+                              sample_t=[round(t, 3) for t in times]))
     # 抽帧全部失败时不能返回“每镜 motion/luma/sat=0、frames=[]”的假指标：那是检测器没跑成，
     # 不是视频真的全黑/静止。调用方（main）据此失败退出，不把缺失证据伪装成测量结果。
-    if shots and not any(s.get("frames") for s in shots):
+    if not shots:
+        raise RuntimeError("没有可拆的镜头（时长 %.3fs / 切点 %d 个）：未产出任何指标"
+                           % (duration, len(cuts)))
+    if not any(s.get("frames") for s in shots):
         raise RuntimeError("ffmpeg 抽帧全部失败：检测器不可用或输出目录不可写，本次没有可用的镜头指标")
     return shots
 
@@ -201,8 +224,14 @@ def write_sheet(shots, outdir, cols=4, thumb_w=420):
 
 
 def _fmt_shot_row(s):
-    return "| %02d | %.2f | %.1f | %.1f | %.1f |  |  |  |" % (
-        s["i"], s["dur"], s["motion"], s["luma"], s["sat"])
+    """一行一个镜头；degraded 的镜头指标写 '-'，不拿 0 冒充实测值。"""
+    def _f(v, fmt="%.1f"):
+        return "-" if v is None else (fmt % v)
+    tag = " ⚠抽帧缺失(%d/%d)" % (s.get("frames_ok", len(s.get("frames") or [])),
+                                  s.get("frames_total", 0)) if s.get("degraded") else ""
+    return "| %02d | %.2f | %s | %s | %s |  |  | %s |" % (
+        s["i"], s["dur"], _f(s.get("motion")), _f(s.get("luma")),
+        _f(s.get("sat")), tag)
 
 
 def reverse_markdown(shots, info, sheet, video):
@@ -226,11 +255,22 @@ def reverse_markdown(shots, info, sheet, video):
         durs = sorted(s["dur"] for s in shots)
         out.append("| 镜头长度 | 最短 %.2fs / 中位 %.2fs / 最长 %.2fs / 均值 %.2fs |" % (
             durs[0], durs[len(durs) // 2], durs[-1], sum(durs) / float(len(durs))))
-        out.append("| 平均动幅度 | %.1f / 100 |"
-                   % (sum(s["motion"] for s in shots) / float(len(shots))))
-        out.append("| 平均亮度 / 饱和 | %.1f / %.1f |"
-                   % (sum(s["luma"] for s in shots) / float(len(shots)),
-                      sum(s["sat"] for s in shots) / float(len(shots))))
+        # 均值只对“真的量到了”的镜头求；缺失镜头另列，不把 None 当 0 也不把它算进分母。
+        ok_m = [s for s in shots if s.get("motion") is not None]
+        if ok_m:
+            out.append("| 平均动幅度 | %.1f / 100（%d/%d 镜可用） |"
+                       % (sum(s["motion"] for s in ok_m) / float(len(ok_m)),
+                          len(ok_m), len(shots)))
+        ok_l = [s for s in shots if s.get("luma") is not None]
+        if ok_l:
+            out.append("| 平均亮度 / 饱和 | %.1f / %.1f（%d/%d 镜可用） |"
+                       % (sum(s["luma"] for s in ok_l) / float(len(ok_l)),
+                          sum(s["sat"] for s in ok_l) / float(len(ok_l)),
+                          len(ok_l), len(shots)))
+        bad = [s["i"] for s in shots if s.get("degraded")]
+        if bad:
+            out.append("| 抽帧降级镜头 | %s（这些镜头的缺失指标写 '-'，未计入均值） |"
+                       % ", ".join("#%02d" % i for i in bad))
     if sheet:
         out.append("| 联系表 | %s |" % os.path.basename(sheet))
     if shots:
@@ -258,7 +298,102 @@ def reverse_markdown(shots, info, sheet, video):
     return "\n".join(out)
 
 
+
+def _selftest():
+    """纯内存+临时目录自检：部分抽帧失败要显式降级；duration<=0 / 全失败必须失败。"""
+    import tempfile
+    from PIL import Image
+    tmp = tempfile.mkdtemp(prefix="refscan_st_")
+    results = []
+
+    def check(name, fn):
+        try:
+            ok, detail = fn()
+        except Exception as e:
+            ok, detail = False, "%s: %s" % (type(e).__name__, e)
+        results.append((name, bool(ok), detail))
+        print("  [%s] %s  %s" % ("PASS" if ok else "FAIL", name, detail))
+
+    def make_png(path, v):
+        Image.new("RGB", (64, 36), (v, v, v)).save(path)
+
+    def c_partial():
+        orig_grab = globals()["grab"]
+        try:
+            def fake_grab(video, t, out_png, width=480):
+                if t < 1.0:
+                    return None
+                make_png(out_png, 120)
+                return out_png
+            globals()["grab"] = fake_grab
+            shots = build_shots("x.mp4", [1.0], 2.0, tmp, samples=3)
+        finally:
+            globals()["grab"] = orig_grab
+        s1, s2 = shots[0], shots[1]
+        ok = (s1["degraded"] is True and s1["frames_ok"] == 0 and s1["frames_total"] == 3
+              and s1["motion"] is None and s1["luma"] is None and s1["sat"] is None
+              and s2["degraded"] is False and s2["frames_ok"] == 3
+              and s2["motion"] is not None)
+        md = reverse_markdown(shots, {"duration": 2.0, "w": 64, "h": 36, "fps": 30.0},
+                              None, "x.mp4")
+        ok = bool(ok and "抽帧降级镜头" in md and "⚠抽帧缺失" in md)
+        return ok, "s1=%r" % ({k: s1[k] for k in ("degraded", "frames_ok", "frames_total", "motion", "luma")},)
+
+    def c_zero_duration():
+        try:
+            build_shots("x.mp4", [], 0.0, tmp)
+        except RuntimeError as e:
+            return "duration" in str(e) or "时长" in str(e), str(e)
+        return False, "duration=0 没有抛错（仍会输出 ok:true 空报告）"
+
+    def c_all_fail():
+        orig_grab = globals()["grab"]
+        try:
+            globals()["grab"] = lambda video, t, out_png, width=480: None
+            try:
+                build_shots("x.mp4", [], 2.0, tmp, samples=3)
+            except RuntimeError as e:
+                return "全部失败" in str(e) or "抽帧" in str(e), str(e)
+            return False, "全部抽帧失败没有抛错"
+        finally:
+            globals()["grab"] = orig_grab
+
+    def c_single_frame():
+        orig_grab = globals()["grab"]
+        try:
+            calls = {"n": 0}
+            def fake_grab(video, t, out_png, width=480):
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    return None
+                make_png(out_png, 80)
+                return out_png
+            globals()["grab"] = fake_grab
+            shots = build_shots("x.mp4", [], 2.0, tmp, samples=3)
+        finally:
+            globals()["grab"] = orig_grab
+        s = shots[0]
+        return (s["degraded"] is True and s["frames_ok"] == 1 and s["motion"] is None
+                and s["luma"] is not None), "shot=%r" % ({k: s[k] for k in ("frames_ok", "frames_total", "motion", "luma", "degraded")},)
+
+    try:
+        check("部分镜头抽帧全失败：指标为 None 且标 degraded", c_partial)
+        check("duration=0 必须抛错（不能输出空 ok 报告）", c_zero_duration)
+        check("全部抽帧失败必须抛错", c_all_fail)
+        check("单帧可用：motion=None 不算 0", c_single_frame)
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    npass = sum(1 for _n, ok, _d in results if ok)
+    print("refscan --selftest: PASS %d / FAIL %d" % (npass, len(results) - npass))
+    return 0 if npass == len(results) else 1
+
+
 def main(argv=None):
+    if argv is not None and "--selftest" in list(argv):
+        return _selftest()
+    if argv is None and "--selftest" in sys.argv[1:]:
+        return _selftest()
     ap = argparse.ArgumentParser(description="参考片逆向：切点/镜头长度/动幅度 + 三列拆解模板")
     ap.add_argument("--video", required=True, help="参考片路径（本地文件，不联网）")
     ap.add_argument("--out", default="", help="输出目录（默认 work/refscan）")
@@ -290,6 +425,14 @@ def main(argv=None):
             print(json.dumps(dict(ok=False, error=str(_e), outdir=outdir), ensure_ascii=False))
         return 2
     shots, cuts, truncated = truncate(shots, cuts, a.max_shots)
+    if not shots:
+        # --max-shots 截成 0 个（负数/0 以外的脏值）也是“没有镜头可报告”：不写空报告冒充成功。
+        msg = "截断后没有剩余镜头（--max-shots=%r）：未生成报告" % (a.max_shots,)
+        print("[失败] %s" % msg, file=sys.stderr if a.json else sys.stdout)
+        if a.json:
+            print(json.dumps(dict(ok=False, error=msg, outdir=outdir), ensure_ascii=False))
+        return 2
+    degraded = [s["i"] for s in shots if s.get("degraded")]
     sheet = write_sheet(shots, outdir)
     mdp = os.path.join(outdir, "REVERSE.md")
     with open(mdp, "w", encoding="utf-8") as fh:
@@ -298,11 +441,17 @@ def main(argv=None):
     with open(jp, "w", encoding="utf-8") as fh:
         json.dump(dict(video=video, info=info, cuts=cuts, sheet=sheet,
                        truncated_shots=truncated,
+                       degraded=bool(degraded), degraded_shots=degraded,
                        shots=[{k: v for k, v in s.items() if k != "frames"}
                               for s in shots]), fh, ensure_ascii=False, indent=1)
     if a.json:
         print(json.dumps(dict(ok=True, shots=len(shots), outdir=outdir,
-                              md=mdp, sheet=sheet, info=info), ensure_ascii=False))
+                              md=mdp, sheet=sheet, info=info,
+                              degraded=bool(degraded), degraded_shots=degraded),
+                         ensure_ascii=False))
+        if degraded:
+            print("[WARN] %d 个镜头抽帧不完整（%s）：缺失指标记 '-' 并已标 degraded"
+                  % (len(degraded), ",".join("#%02d" % i for i in degraded)), file=sys.stderr)
         return 0
     print("参考片: %s (%.2fs, %dx%d)" % (os.path.basename(video),
                                        float(info["duration"]),
@@ -315,7 +464,14 @@ def main(argv=None):
         durs = sorted(s["dur"] for s in shots)
         print("镜头长度: 短 %.2fs / 中位 %.2fs / 长 %.2fs"
               % (durs[0], durs[len(durs) // 2], durs[-1]))
-        print("平均动幅: %.1f / 100" % (sum(s["motion"] for s in shots) / len(shots)))
+        ok_m = [s for s in shots if s.get("motion") is not None]
+        if ok_m:
+            print("平均动幅: %.1f / 100（%d/%d 镜可用）"
+                  % (sum(s["motion"] for s in ok_m) / len(ok_m), len(ok_m), len(shots)))
+        if degraded:
+            print("[WARN] %d 个镜头抽帧不完整（%s）：缺失指标记 '-' 并在 shots.json 标 degraded；"
+                  "这些镜头没有动幅/亮度/饱和结论" % (len(degraded),
+                                                    ",".join("#%02d" % i for i in degraded)))
     print("拆解模板:", mdp)
     print("联系表  :", sheet or "（无）")
     if not cuts:

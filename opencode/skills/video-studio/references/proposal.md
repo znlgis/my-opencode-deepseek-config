@@ -363,3 +363,14 @@ python <SKILL_DIR>/scripts/propose.py --adopt --work work --script film.json
 
 外观细节（配色怎么解、主题 35 个字段、如何手写一份设计）见
 [references/appearance.md](appearance.md)。提案流程与契约见 [references/proposal.md](proposal.md)。
+
+---
+
+## 2026-12 增补：人工覆盖层与受控改动（P1-1）
+
+- **`work/overrides.json` 是人工对 design/film 参数的持久覆盖层**（`scripts/overrides.py`）：提案重新生成/`propose.py --confirm` 写出新的 `work/design.json` 不会冲掉它；渲染前由调用方按确定优先级叠加：缺省 < `work/design.json`（基础层） < overrides 条目（同 path 列表顺序后者胜；仅改被指认对象用 `changekit --locator`，显式实验写回仍属基础层）。
+- 覆盖条目：`{target:'design'|'film'|'scenes', path:'/json/pointer', value, note?, source?, at?, base?}`；no-op（值等于基础层）/路径不存在/`base` 失效的条目在 `save`/`clean` 时自动清理，全部清空时自动删除 `work/overrides.json`。
+- **计入内容指纹**：`overrides.fingerprint(work)`（空覆盖为空串）应由 lead 拼进 `gates.content_hash`；改覆盖 = 内容变 → 旧签核/旧评审回执失效。`seal.py` 会收 `work/overrides.json` 并在 `FINAL.json.overrides` 记录 sha256/条数。
+- 命令：`python overrides.py --project . list|set --target design --path /visual/layout --value '"center"' [--note] [--base]|remove --id|check|apply|hash|clean [--json]`；`check` 只读报告 `OVERRIDE_NOOP/OVERRIDE_PATH_MISSING/OVERRIDE_STALE/OVERRIDE_DUPLICATE_PATH`。
+- **定位式改动**：问题 `locator{sceneId,frame,at,objectId,bbox,sourceRef,expectedChange}` 经 `reviewloop` 写入 `work/issues.json`；`changekit patch --locator ...` 把改动限定在被指认对象/字段，越界拒绝；每次 patch/apply 记 `work/changes.json`（path/old/new/source=experiment|agent|human/id），`changekit changes|diff|revert` 供 `make.py diff/revert` 接线。
+- **审计边界**：`work/changes.json` 只是变更流水（上限 500 条），不是版本库；`revert` 只在当前值仍等于变更写入值时回滚（否则 `conflict`），并备份到 `work/changes-backup/`。`work/overrides.json` 与 `work/changes.json` 都不进 `seal` 的必填清单（overrides 可选收；changes 由交付摘要/台账留痕）。

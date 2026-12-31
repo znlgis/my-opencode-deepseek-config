@@ -466,7 +466,9 @@ def _validate_routing(raw, skill_dir=None):
     cg = raw.get("costGate")
     if cg is not None and not isinstance(cg, dict):
         raise ValueError("costGate 必须是对象")
+    cg_norm = None
     if isinstance(cg, dict):
+        cg_norm = {}
         for key, val in cg.items():
             if key not in COST_DEFAULTS:
                 raise ValueError("costGate 里有未知键 %r（可选：%s）"
@@ -474,6 +476,7 @@ def _validate_routing(raw, skill_dir=None):
             if key == "staleIsFail":
                 if not isinstance(val, bool):
                     raise ValueError("costGate.staleIsFail 必须是布尔值")
+                cg_norm[key] = val
             else:
                 # 与 JS costGateNumber 同口径：只收有限十进制数字或十进制字符串；
                 # bool / NaN / inf / 科学计数法在 JS 侧被拒，Python 以前 float() 全收。
@@ -487,7 +490,14 @@ def _validate_routing(raw, skill_dir=None):
                     raise ValueError("costGate.%s 必须是数字（收到 %r）" % (key, val))
                 if not math.isfinite(f) or f < 0 or (key == "cacheHitMin" and f > 1):
                     raise ValueError("costGate.%s 越界（%r）" % (key, val))
-    return raw
+                # 归一化成数值：合法数字字符串（"0.8"/"2500"）若原样留在路由里，
+                # routing_table 的 *100.0 / %d 会 TypeError；消费者（gate 等）也要统一。
+                cg_norm[key] = int(val) if isinstance(val, int) else f
+    if cg_norm is None:
+        return raw
+    out = dict(raw)
+    out["costGate"] = cg_norm
+    return out
 
 
 def load_routing(path="", raw=None, skill_dir=None):
@@ -620,6 +630,79 @@ def _append_record(work, rec):
     return p
 
 
+def _call_ledger():
+    """懒加载同目录 callledger（P0-7 请求回执）；缺失时旧行为照常工作。"""
+    try:
+        import callledger as _CL                            # noqa: PLC0415
+        return _CL
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def ledger_root(work):
+    """LLM 回执账本根目录：<work>/callclaims（与 TTS 共用同一套 claim/receipt 账本）。"""
+    CL = _call_ledger()
+    return CL.resolve_root(os.path.join(str(work or "work"), "callclaims")) if CL else ""
+
+
+def llm_request(work, stage, tier="", impl="", provider="", prefix_id="",
+                content_hash="", input_tokens=0, output_tokens=0, files=None, note=""):
+    """LLM 调用的规范化请求（P0-7 回执用）：与 TTS 同一套 normalize_request/sha256。
+
+    只收"能描述这次模型调用"的字段（阶段/档位/实现/供应商/内容指纹/输入输出量与
+    喂入文件的 sha1）；不含时间戳/路径，避免同一请求两次记账键不同。
+    """
+    CL = _call_ledger()
+    if CL is None:
+        return None, ""
+    params = {"stage": str(stage), "tier": str(tier), "impl": str(impl),
+              "provider": str(provider), "prefixId": str(prefix_id),
+              "contentHash": str(content_hash), "inputTokens": int(input_tokens or 0),
+              "outputTokens": int(output_tokens or 0), "note": str(note or ""),
+              "files": [{"role": f.get("role"), "sha1": f.get("sha1")}
+                        for f in (files or []) if isinstance(f, dict)]}
+    req = CL.normalize_request("llm", params, target=str(stage))
+    return req, CL.request_key(req)
+
+
+def _write_llm_receipt(work, req, key, rec, output_file="", cost_file=""):
+    """落 LLM 调用回执（请求哈希/时间/参数/输出 sha256）；返回回执路径，失败返回 ''。
+
+    为什么不写前 claim：llmroute 记的是"调用已经发生之后的成本账"，调用本身由会话层
+    发起、不经过本模块；这里能保证的是"回执随账本落盘、输出文件哈希可复核"。
+    需要派发前 claim/unknown 阻塞的调用方请直接使用 callledger.claim/mark_unknown。
+    """
+    CL = _call_ledger()
+    if CL is None or req is None:
+        return ""
+    try:
+        root = ledger_root(work)
+        outs = []
+        if output_file and os.path.isfile(output_file):
+            outs.append(output_file)
+        extra = {"recordSha256": CL.request_key(rec), "costLog": str(cost_file or "")}
+        row = CL.finish(root, key, outputs=outs, extra=extra, request=req)
+        return row.get("path") or ""
+    except Exception:                                       # noqa: BLE001 —— 回执不推翻成本记账
+        return ""
+
+
+_FILE_ROLES = ("stage", "fresh", "prefix")
+
+
+def _split_file_arg(item):
+    """拆 `ROLE:PATH`；不是已知角色前缀时整串当 stage 路径。
+
+    Windows 盘符 `C:\\dir\\x.md` 若按第一个冒号拆，会被误判成 role='C'、rel='\\dir\\x.md'，
+    然后在 cwd 下拼成不存在的文件、按 0 token 记账。只认 stage/fresh/prefix 三个已知角色。
+    """
+    s = str(item)
+    head, sep, tail = s.partition(":")
+    if sep and head in _FILE_ROLES and tail:
+        return head, tail
+    return "stage", s
+
+
 def record(work, stage, routing=None, content_hash="", files=None, output_tokens=None,
            output_file="", note="", impl="", tier="", no_cache=False, contract=True,
            extra=None, dry_run=False):
@@ -662,9 +745,7 @@ def record(work, stage, routing=None, content_hash="", files=None, output_tokens
     used = []
     base = os.getcwd()
     for item in (files or []):
-        role, _, rel = str(item).partition(":")
-        if not rel:
-            role, rel = "stage", str(item)
+        role, rel = _split_file_arg(item)
         path = resolve_path(rel, base)
         toks = file_tokens(path)
         # 读不到文件的声明不能静默按 0 token 记账（那会让"我读了 schema"变成假账）。
@@ -703,6 +784,19 @@ def record(work, stage, routing=None, content_hash="", files=None, output_tokens
     )
     if extra:
         rec.update({k: v for k, v in extra.items() if k not in rec})
+    # P0-7 请求回执：账本里带上 requestHash，成功后落 receipts/<key>.json（含输出 sha256）。
+    # 与 G16 完全兼容：只是新增字段/旁路文件，不改变任何判据；dry-run 不写任何东西。
+    req, req_key = (None, "")
+    if not dry_run:
+        try:
+            req, req_key = llm_request(work, st["id"], resolved["tier"], resolved["impl"],
+                                       resolved["provider"], pid, content_hash,
+                                       input_tokens, output_tokens or 0, used, note)
+        except Exception:                               # noqa: BLE001
+            req, req_key = None, ""
+        if req_key:
+            rec["requestHash"] = req_key
+            rec["callReceipt"] = os.path.join("callclaims", "receipts", req_key + ".json")
     # --dry-run 必须真的不写盘：以前这里先生成再"只打印"，等于 dry-run 也在改账本，
     # 试跑一次就把 G16 的输入污染了（而 dry-run 的本意正是"先看看会记成什么"）。
     if dry_run:
@@ -711,6 +805,11 @@ def record(work, stage, routing=None, content_hash="", files=None, output_tokens
         return rec
     p = _append_record(work, rec)
     rec["path"] = p
+    if req is not None and req_key:
+        _rp = _write_llm_receipt(work, req, req_key, rec,
+                                 output_file=str(output_file or ""), cost_file=p)
+        if not _rp:
+            rec.pop("callReceipt", None)
     # 声明的上下文文件读不到时明确告警：静默按 0 记账 = 账本撒谎。
     missing = [f["rel"] for f in used if f.get("missing")]
     if missing:
@@ -765,17 +864,21 @@ def gate(work="work", content_hash="", duration_s=None, routing=None, overrides=
                             "--work %s --content-hash <hash> --file stage:<契约> --output-file <产出>。"
                             % (work, work))
         return out
-    rule_only = [r for r in records if str(r.get("mode") or "") == "rule_only"]
     hashed = bool(str(content_hash or "").strip())
     mine = [r for r in records if not hashed
             or str(r.get("contentHash") or "") == str(content_hash)]
     stale = ([r for r in records if str(r.get("contentHash") or "") != str(content_hash)]
              if hashed else [])
+    # rule_only 只认**绑定当前内容指纹**的声明：同一份账本里的旧版 rule_only（或带旧
+    # hash 的普通记录）不能替本版判 pass；老工程未绑定 contentHash 时只记 warning。
+    rule_only = [r for r in records if str(r.get("mode") or "") == "rule_only"]
+    mine_rule_only = [r for r in mine if str(r.get("mode") or "") == "rule_only"]
     out["metrics"]["staleRecords"] = len(stale)
-    if rule_only and not [r for r in mine if str(r.get("mode") or "") != "rule_only"]:
+    if (hashed and mine_rule_only
+            and not [r for r in mine if str(r.get("mode") or "") != "rule_only"]):
         out["status"] = "pass"
         out["detail"] = ("本片全阶段走确定性代码路径（0 次模型调用），成本 0；"
-                         "已按 %s 声明，命中率判据不适用" % COST_LOG)
+                          "已按 %s 声明，命中率判据不适用" % COST_LOG)
         out["metrics"].update(dict(inputTokens=0, cacheHitTokens=0, outputTokens=0,
                                    cacheHitRate=None, modelCalls=0))
         return out
@@ -841,8 +944,9 @@ def gate(work="work", content_hash="", duration_s=None, routing=None, overrides=
             "同一阶段的多轮调用（骨架→逐段、断言→归因）应当复用前缀：每轮前缀逐字节一致，"
             "只把本轮新产出放进 fresh 角色；跨阶段重复率低就不要拆成多次调用，"
             "合并成一次结构化输出反而更省。")
-    # ② 本可规则却调了模型
-    viol = [r for r in mine if bool(r.get("ruleEligible"))]
+    # ② 本可规则却调了模型（rule_only 声明本身不是“调模型”：stage='*' 不参与该判定）
+    viol = [r for r in mine
+            if bool(r.get("ruleEligible")) and str(r.get("mode") or "") != "rule_only"]
     out["metrics"]["ruleEligibleCalls"] = len(viol)
     if viol:
         names = "、".join("%s" % r.get("stage") for r in viol[:5])
@@ -890,8 +994,16 @@ def gate(work="work", content_hash="", duration_s=None, routing=None, overrides=
         # 没给 contentHash 时只做结构判据：明说「旧记录判据未执行」，而不是让它假装查过。
         warnings.append("未绑定内容指纹（contentHash 为空）：旧记录判据未执行，"
                         "这份结论不能当作「本版已核账」")
+        if rule_only:
+            warnings.append("rule_only 声明未绑定当前 content_hash（已有 %d 条声明）："
+                            "未绑定内容指纹的 rule_only 不能替本版判 pass，需补 --content-hash"
+                            % len(rule_only))
     if fails:
         detail = "；".join(fails) + "；" + detail
+    if not hashed and rule_only and not [r for r in mine
+                                         if str(r.get("mode") or "") != "rule_only"]:
+        # 未绑定 content_hash 的 rule_only 声明不能当本版已核账（以前直接落进 pass）。
+        out["status"] = "skipped"
     if warnings:
         detail += "；" + "；".join(warnings)
     out["detail"] = detail
@@ -1092,6 +1204,34 @@ def selftest():
             check(True, "合法 costGate 值被接受：%r" % (good_cost,))
         except ValueError:
             check(False, "合法 costGate 值被误拒：%r" % (good_cost,))
+    nr = _validate_routing({**r, "costGate": {"cacheHitMin": "0.8",
+                                               "outputBudgetBase": "2500"}})
+    check(isinstance(nr["costGate"]["cacheHitMin"], float)
+          and abs(nr["costGate"]["cacheHitMin"] - 0.8) < 1e-9
+          and nr["costGate"]["outputBudgetBase"] == 2500.0,
+          "costGate 数字字符串校验后归一化为数值（%r）" % (nr["costGate"],))
+    try:
+        _rt = routing_table(nr)
+        check("G16" in _rt and "80%" in _rt,
+              "归一化后的 costGate 可渲染 --print-routing")
+    except Exception as exc:                       # noqa: BLE001
+        check(False, "归一化后的 costGate 渲染失败：%s: %s" % (type(exc).__name__, exc))
+    check(_split_file_arg("stage:references/pipeline.md")
+          == ("stage", "references/pipeline.md"), "--file stage:PATH 拆分")
+    check(_split_file_arg("fresh:references/pipeline.md")
+          == ("fresh", "references/pipeline.md"), "--file fresh:PATH 拆分")
+    check(_split_file_arg("C:\\Windows\\win.ini")
+          == ("stage", "C:\\Windows\\win.ini"), "Windows 盘符绝对路径不被当作角色前缀")
+    _abs = os.path.join(SKILL_DIR, "references", "pipeline.md")
+    _tdry = tempfile.mkdtemp(prefix="llmroute-path-")
+    try:
+        _rec = record(_tdry, "script.draft", r, "abspath-hash",
+                      files=[_abs], dry_run=True)
+        check(_rec["files"] and not _rec["files"][0].get("missing")
+              and _rec["files"][0].get("tokens", 0) > 0,
+              "Windows 绝对路径 --file 能计入 token（不误报 missing）")
+    except Exception as exc:                       # noqa: BLE001
+        check(False, "Windows 绝对路径 --file 失败：%s: %s" % (type(exc).__name__, exc))
     for bad_schema in ([1], True, "1", 2, None):
         try:
             _validate_routing({**r, "schema": bad_schema})
@@ -1115,6 +1255,18 @@ def selftest():
     declare_rule_only(d, h, "纯规则路径")
     res1 = gate(d, h, 60.0, r)
     check(res1["status"] == "pass", "声明全规则路径 → pass")
+    # rule_only 必须绑定当前 content_hash：旧版声明 / 无 hash 都不能替本版判 pass
+    res_old_ro = gate(d, "NEWHASH", 60.0, r)
+    check(res_old_ro["status"] != "pass" and "旧内容指纹" in res_old_ro["detail"],
+          "旧 contentHash 的 rule_only 不得判 pass（实际 %s）" % res_old_ro["status"])
+    res_nohash = gate(d, "", 60.0, r)
+    check(res_nohash["status"] != "pass" and "未绑定内容指纹" in res_nohash["detail"],
+          "未绑定 content_hash 的 rule_only 不得判 pass（实际 %s）" % res_nohash["status"])
+    declare_rule_only(d, "NEWHASH", "新版纯规则路径")
+    check(gate(d, "NEWHASH", 60.0, r)["status"] == "pass",
+          "同账本中带当前 contentHash 的 rule_only 仍可 pass")
+    os.remove(cost_path(d))
+    declare_rule_only(d, h, "纯规则路径")
     os.remove(cost_path(d))
     rec1 = record(d, "script.draft", r, h, output_tokens=1200)
     rec2 = record(d, "script.draft", r, h, output_tokens=900)
@@ -1170,6 +1322,25 @@ def selftest():
     check(pj["before"]["inputTokens"] > pj["after"]["inputTokens"],
           "改造后输入 token 必须低于改造前（%d < %d）"
           % (pj["after"]["inputTokens"], pj["before"]["inputTokens"]))
+    # --json 的 stdout 必须只有 JSON（dry-run 提示走 stderr，不污染机读输出）
+    import contextlib
+    import io as _io
+    _cmd_tmp = tempfile.mkdtemp(prefix="llmroute-json-")
+    for _argv, _what in (
+            (["--work", _cmd_tmp, "--record", "script.draft", "--content-hash", h,
+              "--dry-run", "--json"], "--record --dry-run --json"),
+            (["--work", _cmd_tmp, "--declare-rule-only", "--content-hash", h,
+              "--dry-run", "--json"], "--declare-rule-only --dry-run --json")):
+        _buf = _io.StringIO()
+        _err = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_err):
+                _rc = main(_argv)
+            _doc = json.loads(_buf.getvalue())
+            check(_rc == 0 and isinstance(_doc, dict), "%s 的 stdout 是纯 JSON" % _what)
+        except Exception as _exc:                       # noqa: BLE001
+            check(False, "%s 的 stdout 是纯 JSON（%s: %s）"
+                  % (_what, type(_exc).__name__, str(_exc)[:100]))
     return ok[0], msgs
 
 
@@ -1312,12 +1483,16 @@ def main(argv=None):
     if a.declare_rule_only:
         rec, p = declare_rule_only(a.work, a.content_hash, a.note, dry_run=a.dry_run)
         if a.dry_run:
-            print("[dry-run] 不会写盘；将要写的是：%s"
-                  % json.dumps(rec, ensure_ascii=False))
+            if a.json:
+                print(json.dumps(rec, ensure_ascii=False, indent=2))
+            else:
+                print("[dry-run] 不会写盘；将要写的是：%s"
+                      % json.dumps(rec, ensure_ascii=False))
             return 0
-        print("已声明纯规则路径：%s" % p)
         if a.json:
             print(json.dumps(rec, ensure_ascii=False, indent=2))
+        else:
+            print("已声明纯规则路径：%s" % p)
         return 0
     if a.record:
         try:
@@ -1330,7 +1505,8 @@ def main(argv=None):
             sys.stderr.write("记录失败：%s\n" % exc)
             return 2
         if a.dry_run:
-            print("[dry-run] 不会写盘（要写到 %s 的那一行见 --json）" % cost_path(a.work))
+            if not a.json:
+                print("[dry-run] 不会写盘（要写到 %s 的那一行见 --json）" % cost_path(a.work))
         if a.json:
             print(json.dumps(rec, ensure_ascii=False, indent=2))
         else:

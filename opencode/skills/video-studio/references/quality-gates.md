@@ -31,9 +31,17 @@ Agent 看不见画面、听不见声音，所以**验收必须脚本化 + 静帧
 | 每个上屏的数字/年份对得回编号 | 建 MARK 表：数字 → 出处链接 |
 | 无出处不上屏 | 单独黑名单文件，写清"为什么不行、实际是什么" |
 | 口径一致 | 同一数字在剧本/字幕/画面里表述完全相同 |
-| 因果表述正确 | 人工复核（这类错误最容易被评论区抓） |
+| 因果表述正确 | 人工复核（这类错误最容易被评论区抓）；机制类断言先对真实数据跑只读探针再上屏（见下） |
 
 真实收益：75 条主张 + 25 条黑名单，抓出 8 处硬伤。
+
+探针纪律（2026-12-30 课程线沉淀，配合 `factcheck.py` / G21 数字溯源）：文案里的机制/因果断言
+（“无效几何缓冲会自相交”“点判断会互相矛盾”一类）先写进按集工作目录的只读探针（如
+`work/failure_facts.json`，记录 shapely/GEOS/pyproj/GDAL 本机版本）实测可复现性：**复现到的数字与现象
+才允许上屏**并写进 FACTS；未复现的断言不得写成“实测”——改写为可复现的等价演示，或保留通用表述并在
+FACTS 口径边界注明“通用风险，本机版本未复现 + 环境版本”。反例：口播“缓冲后自相交”在本机
+shapely 2.2/GEOS 3.15 未复现（直接 buffer 不报错），按本纪律改为“buffer(0) 与 make_valid 结果不同”
+的实测演示后，独立评审不再判阻断。
 
 ## G1 帧级门禁（渲染期）
 
@@ -248,7 +256,7 @@ python webengine.py textqa ./web/index.html --step 0.2
 自检：python selfcheck.py -> PASS <实测条数> / FAIL 0 / SKIP 0
 ```
 
-`<实测条数>` 照 selfcheck.py 的真实输出填（当前 **141 条**），**不要抄示例里的旧数字**：
+`<实测条数>` 照 selfcheck.py 的真实输出填（当前 **150 条**），**不要抄示例里的旧数字**：
 这一行写死过两个过时值（先是 70、后来 85），而 selfcheck.CASES 早已不是那个数——
 死数字正是文档漂移的源头。仓库里总数口径的唯一真源是 `selfcheck.CASES`；
 本收编版没有 CI 的文档总数门禁，改总数时以脚本实际输出为准。
@@ -270,17 +278,21 @@ SKIP 必须写成 0 或逐项说明原因：SKIP != 通过。
 - **调色**：整片一个主色 + 一个强调色，别超过 4 个色相。
 - **音频**：母带 -16 LUFS / 真峰 ≤ -1 dBTP；旁白比间隙响 12 dB 以上；AAC 前留 1.4 dB 余量。
 
-**素材线 / hybrid 底片还要过 F8 与素材预算**（F1–F9 查素材治理与成片对齐，F8 量"画面够不够"；细则见 [references/footage.md](footage.md)）：
+**素材线 / hybrid 底片还要过 F8、F10、F11 与素材预算**（F1–F11 查素材治理、成片对齐、台账/区间/词级不变量与接缝静音：F8 量"画面够不够"，F10 查源哈希台账/区间不重叠/粗剪映射一致，F11 以 advisory 量接缝静音；细则见 [references/footage.md](footage.md)）：
 
 - **素材预算**（`footagekit.source_budget`，按片长反算独立来源数）：
   `recommended = max(3, ceil(分钟数 × 3))`（推荐 **3 个独立来源/分钟**）、
   `minimum = min(recommended, max(3, ceil(分钟数 × 2)))`（硬下限 **2 个/分钟**），
   两条线都再夹一个**绝对下限 3 个**。低于硬下限时 `--stage edl` 就直接 `SystemExit`，不等切完镜。
-- **F8 素材多样性**（`footageqa.f8_source_variety`，已注册进 `GATES`，素材线门禁集是 F1–F9）：
+- **F8 素材多样性**（`footageqa.f8_source_variety`，已注册进 `GATES`，素材线门禁集是 F1–F11）：
   `distinct < 硬下限` → **fail**；`< 推荐` → **pass + warning**；单源连续 ≥3 镜、重复取景窗 >0 → warning。
   `footage.json` 写 `"licensing": {"allow_sparse_sources": true, "why": "..."}` 才记 **skipped**。
+- **F10 素材台账 + EDL 不变量**（`footageqa.f10_footage_ledger`，硬门禁）：每个被 EDL 用到的源算 sha256 记 `work/source-ledger.json`（首次入账为基线；换源哈希不一致 → **fail**，重跑仍报，删台账才重新入账）；非图片源同一 EDL 里区间 `[at,at+len)` 重叠 >0.05s → **fail**（图片复用合法；确需复用视频段在 `edl.json` 顶层写 `reuse_allow: {why}` 显式降级为提示）；有词级时间戳时核对映射误差 ≤6ms / 词落本镜窗口 / 成片时间轴单调（切点切词只进 advisory）；套用粗剪的 EDL 必须与 `work/roughcut.json` 的 `confirmed`/`candidate_sig`/timemap 一致。
+- **F11 接缝静音（advisory）**（`footageqa.f11_seam_silence`，`ADVISORY_GATES`）：成片 16k/10ms 帧、阈值=底噪+6 dB；相邻旁白句接缝的前后语音间隙对照 joincheck 目标——句间 **0.17–0.30s**（成片按 `pacing.lead+tail` 排轴时并上 `pacing_gap±0.10s` 核对）、句内 **0.05–0.15s**；超区间 status=fail 但**不阻断交付、`--strict-qa` 不升级**，报告写"有条件通过"并保留告警。
+- **粗剪决策层**（`footage.py --stage roughcut`）：只产候选写 `work/roughcut.json`（默认 `confirmed=false`，`--list` 只列不写、`--audition` 出接缝试听与切点联系表）；单源删除 >35% 或 >400 段直接 fail（`RoughcutCapError`，提示先 `--list`）；接缝气口句间 0.18s（0.17–0.30）/句中 0.11s（0.05–0.15）；中文口癖只认独立成句/句首；`--confirm` 后 `edl` 才按 timemap 把 `shot.at` 从原片秒数映射到粗剪后时间轴，未确认不消费。
+- **字幕阅读负载提示档**（`sublint.py`）：17 CPS 仍是硬上限（`cps_too_high` error）；中文/日文 8 CPS、英文 12 CPS 为 advisory 提示线（`level='warn'`、`code='cps_warn_high'`），默认调用不产 warn 行（既有输出/退出码不变），需显式 `--warn-cps 8` 或 `--language zh` 启用；只有 warn 时 CLI 仍 exit 0。
 - 逃生口：`footage.py --allow-sparse-sources`（低于硬下限也继续，F8 仍记 fail 的旁路说明）、
-  `--allow-missing-sources`（有源下载失败也继续；默认 fail-closed）。
+  `--allow-missing-sources`（有源下载失败也继续；默认 fail-closed）、`--ignore-roughcut`（不套用已确认粗剪）、`--stage roughcut --filler-lang none` / `--max-remove-ratio` / `--max-cuts`（粗剪规则与硬上限）。
 
 ## 附：SKILL.md 正文迁入（原 11 验收话术）
 
@@ -319,7 +331,24 @@ SKIP 必须写成 0 或逐项说明原因：SKIP != 通过。
 >       字幕黑底白字不压正文，大字边距均匀，无空洞帧。
 > ```
 >
-> 总数别从示例里抄：发版前跑一遍把真实值填进去。真源是 `selfcheck.CASES`（当前 141 条断言）；
+> 总数别从示例里抄：发版前跑一遍把真实值填进去。真源是 `selfcheck.CASES`（当前 150 条断言）；
 > 本收编版没有 `ci_check.py` 的自动比对，写文档时以脚本实际输出为准。
 
 > 自查口令：如果一条门禁从来没失败过，先确认它是不是根本测不到。
+
+
+---
+
+## 2026-12 门禁补强索引（G18–G22 + P1-10）
+
+| 项 | 模块 | 文档 |
+|---|---|---|
+| 运动健康 / 首帧 / 纯色闪 / 冻结×有声 / 母版前静止探针 | `qa_frames.py`（`report` 新增 `motion_health`/`hook`/`first_frame`/`flash_colors`/`freeze_audio`；`pre_freeze_probe`；`--no-motion`/`--pre-freeze`） | frame-qa.md §7 |
+| 屏幕文字真实性体检（对比度/最小等效字号/遮挡/数字可追溯） | `qatext.audit_scan`（G21；落 `work/qa/text_audit.json`；`filmkit.subtitle_meta_*` 字幕框钩子） | delivery-gates.md §8.4 |
+| 声明式变更校验（SSIM/PSNR + 0.1 s 音频 RMS/相关） | `changecheck.py`（G18；`--expect-changed`/`--expect-audio-changed`/`--expect-removed`；落 `work/qa/changecheck.json`） | delivery-gates.md §8.1 |
+| VMAF v1 / CAMBI / 最差帧 / dist-delay / 非有限指标拒绝 | `qavmaf.py`（默认 v0 不变；`--vmaf-model`/`--vmaf-model-path`/`--cambi`/`--dist-delay`） | delivery-gates.md §8.6 |
+| 字幕逐词高亮（可选，默认关）+ 切缝丢词 advisory | `filmkit.draw_subtitle(highlight=, t=, highlight_color=)` / `highlight_kwargs`；`qaasr.cut_word_loss` | word-timeline.md §7、delivery-gates.md §8.5 |
+
+**判据版本提示**：新判据均为 advisory，规则版本随报告字段（`qa_frames.__version__`、`qavmaf.__version__`、
+`changecheck/1`、`text-audit/1`、`qaasr/1`）落盘；升级阈值时请同步更新本文档与对应模块常量注释。
+

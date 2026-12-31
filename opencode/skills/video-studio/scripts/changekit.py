@@ -12,6 +12,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCHEMA = 1
 TARGETS = {"film.json": "film", "work/design.json": "design"}
 MAX_DEPTH = 12
+CHANGES_REL = os.path.join("work", "changes.json")
+CHANGES_MAX = 500
+CHANGE_SOURCES = ("agent", "human", "experiment")
 
 
 def _now():
@@ -152,6 +155,354 @@ def _apply_patch(doc, ops):
     return out
 
 
+# ---------------------------------------------------------------- 变更账本 / 定位式作用域（P1-1）
+def _changes_path(project="."):
+    return os.path.join(_root(project), CHANGES_REL)
+
+
+def load_changes(project="."):
+    """读 work/changes.json 变更流水（只读）；缺失/损坏返回空账本（流水坏了不阻断主流程）。"""
+    p = _changes_path(project)
+    if not os.path.isfile(p):
+        return {"schema": SCHEMA, "changes": []}
+    try:
+        data = _read_json(p)
+    except Exception:                                   # noqa: BLE001
+        return {"schema": SCHEMA, "changes": [], "broken": p}
+    if not isinstance(data, dict) or not isinstance(data.get("changes"), list):
+        return {"schema": SCHEMA, "changes": [], "broken": p}
+    return data
+
+
+def append_changes(project, rows, source="experiment"):
+    """把变更行追加到 work/changes.json（原子写、上限 CHANGES_MAX）。rows 每项可含
+    {target, path, op, old, new, source, experimentId, changeId, note, locator}；返回写入的行。"""
+    root = _root(project)
+    p = _changes_path(root)
+    data = load_changes(root)
+    data.pop("broken", None)
+    out = []
+    for raw in rows or []:
+        if not isinstance(raw, dict):
+            continue
+        src = str(raw.get("source") or source or "experiment")
+        if src not in CHANGE_SOURCES:
+            src = "experiment"
+        row = {"id": str(raw.get("id") or "chg-%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex[:6])),
+               "at": _now(), "target": str(raw.get("target") or "film.json"),
+               "path": str(raw.get("path") or ""), "op": str(raw.get("op") or "set"),
+               "old": raw.get("old"), "new": raw.get("new"), "source": src,
+               "origin": str(raw.get("action") or "change")}
+        for k in ("experimentId", "changeId", "note", "locator", "slug"):
+            if raw.get(k) not in (None, ""):
+                row[k] = raw[k]
+        out.append(row)
+    if not out:
+        return []
+    data["schema"] = SCHEMA
+    data["changes"] = (list(data.get("changes") or []) + out)[-CHANGES_MAX:]
+    _write_json(p, data)
+    return out
+
+
+def list_changes(project=".", limit=None):
+    """只读：列变更流水（可按 limit 取最近 N 条）。"""
+    rows = list(load_changes(project).get("changes") or [])
+    if limit is not None:
+        try:
+            n = max(0, int(limit))
+            rows = rows[-n:] if n else []
+        except (TypeError, ValueError):
+            pass
+    return {"ok": True, "changes": rows, "count": len(rows)}
+
+
+def _ptr_of(kind, path):
+    """target 文件内的指针是否合法：patch 用 JSON Pointer（/a/b），list_changes 允许两种。"""
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError("change path 必须是 JSON Pointer（以 / 开头）：%r" % (path,))
+    return path
+
+
+def _resolve_scope(doc, target, locator):
+    """把 locator 解析成"允许改的指针前缀列表"。解析不到就抛 ValueError（失败关闭，不放行全量改动）。
+
+    locator 支持的定位键（可组合，取最具体的一个作为作用域根）：
+      paths / path：直接给 JSON Pointer 或前缀（如 /lines/0/text 或 /lines/0）
+      sourceRef：形如 `film.json#/lines/0/text` 或 `lines[0].text` 或 `design.json#/visual/layout`
+      objectId：文档里 id 等于它的对象（如 film.lines[].id）；也匹配 `_omId`/`objectId`/`key` 字段
+      sceneId：同 objectId，另在 design.json 中匹配 scenes[] 数组（若有）
+      field / fields：只允许改该对象下的这些字段
+    """
+    if not isinstance(locator, dict):
+        raise ValueError("locator 必须是对象")
+    base = None
+    src_ref = locator.get("sourceRef") or locator.get("source_ref")
+    if isinstance(src_ref, str) and src_ref.strip():
+        ref = src_ref.strip()
+        ref = ref.split("#", 1)[1] if "#" in ref else ref
+        ref = ref.replace("film.json", "").replace("design.json", "").lstrip("/")
+        # 支持 lines[0].text / lines.0.text / /lines/0/text 三种写法
+        import re as _re
+        parts = []
+        for tok in _re.split(r"[./]", ref):
+            if not tok:
+                continue
+            m = _re.match(r"^([A-Za-z0-9_\-]+)\[(\d+)\]$", tok)
+            if m:
+                parts.extend([m.group(1), m.group(2)])
+            else:
+                parts.append(tok)
+        if parts:
+            base = "/" + "/".join(parts)
+    if base is None:
+        paths = locator.get("paths") if isinstance(locator.get("paths"), list) else []
+        if locator.get("path"):
+            paths = [locator.get("path")] + list(paths)
+        if paths:
+            roots = []
+            for p in paths:
+                if not isinstance(p, str) or not p.startswith("/"):
+                    raise ValueError("locator.path(s) 必须是 JSON Pointer（以 / 开头）：%r" % (p,))
+                roots.append(p)
+            if len(roots) == 1:
+                base = roots[0]
+            else:
+                return roots
+    if base is None:
+        want_ids = []
+        for key in ("objectId", "object_id", "sceneId", "scene_id"):
+            v = locator.get(key)
+            if v not in (None, ""):
+                want_ids.append(str(v))
+        if want_ids:
+            found = _find_object_pointers(doc, want_ids)
+            if found:
+                base = found[0]
+    if base is None:
+        raise ValueError("locator 无法解析到任何作用域（需要 path/paths/sourceRef/objectId/sceneId 之一且能在目标文档命中）：%r" % (locator,))
+    # 带 field(s) 时收窄到该对象下的这些字段
+    fields = locator.get("fields") if isinstance(locator.get("fields"), list) else []
+    if locator.get("field"):
+        fields = [locator.get("field")] + list(fields)
+    fields = [str(f).strip() for f in fields if str(f).strip()]
+    if not fields:
+        return [base]
+    return [base.rstrip("/") + "/" + f for f in fields]
+
+
+def _find_object_pointers(doc, want_ids):
+    """在文档里找 id 命中 want_ids 的对象/数组元素，返回其 JSON Pointer（确定性、深度优先）。"""
+    out = []
+
+    def walk(node, parts):
+        if len(parts) > MAX_DEPTH:
+            return
+        if isinstance(node, dict):
+            for key in ("id", "_omId", "objectId", "key", "name"):
+                if node.get(key) is not None and str(node.get(key)) in want_ids:
+                    out.append("/" + "/".join(parts) if parts else "/")
+                    break
+            for k in sorted(node):
+                if str(k).startswith("_"):
+                    continue
+                walk(node[k], parts + [str(k)])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                if isinstance(v, dict):
+                    for key in ("id", "_omId", "objectId", "key", "name"):
+                        if v.get(key) is not None and str(v.get(key)) in want_ids:
+                            out.append("/" + "/".join(parts + [str(i)]))
+                            break
+                walk(v, parts + [str(i)])
+    walk(doc, [])
+    # 去重并保留首次出现（更浅/更靠前）
+    seen, rows = set(), []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            rows.append(p)
+    return rows
+
+
+def _in_scope(path, scopes):
+    """op 指针是否落在任一允许前缀内（等于前缀，或在其下以 / 继续）。"""
+    for sc in scopes:
+        if sc == "/":
+            return True
+        if path == sc or path.startswith(sc.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _get_ptr(doc, pointer):
+    """取 JSON Pointer 当前值；路径不存在返回 (False, None)。"""
+    try:
+        parts = _split(pointer)
+    except ValueError:
+        return False, None
+    cur = doc
+    for k in parts:
+        if isinstance(cur, list):
+            if not k.isdigit() or int(k) >= len(cur):
+                return False, None
+            cur = cur[int(k)]
+        elif isinstance(cur, dict):
+            if k not in cur:
+                return False, None
+            cur = cur[k]
+        else:
+            return False, None
+    return True, cur
+
+
+def _diff_ptrs(old_doc, new_doc, prefix=""):
+    """两版文档的差异 -> [(pointer, old, new)]（按 key 排序，确定性）。"""
+    out = []
+    if isinstance(old_doc, dict) and isinstance(new_doc, dict):
+        for k in sorted(set(old_doc) | set(new_doc)):
+            p = prefix + "/" + str(k).replace("~", "~0").replace("/", "~1")
+            if k not in old_doc:
+                out.append((p, None, new_doc[k]))
+            elif k not in new_doc:
+                out.append((p, old_doc[k], None))
+            else:
+                out.extend(_diff_ptrs(old_doc[k], new_doc[k], p))
+    elif isinstance(old_doc, list) and isinstance(new_doc, list):
+        for i in range(max(len(old_doc), len(new_doc))):
+            p = prefix + "/" + str(i)
+            if i >= len(old_doc):
+                out.append((p, None, new_doc[i]))
+            elif i >= len(new_doc):
+                out.append((p, old_doc[i], None))
+            else:
+                out.extend(_diff_ptrs(old_doc[i], new_doc[i], p))
+    elif old_doc != new_doc:
+        out.append((prefix or "/", old_doc, new_doc))
+    return out
+
+
+def diff(project=".", change_id=None, target=None, limit=None):
+    """只读：查看变更流水的改动（可按 changeId / target 过滤）。-> {ok, changes, count}。"""
+    rows = list(load_changes(project).get("changes") or [])
+    if change_id:
+        cid = str(change_id)
+        rows = [r for r in rows if str(r.get("id")) == cid or str(r.get("id")).startswith(cid)
+                or str(r.get("changeId")) == cid]
+    if target:
+        rows = [r for r in rows if str(r.get("target")) == str(target)]
+    if limit is not None:
+        try:
+            n = max(0, int(limit))
+            rows = rows[-n:] if n else []
+        except (TypeError, ValueError):
+            pass
+    return {"ok": True, "changes": rows, "count": len(rows),
+            "summary": ["%s %s %s: %r -> %r (%s)" % (r.get("id"), r.get("op"), r.get("path"),
+                                                     r.get("old"), r.get("new"), r.get("source")) for r in rows]}
+
+
+def _revert_patch_for(change):
+    """由一条变更生成反向 patch op（set 用 old 覆盖回；delete 用回 old；新增则删除）。"""
+    path = _ptr_of(change.get("target"), change.get("path"))
+    old, new = change.get("old"), change.get("new")
+    if old is None and new is not None:
+        return [{"op": "delete", "path": path}]
+    return [{"op": "set", "path": path, "value": old}]
+
+
+def revert(project=".", change_id=None, confirm=False):
+    """回滚一条已记录的变更（P1-1：make.py diff/revert 的库函数）。必须显式 confirm=True。
+
+    安全约束：
+      * 只回滚 work/changes.json 里记录过的变更；找不到 -> not_found；
+      * 目标的当前值必须仍等于该变更写入的 new（否则 conflict：期间被别人改过，不覆盖）；
+      * 写回前备份到 work/changes-backup/，再原子替换；
+      * 回滚本身也作为一条变更追加进流水（source=human，origin=revert，note 指向原 id）。
+    """
+    if confirm is not True:
+        return {"ok": False, "error": "confirmation_required", "message": "回滚会用旧值覆盖正式文件，必须显式 confirm=true"}
+    if not change_id:
+        return {"ok": False, "error": "missing_change_id", "message": "需要 change_id（work/changes.json 里的 id，可用 changes/diff 查）"}
+    root = _root(project)
+    data = load_changes(root)
+    rows = list(data.get("changes") or [])
+    hit = None
+    for r in reversed(rows):
+        if isinstance(r, dict) and (str(r.get("id")) == str(change_id) or str(r.get("id")).startswith(str(change_id))):
+            hit = r
+            break
+    if hit is None:
+        return {"ok": False, "error": "not_found", "message": "变更流水里没有 %s" % change_id}
+    if hit.get("origin") == "revert":
+        return {"ok": False, "error": "revert_of_revert", "message": "该条本身已是回滚记录；要恢复请重新 apply 变更"}
+    rel = str(hit.get("target") or "")
+    target_path = os.path.join(root, rel.replace("/", os.sep))
+    if rel not in ("film.json", "work/design.json", "work/overrides.json") or not os.path.isfile(target_path):
+        return {"ok": False, "error": "target_unsupported", "message": "不支持回滚该目标：%r" % rel}
+    try:
+        cur_doc = _read_json(target_path)
+    except Exception as exc:                            # noqa: BLE001
+        return {"ok": False, "error": "target_invalid_json", "message": str(exc)}
+    path = str(hit.get("path") or "")
+    exists, cur_val = _get_ptr(cur_doc, path)
+    new_val = hit.get("new")
+    if hit.get("old") is None and new_val is not None:
+        ok_now = (not exists) or (exists and cur_val == new_val)
+    else:
+        ok_now = exists and cur_val == new_val
+    if not ok_now:
+        return {"ok": False, "error": "conflict",
+                "message": "%s 的当前值已不是该变更写入的 new（当前=%r，new=%r）：期间被改过，拒绝覆盖；请手动处理"
+                           % (path, cur_val, new_val)}
+    ops = _revert_patch_for(hit)
+    try:
+        new_doc = _apply_patch(cur_doc, ops)
+    except (ValueError, KeyError) as exc:
+        return {"ok": False, "error": "revert_failed", "message": str(exc)}
+    backup_dir = os.path.join(root, "work", "changes-backup")
+    os.makedirs(backup_dir, exist_ok=True)
+    bname = "%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), os.path.basename(target_path))
+    shutil.copy2(target_path, os.path.join(backup_dir, bname))
+    _write_json(target_path, new_doc)
+    rec = append_changes(root, [{"target": rel, "path": path, "op": "set" if hit.get("old") is not None else "delete",
+                                 "old": new_val, "new": hit.get("old"), "source": "human",
+                                 "note": "revert of %s" % hit.get("id"), "action": "revert"}])
+    return {"ok": True, "reverted": hit.get("id"), "target": rel, "path": path,
+            "backup": os.path.relpath(os.path.join(backup_dir, bname), root).replace(os.sep, "/"),
+            "change": rec[0] if rec else None}
+
+
+def record_changes(project, target, changes, source="agent", note=""):
+    """供 make.py/overrides 等外部改文件的路径调用：把 (path, old, new) 列表记入 work/changes.json。"""
+    rows = []
+    for ch in changes or []:
+        if isinstance(ch, dict):
+            row = dict(ch)
+        else:
+            row = {"path": ch[0], "old": ch[1], "new": ch[2]}
+        row.setdefault("target", target)
+        row.setdefault("source", source)
+        if note:
+            row.setdefault("note", note)
+        rows.append(row)
+    return append_changes(project, rows, source=source)
+
+
+def _apply_patch_with_records(doc, ops):
+    """同 _apply_patch，但同时返回 [{path, op, old, new}]（old/new 取应用前/后的值）。"""
+    before = json.loads(json.dumps(doc))
+    out = _apply_patch(doc, ops)
+    recs = []
+    for op in ops or []:
+        p = op.get("path")
+        ok_old, old = _get_ptr(before, p)
+        ok_new, new = _get_ptr(out, p)
+        recs.append({"path": p, "op": str(op.get("op") or "set"),
+                     "old": old if ok_old else None, "new": new if ok_new else None})
+    return out, recs
+
+
 def create(project=".", target="film.json"):
     root = _root(project)
     rel = _target_rel(target)
@@ -178,19 +529,51 @@ def create(project=".", target="film.json"):
     return {"ok": True, "id": eid, "dir": os.path.relpath(d, root).replace(os.sep, "/"), "target": rel, "status": "created"}
 
 
-def patch(project, eid, ops):
+def patch(project, eid, ops, locator=None, source="experiment"):
+    """对候选副本应用 JSON Patch。
+
+    P1-1：可选 locator={sceneId, frame, at, objectId, bbox, sourceRef, expectedChange,
+    path/paths, field/fields}。给了 locator 就**限定作用域**：每个 op 的 path 必须落在 locator
+    解析出的前缀内（只改被指认的对象/字段），越界抛 ValueError（CLI 返回 ok=false）；
+    locator 解析不到作用域同样拒绝（失败关闭，不静默退回全量可改）。
+    每次成功 patch 都记入 work/changes.json（path/old/new/source/experimentId/changeId），
+    返回值追加 changeIds / changeId。
+    """
     d, meta = _load(project, eid)
     if meta.get("applied"):
         return {"ok": False, "error": "already_applied", "message": "该实验已应用，不能继续改候选"}
     cur = _read_json(os.path.join(d, "candidate", meta["file"]))
-    new = _apply_patch(cur, ops)
+    if locator is not None:
+        scopes = _resolve_scope(cur, meta.get("target") or "film.json", locator)
+        for i, op in enumerate(ops or []):
+            if not isinstance(op, dict):
+                continue
+            path = op.get("path")
+            if not isinstance(path, str) or not path.startswith("/"):
+                continue    # 交给 _apply_patch 报标准错误
+            if not _in_scope(path, scopes):
+                raise ValueError("ops[%d] path=%s 超出 locator 限定范围 %s：只允许改被指认的对象/字段"
+                                 % (i, path, scopes))
+        meta["locator"] = dict(locator)
+        meta["scope"] = scopes
+    if source not in CHANGE_SOURCES:
+        raise ValueError("source 必须是 %s 之一，收到 %r" % ("/".join(CHANGE_SOURCES), source))
+    new, recs = _apply_patch_with_records(cur, ops)
     _write_json(os.path.join(d, "candidate", meta["file"]), new)
     meta["revision"] = int(meta.get("revision") or 0) + 1
     meta["status"] = "patched"
     # 改动后旧的测试结论不再对应当前候选：apply 只认最近一次 run 的摘要。
     meta.pop("tested", None)
+    batch = "patch-%s-r%d" % (eid, meta["revision"])
+    rows = [dict(r, target=meta.get("target") or "film.json", source=source,
+                 experimentId=eid, changeId=batch, locator=(locator if locator is not None else None))
+            for r in recs]
+    written = append_changes(project, rows, source=source)
+    meta["changes"] = list(meta.get("changes") or []) + [c["id"] for c in written]
     _save(meta, d)
-    return {"ok": True, "id": eid, "revision": meta["revision"], "status": "patched"}
+    return {"ok": True, "id": eid, "revision": meta["revision"], "status": "patched",
+            "changeId": batch, "changeIds": [c["id"] for c in written],
+            "scope": meta.get("scope")}
 
 
 def _cli(script, args, cwd, timeout=120):
@@ -269,10 +652,14 @@ def run(project, eid, frames=2):
     before_hash, after_hash = {}, {}
     # 只有对 film.json 的改动能直接用 filmcheck/precheck；design.json 修改用 film.json + 对应设计检查。
     if rel == "film.json":
+        # 预检必须用**真实工程 work** 读 intake/timeline（G17 平台时长等）：design 快照在实验目录
+        # 下，不传 --work 时 precheck 会把 design 的父目录当 work，真实时长读不到、时长超限被降级成
+        # skipped（实测 3900s>B站3600s 的候选在 changekit 侧 ok=True）。与 design 分支保持一致。
+        real_work = os.path.join(root, "work")
         checks["baseline"] = {"filmcheck": _check_film(os.path.join(bdir, fname), root),
-                              "precheck": _check_precheck(os.path.join(bdir, fname), os.path.join(d, "design.json"), root)}
+                              "precheck": _check_precheck(os.path.join(bdir, fname), os.path.join(d, "design.json"), root, work=real_work)}
         checks["candidate"] = {"filmcheck": _check_film(os.path.join(cdir, fname), root),
-                               "precheck": _check_precheck(os.path.join(cdir, fname), os.path.join(d, "design.json"), root)}
+                               "precheck": _check_precheck(os.path.join(cdir, fname), os.path.join(d, "design.json"), root, work=real_work)}
         pre_b = _preview(_read_json(os.path.join(d, "design.json")), base_doc, os.path.join(rdir, "before"), root, frames) if os.path.isfile(os.path.join(d, "design.json")) else {"ok": False, "error": "no_design"}
         pre_a = _preview(_read_json(os.path.join(d, "design.json")), cand_doc, os.path.join(rdir, "after"), root, frames) if os.path.isfile(os.path.join(d, "design.json")) else {"ok": False, "error": "no_design"}
     else:
@@ -323,7 +710,7 @@ def run(project, eid, frames=2):
     return {"ok": True, "id": eid, "runId": run_id, "compare": os.path.relpath(os.path.join(rdir, "COMPARE.json"), root).replace(os.sep, "/"), "verdict": comp["verdict"], "previews": {k: {kk: vv for kk, vv in (previews.get(k) or {}).items() if kk in ("ok", "sheet", "frames", "error")} for k in ("baseline", "candidate")}}
 
 
-def apply(project, eid, confirm=False):
+def apply(project, eid, confirm=False, source="agent"):
     if confirm is not True:
         return {"ok": False, "error": "confirmation_required", "message": "必须显式 confirm=true 才能把候选写回正式文件"}
     root = _root(project)
@@ -365,6 +752,18 @@ def apply(project, eid, confirm=False):
     meta["applied"] = True
     meta["status"] = "applied"
     meta["appliedAt"] = _now()
+    # P1-1：写回时把 baseline -> candidate 的逐字段差异记入变更流水，供 diff / revert 按条回滚
+    try:
+        base_doc = _read_json(os.path.join(d, "baseline", meta["file"]))
+        diff_rows = _diff_ptrs(base_doc, _read_json(cand))
+        written = append_changes(root, [{"target": rel, "path": p, "op": "set" if new is not None else "delete",
+                                         "old": old, "new": new,
+                                         "source": source if source in CHANGE_SOURCES else "agent",
+                                         "experimentId": eid, "action": "apply"}
+                                        for p, old, new in diff_rows])
+        meta["changes"] = list(meta.get("changes") or []) + [c["id"] for c in written]
+    except Exception:                                   # noqa: BLE001 — 流水写入失败不回滚已应用的文件
+        pass
     _save(meta, d)
     return {"ok": True, "id": eid, "target": rel, "applied": True, "backup": os.path.join(os.path.relpath(d, root), "backup", bname).replace(os.sep, "/")}
 
@@ -405,20 +804,31 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("create"); p.add_argument("--target", default="film.json")
     p = sub.add_parser("patch"); p.add_argument("--id", required=True); p.add_argument("--ops", required=True, help="JSON 数组：set/delete 与 JSON Pointer path")
+    p.add_argument("--locator", default="", help="定位器 JSON（sceneId/frame/at/objectId/bbox/sourceRef/path/field）：限定只改被指认对象")
+    p.add_argument("--source", default="experiment", help="变更来源标记：experiment/agent/human")
     p = sub.add_parser("run"); p.add_argument("--id", required=True); p.add_argument("--frames", type=int, default=2)
     p = sub.add_parser("apply"); p.add_argument("--id", required=True); p.add_argument("--confirm", action="store_true")
     p = sub.add_parser("discard"); p.add_argument("--id", required=True)
     p = sub.add_parser("status"); p.add_argument("--id", default="")
+    # P1-1：变更流水 / 按条回滚（make.py diff / revert 的底层）
+    p = sub.add_parser("changes"); p.add_argument("--limit", type=int, default=0)
+    p = sub.add_parser("diff"); p.add_argument("--change-id", default=""); p.add_argument("--target", default=""); p.add_argument("--limit", type=int, default=0)
+    p = sub.add_parser("revert"); p.add_argument("--change-id", required=True); p.add_argument("--confirm", action="store_true")
     ap.add_argument("--json", action="store_true", dest="as_json")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help(); return 2
     try:
         if a.cmd == "create": res = create(a.project, a.target)
-        elif a.cmd == "patch": res = patch(a.project, a.id, json.loads(a.ops))
+        elif a.cmd == "patch":
+            loc = json.loads(a.locator) if getattr(a, "locator", "") else None
+            res = patch(a.project, a.id, json.loads(a.ops), locator=loc, source=getattr(a, "source", "experiment"))
         elif a.cmd == "run": res = run(a.project, a.id, a.frames)
         elif a.cmd == "apply": res = apply(a.project, a.id, a.confirm)
         elif a.cmd == "discard": res = discard(a.project, a.id)
+        elif a.cmd == "changes": res = list_changes(a.project, limit=(a.limit or None))
+        elif a.cmd == "diff": res = diff(a.project, change_id=(a.change_id or None), target=(a.target or None), limit=(a.limit or None))
+        elif a.cmd == "revert": res = revert(a.project, change_id=a.change_id, confirm=a.confirm)
         else: res = status(a.project, a.id or None)
     except Exception as exc:  # noqa: BLE001
         res = {"ok": False, "error": type(exc).__name__, "message": str(exc)}

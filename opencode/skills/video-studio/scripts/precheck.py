@@ -409,6 +409,16 @@ def check_craft(script, design, rows):
     if bigs == 0 and len(lines) > 6:
         _warn(rows, "$", "整份剧本没有一个 big：%d 段全靠自动推导构图，画面容易同质化" % len(lines),
               "no_big")
+    # 内置 list 版式最低行高 56px、正文区约 614px 可用：最多约 6–10 条随标题高度变化；
+    # 超过 6 条在常见的“长标题 + 多行副标”下会触发运行期省略。自定义 scenes 容量各不相同，
+    # 这里按内置版式的保守上限做静态提示，超限不再等整片渲完才发现少条。
+    for i, ln in enumerate(lines):
+        its = ln.get("items")
+        if isinstance(its, list) and len(its) > 6:
+            text = "items 有 %d 条：内置 list 版式在标题/副标较高时只放得下约 4–6 条，" % len(its)
+            text += "渲染会静默省略（自定义 scenes 也可能如此）；请拆成多段或删减条目"
+            # 这里用 _warn：普通项目合法短标题仍可能塞下更多条；不阻断不渲染的静态门禁。
+            _warn(rows, "lines[%d].items" % i, text, "list_capacity")
     return bigs
 
 

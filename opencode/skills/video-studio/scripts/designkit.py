@@ -432,10 +432,14 @@ _VISUAL_KEYS = ("palette", "family", "typography", "motif", "transition", "motio
 _SUBTITLE_DEFAULTS = {
     "size": 46, "y": None, "align": "center", "plate_alpha": 170,
     "radius": 10, "family": None, "color": None, "max_lines": 2,
+    # 逐词高亮（P1-4，可选）：None/False=关（默认，像素不变）；True/"active" 按 t 高亮
+    # 当前词；"all" 全词高亮；或 {"mode": "active"|"all", "color": [r,g,b]|#hex}。
+    "highlight": None,
 }
 _SUBTITLE_KEYS = tuple(_SUBTITLE_DEFAULTS.keys())
 _SUBTITLE_ALIGNS = ("center", "left")
 _FONT_FAMILIES_FOR_SUB = ("sans", "serif", "kai", "round")
+_HIGHLIGHT_MODES = ("active", "all")
 
 
 DARK_BG_LUMA = 0.18          # 深底判据：调色板 bg 的相对亮度（WCAG）低于它就是深色片
@@ -984,6 +988,63 @@ def _subtitle_contrast_problems(vis, sub, color):
     return []
 
 
+def _highlight_problems(vis, sub, highlight):
+    """校验可选的 visual.subtitle.highlight 字段（P1-4）。返回问题列表。"""
+    bad = []
+    if highlight is None or highlight is False:
+        return bad
+    color = None
+    if highlight is True:
+        pass
+    elif isinstance(highlight, str):
+        if highlight not in _HIGHLIGHT_MODES:
+            bad.append("visual.subtitle.highlight 只能是 true/false/active/all 或对象（收到 %r）"
+                       % (highlight,))
+    elif isinstance(highlight, dict):
+        _only(highlight, ("mode", "color", "enabled"), "visual.subtitle.highlight", bad)
+        if highlight.get("mode") is not None:
+            _enum_of(highlight["mode"], _HIGHLIGHT_MODES, "visual.subtitle.highlight.mode", bad)
+        if "enabled" in highlight and not isinstance(highlight["enabled"], bool):
+            bad.append("visual.subtitle.highlight.enabled 必须是 bool")
+        if highlight.get("color") is not None:
+            try:
+                color = ST._color_of(highlight["color"], "visual.subtitle.highlight.color")
+            except Exception as e:                       # noqa: BLE001
+                bad.append("visual.subtitle.highlight.color 不是颜色（[r,g,b] 或 #rrggbb）：%s"
+                           % e)
+    else:
+        bad.append("visual.subtitle.highlight 必须是 bool / 字符串 / 对象（收到 %s）"
+                   % type(highlight).__name__)
+    # 高亮色对字幕背板的对比度必须达标（未显式给色时用主题 accent；仍按同一块背板算）。
+    # 单独写一份背板计算，是因为 _subtitle_contrast_problems 的报错文案固定说
+    # visual.subtitle.color；高亮色不足时要说清是 highlight.color 的问题。
+    if not bad:
+        pal = vis.get("palette") if isinstance(vis, dict) else None
+        if isinstance(pal, dict):
+            if color is None:
+                try:
+                    color = ST._color_of(pal.get("accent"), "visual.palette.accent")
+                except Exception:                       # noqa: BLE001
+                    color = None
+            try:
+                bg = ST._color_of(pal.get("bg"), "visual.palette.bg")
+                bg2 = ST._color_of(pal.get("bg2"), "visual.palette.bg2")
+                alpha = sub.get("plate_alpha") if isinstance(sub, dict) else None
+                alpha = int(_SUBTITLE_DEFAULTS["plate_alpha"] if alpha is None else alpha)
+                a = max(0, min(255, alpha)) / 255.0
+                plate = tuple(int(round(bg[i] * (1.0 - a) + bg2[i] * a)) for i in range(3))
+            except Exception:                           # noqa: BLE001
+                plate = None
+            if color is not None and plate is not None:
+                got = ST.contrast(color, plate)
+                need = ST.LINT_LIMITS["muted"]
+                if got < need:
+                    bad.append("visual.subtitle.highlight 的高亮色对字幕背板对比度 %.2f < %.1f："
+                               "高亮词会看不清；换一个更亮/更暗的高亮色或调高 plate_alpha"
+                               % (got, need))
+    return bad
+
+
 def validate_design(design):
     """fail-closed 校验。返回问题列表（空 = 通过）。
 
@@ -1208,6 +1269,8 @@ def validate_design(design):
                     bad.extend(_subtitle_contrast_problems(vis, sub, _sub_color))
             if "max_lines" in sub and sub["max_lines"] is not None:
                 _int_of(sub["max_lines"], "visual.subtitle.max_lines", bad, 1, 3)
+            if "highlight" in sub and sub["highlight"] is not None:
+                bad.extend(_highlight_problems(vis, sub, sub["highlight"]))
 
     # ---- audio ----
     au = design.get("audio")

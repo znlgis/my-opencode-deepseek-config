@@ -78,6 +78,17 @@ CORE_WEIGHT = 2.0
 ISSUE_STATUSES = ("OPEN", "IN_PROGRESS", "RESOLVED", "VERIFIED", "WONT_FIX")
 ANSWER_STATUSES = ("ACCEPTED_WITH_REASON", "REVISED")
 
+# P1-10：规则/评估器版本随结果冻结（报告可追溯到当时按哪套口径复算）。
+RULE_VERSION = "review-rules/2026-12"
+EVALUATOR_VERSION = "reviewscore@1.2.0"
+
+# 严重度扣分表（FrontierCutBench 严重度扣分 + root_cause 去重思想，净室重写；按本项目 rubric 标定）：
+# 与"阻断"正交——阻断决定能不能放行（CRITICAL/MAJOR 未 VERIFIED），扣分表只给"质量分"一个
+# 可解释的严重度加权，不替代阻断项判定。5 档刻度 2/5/12/25/45；本项目只有 CRITICAL/MAJOR/MINOR
+# 三级，分别映射到 45/25/5，另预留 TRIVIAL(2)/MODERATE(12) 供未来细分，可通过 penalty_table 校准。
+PENALTY_SCALE = {"TRIVIAL": 2, "MINOR": 5, "MODERATE": 12, "MAJOR": 25, "CRITICAL": 45}
+SEVERITY_PENALTY_TABLE = {"CRITICAL": 45, "MAJOR": 25, "MINOR": 5}
+
 # claimed 字段 -> 对不上时报的 mismatch 码。passed 与 delivery_allowed 都是决策布尔，
 # 共用 REVIEW_DECISION_MISMATCH：评审要改的永远是同一条「结论」，分成两个码只会让人困惑。
 CLAIM_CODES = {
@@ -96,6 +107,62 @@ def _finding(code, message, **extra):
     for key in sorted(extra):
         row[key] = extra[key]
     return row
+
+
+def calibrate_penalties(overrides=None):
+    """返回一份校准后的严重度扣分表（副本）。只认 PENALTY_SCALE 里的键与非负数字，非法项忽略。"""
+    table = dict(SEVERITY_PENALTY_TABLE)
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            key = str(k).upper()
+            if key in table and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                table[key] = int(v)
+    return table
+
+
+def severity_penalty(severity, table=None):
+    """单个严重度的扣分值；未知严重度按 0（由调用方先用 SEVERITIES 校验）。"""
+    t = table if isinstance(table, dict) else SEVERITY_PENALTY_TABLE
+    try:
+        return int(t.get(severity, 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def dedupe_root_causes(issues, table=None):
+    """按 root_cause_id 去重：同一根因的多个现象只扣一次（取组内最高严重度）。
+
+    issues 里没有 root_cause_id 时按 issue id 单独成组（兼容旧回执，不改变计数语义）。
+    返回 {groups:[{rootCauseId, issueIds, count, maxSeverity, penalty, primaryIssueId}],
+          penalty_total, groups_count, issues_count, duplicates, table}。
+    """
+    t = calibrate_penalties(table)
+    order, groups = [], {}
+    for i, raw in enumerate(issues or []):
+        if not isinstance(raw, dict):
+            continue
+        iid = str(raw.get("id") or "").strip() or ("issues[%d]" % i)
+        rid = raw.get("root_cause_id") if raw.get("root_cause_id") not in (None, "") else raw.get("rootCauseId")
+        rid = str(rid).strip() if rid not in (None, "") else iid
+        if rid not in groups:
+            groups[rid] = {"rootCauseId": rid, "issueIds": [], "primaryIssueId": iid,
+                           "maxSeverity": None, "penalty": 0}
+            order.append(rid)
+        g = groups[rid]
+        g["issueIds"].append(iid)
+        sev = raw.get("severity")
+        p = severity_penalty(sev, t)
+        if p > g["penalty"]:
+            g["penalty"] = p
+            g["maxSeverity"] = sev if sev in SEVERITIES else None
+    rows = []
+    for rid in order:
+        g = groups[rid]
+        g["count"] = len(g["issueIds"])
+        rows.append(g)
+    return {"groups": rows, "penalty_total": sum(g["penalty"] for g in rows),
+            "groups_count": len(rows), "issues_count": sum(g["count"] for g in rows),
+            "duplicates": sum(g["count"] - 1 for g in rows), "table": t}
 
 
 def _present(value):
@@ -163,11 +230,24 @@ def _empty_result():
         "warning_details": [],
         "claims_checked": [],
         "claims_missing": [],
+        # ---- P1-10：规则版本 + 扣分表 + root_cause 去重 + 硬闸门/质量分分层（只增字段）----
+        "rule_version": RULE_VERSION,
+        "evaluator_version": EVALUATOR_VERSION,
+        "hard_gates": {"ok": False, "errors": [], "mismatches": [], "blocking": [],
+                       "blocking_issue_count": 0},
+        "quality": {"score": None, "threshold": PASS_SCORE, "passed_by_score": False,
+                    "severity_penalty": 0, "penalty_table": dict(SEVERITY_PENALTY_TABLE),
+                    "root_cause_groups": 0, "duplicates": 0},
+        "root_cause_groups": [],
+        "severity_penalty": 0,
+        "penalty_table": dict(SEVERITY_PENALTY_TABLE),
+        "unverified": [],
+        "unverified_dimensions": [],
     }
 
 
 # ---------------------------------------------------------------- 复算
-def evaluate(payload):
+def evaluate(payload, penalty_table=None):
     """复算一份评审回执，返回结论 dict（字段见 _empty_result）。
 
     payload 形如::
@@ -271,6 +351,39 @@ def evaluate(payload):
         row["weight_share"] = (round(row["weight"] / weight_sum, 4)
                                if weight_sum > 0.0 and row["score"] is not None else None)
 
+    # ---- 1b) 未验证维度（unverified[]）：没验证的维度不能打分，也不能算通过 ----
+    scored_ids = set(res["scored_dimensions"])
+    unv_rows = []
+    raw_unv = payload.get("unverified")
+    if raw_unv is not None:
+        if not isinstance(raw_unv, list):
+            errors.append(_finding("INVALID_PAYLOAD", '"unverified" 必须是数组（如 [{"dimension":"audio","reason":"缺音频"}]）'))
+        else:
+            for i, item in enumerate(raw_unv):
+                if isinstance(item, str):
+                    dim, reason = item.strip(), ""
+                elif isinstance(item, dict):
+                    dim = str(item.get("dimension") or item.get("dim") or "").strip()
+                    reason = str(item.get("reason") or item.get("missing") or "").strip()
+                else:
+                    errors.append(_finding("INVALID_UNVERIFIED:%d" % i, "unverified[%d] 必须是维度字符串或 {dimension, reason} 对象" % i))
+                    continue
+                if not dim:
+                    errors.append(_finding("INVALID_UNVERIFIED:%d" % i, "unverified[%d] 缺 dimension：不知道哪一维没验证" % i))
+                    continue
+                if dim not in DIMENSION_IDS:
+                    warnings.append(_finding("UNKNOWN_UNVERIFIED_DIMENSION:" + dim,
+                                             "unverified 里的 %r 不是 8 维之一，无法对应到评分维度" % dim))
+                if dim in scored_ids:
+                    errors.append(_finding("UNVERIFIED_DIMENSION_SCORED:" + dim,
+                                           "维度 %s 既登记了 unverified 又打了数字分：未验证的维度不能给分（score 写 null 并保留 unverified）" % dim))
+                if not reason:
+                    warnings.append(_finding("UNVERIFIED_REASON_MISSING:" + dim,
+                                             "unverified 的 %s 没写 reason：必须说明缺什么证据/为什么不能验证" % dim))
+                unv_rows.append({"dimension": dim, "reason": reason, "scored": dim in scored_ids})
+    res["unverified"] = unv_rows
+    res["unverified_dimensions"] = [r["dimension"] for r in unv_rows if r["dimension"] in DIMENSION_IDS]
+
     # ---- 2) 问题清单：严重度/状态合法，RESOLVED 要有修复凭据 ----
     issues = payload.get("issues")
     if issues is None:
@@ -327,6 +440,12 @@ def evaluate(payload):
                                          % (issue_id, severity, status)))
     res["issue_count"] = len(issues)
 
+    # ---- 2b) root_cause 去重 + 严重度扣分（质量分口径，不替代阻断判定）----
+    rc = dedupe_root_causes(issues, penalty_table)
+    res["root_cause_groups"] = rc["groups"]
+    res["severity_penalty"] = rc["penalty_total"]
+    res["penalty_table"] = rc["table"]
+
     # ---- 3) 先算"没有自证"时的复算结论，再拿 claimed 逐项对 ----
     delivery_computed = bool(not errors and not blocking_ids)
     passed_computed = bool(delivery_computed and weighted is not None
@@ -378,6 +497,26 @@ def evaluate(payload):
     res["errors"] = [e["code"] for e in errors]
     res["mismatches"] = [m["code"] for m in mismatches]
     res["warnings"] = [w["code"] for w in warnings]
+    # ---- 5) 硬闸门 vs 质量分分层（只增字段；旧 passed/weighted_score 口径不变）----
+    res["hard_gates"] = {
+        "ok": res["ok"],
+        "errors": list(res["errors"]),
+        "mismatches": list(res["mismatches"]),
+        "blocking": list(blocking_ids),
+        "blocking_issue_count": len(blocking_ids),
+        "unverified_dimensions": list(res["unverified_dimensions"]),
+        "gates_run": {"scored_dimensions": len(res["scored_dimensions"]),
+                      "skipped_dimensions": len(res["skipped_dimensions"])},
+    }
+    res["quality"] = {
+        "score": weighted,
+        "threshold": PASS_SCORE,
+        "passed_by_score": bool(weighted is not None and weighted >= PASS_SCORE),
+        "severity_penalty": rc["penalty_total"],
+        "penalty_table": rc["table"],
+        "root_cause_groups": rc["groups_count"],
+        "duplicates": rc["duplicates"],
+    }
     return res
 
 
@@ -604,7 +743,8 @@ def from_files(review_json, warns_json=None, answers_json=None):
         raise ValueError("至少给一个动作：--review <json>，或 --warns <json> --answers <json>")
 
     bundle = {"ok": True, "verdict": "pass", "checks_run": [],
-              "review": None, "warn_answers": None}
+              "review": None, "warn_answers": None,
+              "rule_version": RULE_VERSION, "evaluator_version": EVALUATOR_VERSION}
     verdicts = []
     if review_json:
         payload = _read_json(review_json, "评审回执")
@@ -702,6 +842,12 @@ def format_report(result):
         out.append("  提示（不改变判定，但报告应补充说明）：")
         for row in result["warning_details"]:
             out.append("    - [%s] %s" % (row.get("code"), row.get("message")))
+    if result.get("root_cause_groups"):
+        out.append("  严重度扣分（root_cause 去重后）：%s（表 %s；%d 组 / %d 条）"
+                   % (result.get("severity_penalty"), result.get("penalty_table"),
+                      len(result["root_cause_groups"]), result.get("issue_count", 0)))
+    if result.get("rule_version"):
+        out.append("  规则/评估器：%s · %s" % (result.get("rule_version"), result.get("evaluator_version")))
 
     reasons = []
     if result.get("mismatches"):

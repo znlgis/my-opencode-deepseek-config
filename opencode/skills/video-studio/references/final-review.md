@@ -54,6 +54,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --out out/fi
 ```
 
 - 签核要求 `work/review/PACKET.md` 真的存在（证据不在就拒绝签）；
+- `--by` 必须显式署名（不再缺省成 `user`）：用户本人确认写 `--by user`；制作代理写 `--by lead`（自动记 `signer_kind=agent`）；无人值守自动验收写 `--signer-kind policy --by policy:auto --basis <推荐值依据>`，绝不冒充用户；
 - 签核绑内容指纹：改了剧本 / `scenes.py` / 设计，旧签核自动失效，**改完必须重评再签**；
 - `GATE_ORDER` 变成 `style → stills → facts → review → release`，
   `--strict-gates` 下五道闸缺一不可。
@@ -110,3 +111,27 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --out out/fi
 | 绑什么 | 内容指纹（review 包） | 内容指纹（signoff.json，改了内容自动失效） |
 | 不能替代 | 人工签核（要人负责） | 独立评审（要独立视角） |
 
+## 七、合集（系列）的独立终检
+
+多集系列除逐集评审外还有**系列级评审包**：`python series.py verify --strict --full-qa --review` 生成 `series/review/{PACKET.md,packet.json,frames/,_sheet.png}`，覆盖 X1–X10（风格身份、声音身份、节奏统一、有变化不过界、开场/收尾与下集预告、跨集去重、单集质量、每集画面亲眼看、发布物料一致、可复现与指纹）及逐集画面项。`--full-qa` 默认生成评审包（`--no-review` 可关）；验收未通过也会生成，供评审对照。
+
+- **生成包 ≠ 评审完成**：评审者应是未参与制作的干净上下文，只读 `series/review/` 与其中引用的证据，逐条写「✓ / ✗ / 无法验证」并附证据（集 id + 帧文件名 / 报告行 / 实测数值），回执写入 `series/review/REVIEW.md`；格式见 PACKET 第五节。
+- 评审帧优先复用 `work/review/frames` 或 `work/stills`，其次 ffmpeg 从成片抽 3 帧；本机无 ffmpeg 且无既有帧时记 `framesMissing`，PACKET 标「无抽帧→无法验证」，**不会伪造抽帧**。
+- 单集独立终检（`--stage review` + `--stage accept --gate review`）与系列评审包各自独立；系列 `verify` 通过只代表机器门禁通过，不能替代干净上下文评审。完整规则与清单见 [series.md](series.md) §8。
+
+---
+
+## 八、2026-12 增补：证据真实性、预算与定位式反馈（P0-6 / P1-1）
+
+- **采帧更全**：除每段 enter/settle，可加 `beat` 帧（场景起点后 0.3s，`reviewkit.beat_marks`）、切点接缝条（相邻场景 cut ±0.2/±0.1/0s，`reviewkit.seam_marks`）与 360px 手机宽缩略图（`reviewkit.phone_thumbnail` / `phone_sheet`）；旧两帧口径与 `reviewFrameCount` 不变。
+- **旧图不得审新内容**：`EVIDENCE.json` 每张帧有 `sha256` 与 `generation`（代次）；`packet.json` 附证据代次与帧哈希；`reviewloop` 把 `mutationSha256`（film/timeline/design/overrides/_source）与 `evidenceGeneration` 写进回执绑定；评分/状态不一致 → `INPUTS_CHANGED_AFTER_REVIEW` / `EVIDENCE_GENERATION_CHANGED`，SCORE 与 status 的 `verifiedAfterMutation=false`（改过内容后旧评审结论不能结项，必须重新 prepare + 独立评审）。
+- **审片预算**：默认 `visualRounds≤3 / audioSegments≤6 / rerenders≤2 / exports≤1`（`reviewpacket.DEFAULT_BUDGET`）。PACKET/REVIEWER-BRIEF 都会写预算块；超限只警告，显式 `score --enforce-budget` 或回执 `budget.enforce=true` 才阻断（`REVIEW_BUDGET_EXCEEDED`）。
+- **未验证项**：看不到/缺证据的维度在回执 `dimensions` 写 `score:null`，并在 `unverified[]` 写 `{dimension, reason}`；未验证维度不得打数字分（`UNVERIFIED_DIMENSION_SCORED`），显式 `unverified` 非空时本轮不放行（`REVIEW_UNVERIFIED_DIMENSIONS`）；`skipped ≠ 通过`。
+- **三问分开答**：`threeQuestions` 分 `runs`（工程能跑通）/ `quality`（视觉质量）/ `after_edits`（改完后仍正确），任一判 `FAIL` → `REVIEW_THREE_QUESTIONS_FAIL`。
+- **声称可核验**：每条打分证据需带帧号/时间码/帧文件名锚点；引号引用的上屏文字须在 film/timeline/design/overrides/tts/sub/PACKET 原文命中 ≥2 次；可填 `observedDuration`，与 ffprobe 成片时长（缺则 packet/timeline）偏差 ≤3s。默认只警告（`claimChecks` 字段可见），`--strict-claims` 或回执 `loop.claimPolicy=strict` 才升级为阻断码。
+- **JSON schema**：回执先过 `schemas/review.schema.json`（jsonschema 惰性导入）；不合格第 1 次不消耗轮次（`schemaValidation.status=retryable`），第 2 次记 `invalid` 并归档、不写台账。
+- **FAIL 自动抽帧**：评分未通过时，按未验证阻断问题的 locator（`at/frame/sceneId`）或 evidence 里的秒/时间码/帧文件名抽帧到 `work/review/_failframes/`（`failFrames` 字段；假片/缺 ffmpeg 如实 skipped/failed）；对应 `critic.py --failframes-dir` 把低分/VLM FAIL 候选图收进 `_failframes`。
+- **pairwise（可选）**：回执 `pairwise{candidate,baseline,raters:[{order:'AB',preference},{order:'BA',preference}]}`，`score --pairwise` 要求 AB/BA 换位双跑且选中同一非 TIE 候选才采纳（`PAIRWISE_NOT_AGREED` / `PAIRWISE_MISSING`）；默认关闭。
+- **定位式反馈**：问题带 `locator{sceneId,frame,at,objectId,bbox,sourceRef,expectedChange}` 写入 `work/issues.json`；用 `evidencepack.py query --work work --frame|--object|--bbox|--source-ref [--crop-dir DIR] --json` 按帧/对象/区域/源码定位取评论上下文与局部放大图（PIL）；`changekit patch --locator` 只允许改被指认对象/字段，每次改动记入 `work/changes.json`（`changekit changes/diff/revert --change-id ID --confirm`）。
+- **人工覆盖层**：`work/overrides.json` 由 `overrides.py` 管理，优先级 design.json < overrides 条目（列表后者胜）；空覆盖/失效项自动清理，条目删空自动删文件；覆盖层指纹进签核/内容指纹；`seal` 快照会收 `work/overrides.json` 并在 `FINAL.json.overrides` 留证。
+- **降级账本**：`degradations.py --work work --record --category tts_retry --message "..."` 写入 `work/degradations.json`；`--list` / `--summary` 只读；不改门禁三态但应在 QC 报告暴露。

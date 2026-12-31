@@ -3020,16 +3020,13 @@ def render(name, seed=0, **params):
     if seed_i < 0:
         raise ValueError("seed 必须是非负整数，收到 %r" % (seed,))
     params = {k: v for k, v in (params or {}).items() if k != "name"}
-    try:
-        x = fn(seed=seed_i, **params)
-    except TypeError:
-        # 配方不认识这些参数：删掉不认识的再试一次（cue 会透传 dur/size/gain 等）
-        sig = inspect.signature(fn)
-        allowed = set(sig.parameters)
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            raise
-        kept = {k: v for k, v in params.items() if k in allowed}
-        x = fn(seed=seed_i, **kept)
+    # 配方不认识的多余参数（cue 会透传 dur/size/gain 等）先用 signature 过滤，
+    # 不用宽泛 `except TypeError` 重试：那会把配方体内的真实 TypeError 当签名错误
+    # 重跑一次（副作用重复、报错上下文被替换）。配方只调用一次。
+    sig = inspect.signature(fn)
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        params = {k: v for k, v in params.items() if k in sig.parameters}
+    x = fn(seed=seed_i, **params)
     if x is None or len(np.asarray(x)) == 0:
         return None
     return finalize(x, **ent["master"])
@@ -3467,6 +3464,28 @@ def selftest() -> int:
             if os.path.exists(path):
                 os.remove(path)
 
+    def t_render_called_once():
+        calls = []
+
+        def probe(seed=0):
+            calls.append(seed)
+            raise TypeError("probe internal boom")
+
+        _recipe("probe_render_called_once")(probe)
+        try:
+            try:
+                render("probe_render_called_once", seed=7)
+            except TypeError as exc:
+                if "probe internal boom" not in str(exc):
+                    raise ValueError("TypeError 被替换：%s" % exc) from None
+            else:
+                raise ValueError("探针配方的 TypeError 未抛出")
+            if calls != [7]:
+                raise ValueError("配方被调用 %d 次（应恰好 1 次：%r）" % (len(calls), calls))
+        finally:
+            REGISTRY.pop("probe_render_called_once", None)
+        return "配方体内 TypeError 不触发参数重试（只调用一次）"
+
     case("01 配方注册表完整（24 个 + 字段）", t_registry)
     case("02 CUE_ALIASES 指向真实配方", t_aliases)
     case("03 公共 recipe() 可注册", t_public_recipe)
@@ -3483,6 +3502,7 @@ def selftest() -> int:
     case("14 analyze/qc 指标可用", t_analysis)
     case("15 WAV 保存/读取往返", t_io)
     case("16 响度对齐 ffmpeg ebur128", t_loudness_vs_ffmpeg)
+    case("17 配方只调用一次（内部 TypeError 不重试）", t_render_called_once)
     print("-" * 66)
     n_ok = sum(1 for v in results if v)
     print("PASS %d / FAIL %d" % (n_ok, len(results) - n_ok))
@@ -3581,4 +3601,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

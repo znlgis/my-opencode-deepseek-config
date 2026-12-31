@@ -152,10 +152,18 @@ SPOT_WARN_MAE = 0.02
 # 单帧采样分辨率（spot check 用）
 SPOT_W = 160
 SPOT_H = 90
+# ---- P1-10 可选增强（2026-12）：VMAF v1 模型 / CAMBI / dist-delay / 最差帧 ----
+# 默认值保持 v0 行为逐字节不变（不传就不进 filtergraph 字符串）。
+VMAF_MODEL_VERSIONS = {"v0": "vmaf_v0.6.1", "v1": "vmaf_v1.0.0"}
+DEFAULT_VMAF_MODEL = "v0"
+CAMBI_WARN = 5.0                # CAMBI 均值 > 此值给 warning（banding 风险；仅诊断，不阻断）
+WORST_FRAMES_MAX = 8            # 报告里保留的最差帧条数（按 VMAF 升序）
+DIST_DELAY_MAX = 300            # dist_delay 允许的最大帧偏移（防误传秒数/天文数字）
 
 _FFMPEG_CACHE = ""
 _FFPROBE_CACHE = ""
 _CAP_CACHE = {}                         # {ffmpeg 路径: {"libvmaf": bool, "ssim": bool}}
+_FEATURE_CACHE = {}                     # {ffmpeg 路径: {"v1": bool, "cambi": bool, "reasons": {...}}}
 # libvmaf 线程数默认值：实测 threads=0 时 libvmaf 只用 1–2 个线程（约 20 帧/秒），
 # 8 线程约 124 帧/秒、16 线程约 142–164 帧/秒，而**分数逐位相同**（见 det 实测），
 # 所以默认显式给线程数，别把 20 帧/秒的默认值留在这条门禁上。
@@ -316,6 +324,56 @@ def _capabilities(ff: str) -> dict:
     cap = {"libvmaf": _has_filter(txt, "libvmaf"), "ssim": _has_filter(txt, "ssim")}
     _CAP_CACHE[key] = cap
     return cap
+
+
+def _probe_extras(ff: str) -> dict:
+    """探测 libvmaf 的可选能力：v1 模型 / CAMBI 特性（按 ffmpeg 路径缓存，真跑 2 帧小样）。
+
+    为什么必须真跑而不是看 strings/版本号：libvmaf 模型是编译进二进制的；不同发行版
+    内置模型不同（本机 gyan.dev 9.1 只有 v0.6.1，没有 v1.0.0），且 CAMBI 是 feature
+    开关，参数写法错会直接初始化失败。真跑一次 2 帧 testsrc 才能给出可信的"有/没有"。
+    返回 {"v1": bool, "cambi": bool, "reasons": {"v1": str, "cambi": str}}。
+    """
+    key = os.path.normcase(os.path.abspath(ff))
+    hit = _FEATURE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out = {"v1": False, "cambi": False, "reasons": {"v1": "", "cambi": ""}}
+    tmp = tempfile.mkdtemp(prefix="qavmaf_probe_")
+    try:
+        def _try(tag, model_opt, feature_opt):
+            lp = "%s.json" % tag
+            flt = "libvmaf=log_path=%s:log_fmt=json:n_threads=1" % lp
+            if model_opt:
+                flt += ":model=%s" % model_opt
+            if feature_opt:
+                flt += ":feature=name=%s" % feature_opt
+            cmd = [ff, "-hide_banner", "-v", "error",
+                   "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10:duration=0.3",
+                   "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10:duration=0.3",
+                   "-lavfi", "[0:v][1:v]%s" % flt, "-f", "null", "-"]
+            p = _run(cmd, cwd=tmp, timeout=60)
+            err = ((p.stderr or b"").decode("utf-8", "replace") if isinstance(p.stderr, bytes)
+                   else str(p.stderr or ""))
+            ok = (p.returncode == 0 and os.path.exists(os.path.join(tmp, lp))
+                  and os.path.getsize(os.path.join(tmp, lp)) > 0)
+            return ok, (err.strip().splitlines()[-1][:200] if err.strip() else "")
+
+        ok_v1, err_v1 = _try("v1", "version=%s" % VMAF_MODEL_VERSIONS["v1"], None)
+        out["v1"] = bool(ok_v1)
+        out["reasons"]["v1"] = ("" if ok_v1 else
+                                (err_v1 or "ffmpeg libvmaf 不认 model=version=vmaf_v1.0.0"))
+        ok_c, err_c = _try("cambi", None, "cambi")
+        out["cambi"] = bool(ok_c)
+        out["reasons"]["cambi"] = ("" if ok_c else
+                                   (err_c or "ffmpeg libvmaf 不支持 feature=name=cambi"))
+    except Exception as e:                      # noqa: BLE001 —— 探测失败按"不具备"处理
+        out["reasons"]["v1"] = "探测异常：%s" % e
+        out["reasons"]["cambi"] = "探测异常：%s" % e
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    _FEATURE_CACHE[key] = out
+    return out
 
 
 def _parse_rate(txt):
@@ -720,7 +778,7 @@ def _draw_ref_frame(scenes, scenes_mod, script, theme, fi, fps, total):
 
 # ---------------------------------------------------------------- 比较（一次 ffmpeg 调用）
 def _build_filtergraph(fps, step, threads, has_ssim, vmaf_log, ssim_log, dist_fps=None,
-                       ref_scale=None):
+                       ref_scale=None, model_opt=None, cambi=False, dist_delay=0):
     """构造 filter_complex：参考流从 stdin 的 rawvideo 来，成片走解码流，秒对齐。
 
     关键点：
@@ -734,20 +792,36 @@ def _build_filtergraph(fps, step, threads, has_ssim, vmaf_log, ssim_log, dist_fp
       （不在 PIL 侧缩，避免两套插值口径混用）。
     """
     tb = "settb=expr=AVTB,setpts=N/(%.6g*TB)" % float(fps)
+    # dist_delay（P1-10，默认 0 不改图）：正值 = 成片相对参考延迟 N 帧（成片[0] 对应参考[N]），
+    # 用 trim 掉参考流前 N 帧再重排时间戳；负值则相反裁成片流。为什么用 trim 而不是
+    # setpts 偏移：libvmaf 的 framesync 按"最近的下界时间戳"凑对，单纯偏移会让首帧配对
+    # 漂移一帧（实测 vmaf 逐帧分数对帧错位极敏感）；物理裁帧后仍按帧号一一对应。
+    delay = int(dist_delay or 0)
+    ref_trim = ""
+    dist_trim = ""
+    if delay > 0:
+        ref_trim = "trim=start_frame=%d,setpts=PTS-STARTPTS," % delay
+    elif delay < 0:
+        dist_trim = "trim=start_frame=%d,setpts=PTS-STARTPTS," % (-delay)
     ref = "[0:v]"
     if ref_scale:
         ref += "scale=%d:%d:flags=lanczos," % (int(ref_scale["to"][0]),
                                               int(ref_scale["to"][1]))
-    ref += "format=yuv420p,%s,split=2[ra][rb]" % tb
+    ref += "format=yuv420p,%s%s,split=2[ra][rb]" % (ref_trim, tb)
     d = ""
     if dist_fps and abs(float(dist_fps) - float(fps)) > 1e-3:
         d += "fps=%.6g," % float(fps)          # 帧率不一致时先折算到时间轴帧率
     if int(step) > 1:
         d += "select='not(mod(n\\,%d))'," % int(step)
-    d += "format=yuv420p,%s,split=2[da][db]" % tb
+    d += "format=yuv420p,%s%s,split=2[da][db]" % (dist_trim, tb)
     dist = "[1:v]" + d
+    _extra = ""
+    if model_opt:
+        _extra += ":model=%s" % model_opt
+    if cambi:
+        _extra += ":feature=name=cambi"
     vmaf = ("[da][ra]libvmaf=log_path=%s:log_fmt=json:n_threads=%d:"
-            "shortest=1:eof_action=endall[vout]" % (vmaf_log, int(threads)))
+            "shortest=1:eof_action=endall%s[vout]" % (vmaf_log, int(threads), _extra))
     parts = [ref, dist, vmaf]
     if has_ssim:
         parts.append("[db][rb]ssim=stats_file=%s:shortest=1:eof_action=endall[sout]" % ssim_log)
@@ -755,7 +829,11 @@ def _build_filtergraph(fps, step, threads, has_ssim, vmaf_log, ssim_log, dist_fp
 
 
 def _read_vmaf(path):
-    """解析 libvmaf JSON：返回 {mean,min,max,harmonic_mean,frames,per_frame[],version}。"""
+    """解析 libvmaf JSON：返回 {mean,min,max,harmonic_mean,frames,per_frame[],version,cambi}。
+
+    2026-12（P1-10）：附带逐帧 cambi（若启用了 feature=name=cambi；否则 None）与
+    cambi 汇总 {"mean","min","max","frames"}，旧字段保持不变。
+    """
     try:
         with open(path, encoding="utf-8") as fp:
             data = json.load(fp)
@@ -765,18 +843,73 @@ def _read_vmaf(path):
     if not pooled:
         return None
     per = []
-    for fr in (data.get("frames") or []):
-        v = ((fr.get("metrics") or {}).get("vmaf"))
+    per_cambi = []
+    n_bad = 0
+    bad_idx = []
+    for _fi, fr in enumerate(data.get("frames") or []):
+        _m = fr.get("metrics") or {}
+        v = _m.get("vmaf")
         if _finite(v):
             per.append(float(v))
+        else:
+            # 非有限指标必须报错而不是静默丢弃/写 null（P1-10）：NaN/inf 会让阈值
+            # 比较恒 False，绝不能落到 pass。记录坏帧号交 report 判 fail。
+            n_bad += 1
+            if len(bad_idx) < 20:
+                bad_idx.append(_fi)
+        cv = _m.get("cambi")
+        if _finite(cv):
+            per_cambi.append(float(cv))
     if not per:
         return None
-    return {"mean": _f(pooled.get("mean"), float(np.mean(per))),
+    out = {"mean": _f(pooled.get("mean"), float(np.mean(per))),
             "min": _f(pooled.get("min"), float(np.min(per))),
             "max": _f(pooled.get("max"), float(np.max(per))),
             "harmonic_mean": _f(pooled.get("harmonic_mean"), float(np.mean(per))),
             "frames": len(per), "per_frame": per,
-            "version": str(data.get("version") or "")}
+            "version": str(data.get("version") or ""),
+            "nonfinite_frames": n_bad, "nonfinite_at": bad_idx}
+    if per_cambi:
+        cp = (data.get("pooled_metrics") or {}).get("cambi") or {}
+        out["cambi"] = {"mean": _f(cp.get("mean"), float(np.mean(per_cambi))),
+                        "min": _f(cp.get("min"), float(np.min(per_cambi))),
+                        "max": _f(cp.get("max"), float(np.max(per_cambi))),
+                        "frames": len(per_cambi),
+                        "threshold": CAMBI_WARN}
+    else:
+        out["cambi"] = None
+    return out
+
+
+def _worst_frames(indices, per, fps, limit=WORST_FRAMES_MAX):
+    """逐帧 VMAF 里最差的 N 帧（升序）：[{"i": 序号,"t": 秒,"vmaf": 分,"frame": 时间轴帧号}]。
+
+    为什么给最差帧而不是只看均值：均值会被大量高分帧拉平；逐镜头聚合已经解决"哪一段"，
+    最差帧再定位到"哪几帧"（例如转场压缩、单帧字幕糊）。纯函数、输入长度必须匹配。
+    """
+    vals = []
+    if indices is None or per is None:
+        return []
+    n = min(len(indices), len(per))
+    for k in range(n):
+        try:
+            v = float(per[k])
+        except (TypeError, ValueError):
+            continue
+        if not _finite(v):
+            continue
+        vals.append((v, k))
+    vals.sort(key=lambda x: (x[0], x[1]))
+    out = []
+    for v, k in vals[:max(1, int(limit))]:
+        try:
+            fi = int(indices[k])
+        except (TypeError, ValueError, IndexError):
+            fi = None
+        out.append({"i": k, "t": round(float(fi) / float(fps), 3) if fi is not None else None,
+                    "vmaf": round(float(v), 3),
+                    "frame": fi})
+    return out
 
 
 _SSIM_RE = re.compile(r"All:([0-9.]+)")
@@ -924,10 +1057,33 @@ def _metric(pass_, warn_):
             "status": "skipped", "detail": "未执行", "min": None}
 
 
+def _finite_threshold(value, name):
+    """阈值必须是有限实数。NaN 与任何数比较都是 False，会让 _grade 恒判 pass——
+    必须在这里拒绝，而不是把"比较全不成立"当成"通过"（与 qa_metrics 的 NaN 口径一致）。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s 必须是有限实数，收到 %r" % (name, value)) from None
+    if not math.isfinite(v):
+        raise ValueError("%s 必须是有限实数，收到 %r（NaN/inf 会让阈值比较恒为 False）"
+                         % (name, value))
+    return v
+
+
 def _grade(score, pass_, warn_) -> str:
-    if score < float(pass_):
+    # 阈值非有限直接报错（fail-closed）；分数非有限记 fail：NaN 分数说明 VMAF 数据坏了，
+    # 绝不能因为 score < threshold 恒为 False 而落到 pass。
+    p = _finite_threshold(pass_, "pass")
+    w = _finite_threshold(warn_, "warn")
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
         return "fail"
-    if score < float(warn_):
+    if not math.isfinite(s):
+        return "fail"
+    if s < p:
+        return "fail"
+    if s < w:
         return "warn"
     return "pass"
 
@@ -936,13 +1092,44 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
            vmaf_pass=VMAF_PASS, vmaf_warn=VMAF_WARN,
            ssim_pass=SSIM_PASS, ssim_warn=SSIM_WARN,
            limit_seconds=None, sample_step=None, threads=DEFAULT_THREADS,
-           shot_policy="warn", log=print) -> dict:
-    """全片 VMAF/SSIM 门禁（详见模块 docstring 的"契约"与"三档语义"）。"""
+           shot_policy="warn", vmaf_model=DEFAULT_VMAF_MODEL,
+           vmaf_model_path=None, cambi=False, dist_delay=0, log=print) -> dict:
+    """全片 VMAF/SSIM 门禁（详见模块 docstring 的"契约"与"三档语义"）。
+
+    2026-12 可选增强（P1-10；默认值保持 v0 行为不变）：
+      vmaf_model       "v0"（默认，vmaf_v0.6.1）/ "v1"（vmaf_v1.0.0；ffmpeg 不带该模型 -> 整门 skipped）
+      vmaf_model_path  自定义 .json 模型路径（复制进临时目录后以 model=path= 引用；优先于 vmaf_model）
+      cambi            True 时在 filtergraph 加 feature=name=cambi，报告附 cambi 诊断
+                       （均值 > CAMBI_WARN 给 warning，不阻断）；不支持 -> cambi 记 skipped + warning
+      dist_delay       整数帧偏移：正值 = 成片相对参考延迟 N 帧；负值反向（见 _build_filtergraph）
+    """
     t_start = time.perf_counter()
     log = log or (lambda *_a, **_k: None)
+    # 阈值入口校验：NaN/inf 会让所有 < 比较恒 False → _grade 恒 pass / gate 恒 pass。
+    # filmcheck 现在拒收 NaN，但 qavmaf 是公开 API / CLI（--vmaf-pass nan），必须自己兜底。
+    vmaf_pass = _finite_threshold(vmaf_pass, "vmaf_pass")
+    vmaf_warn = _finite_threshold(vmaf_warn, "vmaf_warn")
+    ssim_pass = _finite_threshold(ssim_pass, "ssim_pass")
+    ssim_warn = _finite_threshold(ssim_warn, "ssim_warn")
     mode = str(mode or "full").strip().lower()
     if mode not in ("full", "sample"):
         raise ValueError("mode 只能是 full / sample（收到 %r）" % (mode,))
+    # ---- 可选增强参数校验（fail-closed：非法值直接 ValueError，不静默忽略） ----
+    vmaf_model = str(vmaf_model or DEFAULT_VMAF_MODEL).strip().lower()
+    if vmaf_model not in VMAF_MODEL_VERSIONS:
+        raise ValueError("vmaf_model 只能是 v0 / v1（收到 %r）" % (vmaf_model,))
+    try:
+        dist_delay = int(dist_delay or 0)
+    except (TypeError, ValueError):
+        raise ValueError("dist_delay 必须是整数帧数（收到 %r）" % (dist_delay,)) from None
+    if abs(dist_delay) > DIST_DELAY_MAX:
+        raise ValueError("dist_delay=%d 超过上限 ±%d 帧（单位是帧不是秒；防误传）"
+                         % (dist_delay, DIST_DELAY_MAX))
+    cambi = bool(cambi)
+    if vmaf_model_path:
+        vmaf_model_path = os.path.abspath(str(vmaf_model_path))
+        if not os.path.isfile(vmaf_model_path):
+            raise ValueError("vmaf_model_path 不存在：%s" % vmaf_model_path)
     step = int(sample_step) if sample_step else (1 if mode == "full" else SAMPLE_STEP)
     step = max(1, int(step))
 
@@ -954,7 +1141,12 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
            "gate": {"status": "skipped", "detail": ""},
            "per_shot": dict(judged=False, shots=[], detail="未执行"),
            "film": str(film_mp4 or ""), "sample_step": step,
-           "limit_seconds": limit_seconds, "version": __version__}
+           "limit_seconds": limit_seconds, "version": __version__,
+           "vmaf_model": vmaf_model, "vmaf_model_path": vmaf_model_path,
+           "cambi": {"enabled": cambi, "status": ("skipped" if cambi else "off"),
+                     "detail": ("未执行" if cambi else "未启用（默认关闭）"),
+                     "mean": None, "threshold": CAMBI_WARN},
+           "dist_delay": dist_delay}
     warnings = rep["warnings"]
     errors = rep["errors"]
 
@@ -1018,6 +1210,8 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
         return _skip(str(e))
     caps = _capabilities(ff)
     rep["ffmpeg"] = ff
+    ext = _probe_extras(ff) if (caps.get("libvmaf") and
+                                (vmaf_model == "v1" or cambi or vmaf_model_path)) else {}
     # **顺序很重要**：libvmaf 能力门禁必须排在第 3 步"结构性校验"**之后**。
     # 上采样 / 尺寸与声明不符 / 非 16:9 这三条是**纯几何判定**（只看 ffprobe 拿到的
     # 宽高，连参考帧都不用画），跟有没有 libvmaf 毫无关系。以前能力门在它们前面，
@@ -1051,6 +1245,28 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
     if not caps.get("libvmaf"):
         return _skip("ffmpeg 构建不含 libvmaf 滤镜（%s）：无法计算 VMAF，本次未检查画质"
                      % ff)
+    # P1-10：可选模型/特征的可用性判定（在能力门之后、渲染之前，避免白渲参考帧）。
+    # 显式要了 v1/自定义模型但 ffmpeg 不支持 -> 整门 skipped（不拿 v0 冒充 v1）；
+    # CAMBI 不支持 -> 只跳过 CAMBI，VMAF v0 照常判。
+    model_opt = None
+    if vmaf_model_path:
+        model_opt = "path=%s" % vmaf_model_path
+    elif vmaf_model == "v1":
+        if not ext.get("v1"):
+            return _skip("要求 vmaf_model=v1（vmaf_v1.0.0），但本机 ffmpeg libvmaf 加载不了：%s"
+                         % ((ext.get("reasons") or {}).get("v1") or "未知原因"))
+        model_opt = "version=%s" % VMAF_MODEL_VERSIONS["v1"]
+    use_cambi = bool(cambi)
+    if cambi and not ext.get("cambi"):
+        use_cambi = False
+        rep["cambi"].update(status="skipped",
+                            detail="ffmpeg libvmaf 不支持 CAMBI（%s）：本次未测"
+                                   % ((ext.get("reasons") or {}).get("cambi") or "未知原因"))
+        warnings.append("CAMBI 不可用（%s）：本次只算 VMAF，CAMBI 记 skipped"
+                        % ((ext.get("reasons") or {}).get("cambi") or "未知原因"))
+    if dist_delay:
+        warnings.append("dist_delay=%d 帧：参考流/成片流按帧偏移对齐（会少比较 |%d| 帧，"
+                        "覆盖率按实际比较帧数报告）" % (dist_delay, dist_delay))
     has_ssim = bool(caps.get("ssim"))
     if not has_ssim:
         warnings.append("ffmpeg 构建不含 ssim 滤镜，本次只算 VMAF（SSIM 记为 skipped）")
@@ -1100,9 +1316,22 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
     tmpdir = tempfile.mkdtemp(prefix="qavmaf_")
     vmaf_log = "vmaf.json"
     ssim_log = "ssim.log"
+    # 自定义模型：filtergraph 里的路径不能带 Windows 盘符冒号（会破坏滤镜参数解析），
+    # 复制进 tmpdir 后用相对文件名引用（cwd=tmpdir）。
+    if model_opt and model_opt.startswith("path="):
+        local_model = "model.json"
+        try:
+            shutil.copyfile(vmaf_model_path, os.path.join(tmpdir, local_model))
+            model_opt = "path=%s" % local_model
+        except OSError as e:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return _skip("VMAF 自定义模型复制失败：%s" % e)
     graph = _build_filtergraph(fps, step, threads, has_ssim, vmaf_log, ssim_log,
-                               dist_fps=dist_fps, ref_scale=ref_scale)
-    tlim = n_expect / float(fps) + (1.0 / float(fps))     # 多给一帧余量，避免舍入丢尾帧
+                               dist_fps=dist_fps, ref_scale=ref_scale,
+                               model_opt=model_opt, cambi=use_cambi,
+                               dist_delay=dist_delay)
+    # 多给一帧余量（+ dist_delay 偏移帧），避免舍入丢尾帧
+    tlim = (n_expect + abs(int(dist_delay))) / float(fps) + (1.0 / float(fps))
     cmd = [ff, "-hide_banner", "-nostats", "-v", "error",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (W, H),
            "-r", "%g" % float(fps), "-i", "pipe:0",
@@ -1212,16 +1441,69 @@ def report(film_mp4, tl, scenes_mod, script, *, mode="full", out_json=None,
     vmin = float(vj["min"]) if vj else None
     if vj:
         per = np.asarray(vj["per_frame"], dtype=np.float64)
+        # 非有限指标直接 fail（P1-10）：libvmaf 产出了 NaN/inf 分数说明指标数据坏了，
+        # 不能因为 "NaN < pass" 恒 False 就落到 pass，也不能只写进 warnings 放行。
+        if int(vj.get("nonfinite_frames") or 0) > 0 or (per.size and not bool(np.all(np.isfinite(per)))):
+            _bad = int(vj.get("nonfinite_frames") or 0) or int(np.size(per) - np.count_nonzero(np.isfinite(per)))
+            rep["vmaf"].update(status="fail",
+                               detail="VMAF 逐帧分数含 %d 个非有限值（NaN/inf）：指标数据不可信，"
+                                      "本次判 fail（坏帧序号：%s）"
+                                      % (_bad, vj.get("nonfinite_at") or []),
+                               nonfinite_frames=_bad,
+                               nonfinite_at=vj.get("nonfinite_at") or [])
+            errors.append("VMAF 指标非有限：%d 个逐帧分数为 NaN/inf（坏帧 %s）——"
+                          "非有限指标拒绝，不按通过处理"
+                          % (_bad, vj.get("nonfinite_at") or []))
+            rep["judged"] = True
+            rep["elapsed_s"] = round(time.perf_counter() - t_start, 2)
+            rep["gate"] = {"status": "fail",
+                           "detail": "VMAF 指标非有限：%d 个 NaN/inf 逐帧分数" % _bad}
+            _finish(rep, out_json)
+            return rep
         p5 = float(np.percentile(per, 5)) if per.size else vmin
+        p1 = float(np.percentile(per, 1)) if per.size else vmin
+        p10 = float(np.percentile(per, 10)) if per.size else vmin
+        worst_frames = _worst_frames(indices, per, fps)
         status = _grade(vscore, vmaf_pass, vmaf_warn)
         rep["vmaf"].update(score=round(vscore, 3), min=round(vmin, 3),
                            p5=round(p5, 3), max=round(float(vj["max"]), 3),
+                           p1=round(p1, 3), p10=round(p10, 3),
+                           worst_frames=worst_frames,
                            harmonic_mean=round(float(vj["harmonic_mean"]), 3),
                            frames=frames_compared, status=status,
                            detail="VMAF 均值 %.2f（min %.2f / p5 %.2f），阈值 pass≥%.1f / warn≥%.1f"
                            % (vscore, vmin, p5, vmaf_pass, vmaf_warn),
                            model={"version": vj.get("version") or "",
-                                  "note": "libvmaf 默认模型 vmaf_v0.6.1（ffmpeg 内置）"})
+                                  "requested": ("custom:%s" % os.path.basename(vmaf_model_path))
+                                               if vmaf_model_path else vmaf_model,
+                                  "default": (DEFAULT_VMAF_MODEL == "v0"),
+                                  "note": ("libvmaf 默认模型 vmaf_v0.6.1（ffmpeg 内置）"
+                                           if not vmaf_model_path and vmaf_model == "v0"
+                                           else "libvmaf 模型 %s"
+                                                % (os.path.basename(vmaf_model_path)
+                                                   if vmaf_model_path else
+                                                   VMAF_MODEL_VERSIONS.get(vmaf_model, vmaf_model)))})
+        # CAMBI（P1-10，仅诊断）：不支持时已在上面记 skipped；均值 > CAMBI_WARN 给 warning。
+        if use_cambi:
+            cm = vj.get("cambi")
+            if cm:
+                rep["cambi"].update(status=("fail" if False else "pass"),
+                                    detail="CAMBI 均值 %.2f（min %.2f / max %.2f，%d 帧；"
+                                           "阈值 %.1f，仅诊断不阻断）"
+                                           % (float(cm["mean"]), float(cm["min"]),
+                                              float(cm["max"]), int(cm["frames"]), CAMBI_WARN),
+                                    mean=round(float(cm["mean"]), 3),
+                                    min=round(float(cm["min"]), 3),
+                                    max=round(float(cm["max"]), 3))
+                if float(cm["mean"]) > float(CAMBI_WARN):
+                    rep["cambi"]["status"] = "warn"
+                    warnings.append("CAMBI 均值 %.2f > %.1f：画面色带/渐变断层风险偏高"
+                                    "（仅诊断，不阻断；若成片有明显 banding 请调高码率/换编码参数）"
+                                    % (float(cm["mean"]), CAMBI_WARN))
+            else:
+                rep["cambi"].update(status="skipped",
+                                    detail="启用了 CAMBI 但 libvmaf 日志没有 cambi 指标：本次未测")
+                warnings.append("CAMBI 未产出指标（libvmaf 日志没有 cambi 字段）：本次未测")
     else:
         return _skip("libvmaf 没有产出逐帧分数（log 文件缺失或为空）")
 
@@ -1596,6 +1878,130 @@ def draw_frame(scene, t_local, dur, t_global, script, frame):
             ok = (rep["gate"]["status"] == "fail" and "16:9" in msg)
             return ok, rep["gate"]["detail"]
 
+        def c_bad_thresholds():
+            """NaN/inf 阈值不得被当成通过（_grade 曾经因 NaN 比较恒 False 恒 pass）。"""
+            for v in (float("nan"), float("inf"), float("-inf"), "abc"):
+                try:
+                    _grade(50.0, v, 96.0)
+                except ValueError:
+                    pass
+                else:
+                    return False, "_grade(50, %r, 96) 没有拒绝非有限阈值" % (v,)
+            if _grade(float("nan"), 92.0, 96.0) != "fail":
+                return False, "NaN 分数应记 fail（不能落到 pass）"
+            try:
+                report(os.path.join(tmp, "nope.mp4"), tl, mod, script, vmaf_pass=float("nan"))
+            except ValueError:
+                pass
+            else:
+                return False, "report(vmaf_pass=nan) 应抛 ValueError（当前会恒判 pass）"
+            # 合法阈值仍按原区间判：50 < 92 -> fail；94 -> warn；97 -> pass
+            if _grade(50.0, 92.0, 96.0) != "fail" or _grade(94.0, 92.0, 96.0) != "warn" \
+                    or _grade(97.0, 92.0, 96.0) != "pass":
+                return False, "合法阈值分档被改动"
+            return True, "NaN/inf 阈值被 ValueError 拒绝；NaN 分数 fail；92/96 分档不变"
+
+        def c_vmaf_extras():
+            """P1-10 纯函数：最差帧/分位、非有限指标拒绝、v1/CAMBI/dist-delay 参数与降级。"""
+            # 1) 最差帧：升序、字段齐全、非有限分数跳过
+            wf = _worst_frames([0, 5, 10, 15], [99.0, 91.5, float("nan"), 94.0], 30.0, limit=2)
+            if len(wf) != 2 or wf[0]["vmaf"] != 91.5 or wf[0]["frame"] != 5 \
+                    or abs(wf[0]["t"] - 5 / 30.0) > 1e-3:
+                return False, "最差帧排序/字段不对：%r" % wf
+            if wf[1]["vmaf"] != 94.0 or wf[1]["frame"] != 15:
+                return False, "最差帧第二条不对：%r" % wf
+            # 2) _read_vmaf：非有限帧计入 nonfinite_frames；CAMBI 指标被读出
+            import tempfile as _tf
+            _td = _tf.mkdtemp(prefix="qavmaf_read_")
+            _p = os.path.join(_td, "v.json")
+            try:
+                with open(_p, "w", encoding="utf-8") as fh:
+                    json.dump({"version": "vmaf test", "pooled_metrics": {
+                        "vmaf": {"mean": 95.0, "min": 90.0, "max": 99.0, "harmonic_mean": 94.5},
+                        "cambi": {"mean": 1.5, "min": 1.0, "max": 2.0}},
+                        "frames": [{"metrics": {"vmaf": 99.0, "cambi": 1.0}},
+                                   {"metrics": {"vmaf": 90.0, "cambi": 2.0}}]}, fh)
+                v = _read_vmaf(_p)
+                if not v or v["cambi"] is None or abs(v["cambi"]["mean"] - 1.5) > 1e-6:
+                    return False, "CAMBI 指标没读出来：%r" % (v,)
+                with open(_p, "w", encoding="utf-8") as fh:
+                    json.dump({"version": "vmaf bad", "pooled_metrics": {
+                        "vmaf": {"mean": 95.0, "min": 90.0, "max": 99.0, "harmonic_mean": 94.5}},
+                        "frames": [{"metrics": {"vmaf": 99.0}},
+                                   {"metrics": {"vmaf": "nan"}}]}, fh)
+                v2 = _read_vmaf(_p)
+                if not v2 or int(v2.get("nonfinite_frames") or 0) != 1 \
+                        or v2.get("nonfinite_at") != [1]:
+                    return False, "非有限逐帧分数未记 nonfinite_frames：%r" % (v2,)
+            finally:
+                shutil.rmtree(_td, ignore_errors=True)
+            # 3) 参数校验：非法模型/越界/非整数 dist_delay 一律 ValueError
+            for kw in ({"vmaf_model": "v9"}, {"dist_delay": 9999}, {"dist_delay": "abc"},
+                       {"vmaf_model_path": os.path.join(tmp, "no-model.json")}):
+                try:
+                    report(os.path.join(tmp, "nope.mp4"), tl, mod, script, **kw)
+                except ValueError:
+                    pass
+                else:
+                    return False, "非法参数 %r 未被 ValueError 拒绝" % (kw,)
+            # 4) 默认 filtergraph 与显式默认值逐字节相同（v0 行为不变）
+            g0 = _build_filtergraph(30.0, 1, 2, True, "v.json", "s.log")
+            g1 = _build_filtergraph(30.0, 1, 2, True, "v.json", "s.log",
+                                    model_opt=None, cambi=False, dist_delay=0)
+            if g0 != g1:
+                return False, "显式默认参数改变了默认 filtergraph"
+            if "model=" in g0 or "feature=" in g0:
+                return False, "默认 v0 filtergraph 不应出现 model/feature 参数：%s" % g0[:200]
+            gv1 = _build_filtergraph(30.0, 1, 2, True, "v.json", "s.log",
+                                     model_opt="version=vmaf_v1.0.0", cambi=True, dist_delay=3)
+            if "model=version=vmaf_v1.0.0" not in gv1 or "feature=name=cambi" not in gv1:
+                return False, "v1/CAMBI 未进入 filtergraph：%s" % gv1[:300]
+            if "trim=start_frame=3" not in gv1 or "setpts=PTS-STARTPTS" not in gv1:
+                return False, "dist_delay=3 未在参考流 trim：%s" % gv1[:300]
+            gneg = _build_filtergraph(30.0, 1, 2, True, "v.json", "s.log", dist_delay=-2)
+            if "trim=start_frame=2" not in gneg:
+                return False, "dist_delay=-2 未在成片流 trim：%s" % gneg[:300]
+            # 5) 本机不支持 v1 时：report(vmaf_model='v1') 必须 skipped 并写明原因（不拿 v0 冒充）
+            ext = _probe_extras(_ffmpeg())
+            if not ext.get("v1"):
+                r = report(os.path.join(tmp, "nope.mp4"), tl, mod, script, vmaf_model="v1")
+                # 缺成片会在更早的检查里 skipped；这里只验证参数校验不炸 + 明确原因
+                if r["gate"]["status"] != "skipped":
+                    return False, "不支持 v1 时缺片应 skipped：%r" % r.get("gate")
+            return True, ("最差帧/分位、CAMBI/非有限读取、非法参数拒绝、默认图不变、"
+                          "v1/CAMBI/dist_delay 入图；本机 v1=%s cambi=%s"
+                          % (bool(ext.get("v1")), bool(ext.get("cambi"))))
+
+        def c_vmaf_optional_e2e():
+            """P1-10 端到端：好片上 report(cambi=True)（不支持则降级 skipped）；dist_delay=0 不变。"""
+            ext = _probe_extras(_ffmpeg())
+            r0 = report(film_ok, tl, mod, script, mode="sample", log=None)
+            if r0["gate"]["status"] != "pass":
+                return False, "默认 v0 好片应 pass：%r" % r0.get("gate")
+            if r0["vmaf"].get("worst_frames") is None or "p5" not in r0["vmaf"]:
+                return False, "报告缺 worst_frames/p5 字段：%r" % list(r0["vmaf"].keys())
+            r1 = report(film_ok, tl, mod, script, mode="sample", cambi=True, log=None)
+            cm = r1.get("cambi") or {}
+            if ext.get("cambi"):
+                if cm.get("status") not in ("pass", "warn") or cm.get("mean") is None:
+                    return False, "CAMBI 可用但报告没出数：%r" % cm
+                if r1["gate"]["status"] != "pass":
+                    return False, "CAMBI 仅诊断不应阻断 VMAF pass：%r" % r1["gate"]
+            else:
+                if cm.get("status") != "skipped" or not any("CAMBI" in w for w in r1["warnings"]):
+                    return False, "CAMBI 不可用时应降级 skipped + warning：%r" % cm
+                if r1["gate"]["status"] != "pass":
+                    return False, "CAMBI 不支持不应连累 VMAF：%r" % r1["gate"]
+            r2 = report(film_ok, tl, mod, script, mode="sample", vmaf_model="v1", log=None)
+            if ext.get("v1"):
+                if r2["gate"]["status"] != "pass" or r2["vmaf"]["model"].get("requested") != "v1":
+                    return False, "v1 可用时未按 v1 跑：%r / %r" % (r2["gate"], r2["vmaf"].get("model"))
+            else:
+                if r2["gate"]["status"] != "skipped" or "v1" not in r2["gate"]["detail"]:
+                    return False, "v1 不可用时应 skipped 并写明原因：%r" % r2["gate"]
+            return True, ("v0 pass + worst_frames/p5；CAMBI=%s；v1=%s"
+                          % (cm.get("status"), r2["gate"]["status"]))
+
         # 依赖 VMAF **分数**的检查：本机 ffmpeg 不带 libvmaf 时只能 SKIP
         # （没分数就没法判"高/低/区分度"）。它们被单独列出来，是为了让
         # "环境不具备"和"代码坏了"在输出上永远分得开。
@@ -1620,6 +2026,9 @@ def draw_frame(scene, t_local, dur, t_global, script, frame):
         check("上采样成片 -> fail（不是合法交付）", c_upscale_fail)
         check("成片尺寸与 timeline.video 声明不符 -> fail", c_declared_fail)
         check("非 16:9 成片 -> fail", c_aspect_fail)
+        check("阈值 NaN/inf 必须拒绝（不能恒 pass）", c_bad_thresholds)
+        check("P1-10 最差帧/非有限指标/v1·CAMBI·dist-delay 参数与入图", c_vmaf_extras)
+        check("P1-10 端到端：v0 默认 + CAMBI 降级 + v1 skipped", need_vmaf(c_vmaf_optional_e2e))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1658,6 +2067,14 @@ def main(argv=None) -> int:
     ap.add_argument("--ssim-warn", type=float, default=SSIM_WARN, help="SSIM 建议阈值")
     ap.add_argument("--threads", type=int, default=DEFAULT_THREADS,
                     help="libvmaf 线程数（默认 min(8, CPU)；0=由 libvmaf 自决）")
+    ap.add_argument("--vmaf-model", choices=("v0", "v1"), default=DEFAULT_VMAF_MODEL,
+                    help="VMAF 模型版本：v0=vmaf_v0.6.1（默认）；v1=vmaf_v1.0.0（ffmpeg 不带则 skipped）")
+    ap.add_argument("--vmaf-model-path", default=None,
+                    help="自定义 libvmaf .json 模型路径（优先于 --vmaf-model）")
+    ap.add_argument("--cambi", action="store_true",
+                    help="启用 CAMBI（色带/渐变断层诊断；仅诊断不阻断，不支持则 skipped）")
+    ap.add_argument("--dist-delay", type=int, default=0,
+                    help="成片相对参考的帧偏移（整数帧；正=成片滞后；默认 0）")
     ap.add_argument("--out", default=None, help="报告 JSON 输出路径（缺省不写）")
     ap.add_argument("--json", action="store_true", help="stdout 只输出报告 JSON")
     ap.add_argument("--selftest", action="store_true", help="跑内置自检（不联网）")
@@ -1674,7 +2091,9 @@ def main(argv=None) -> int:
                      out_json=a.out, vmaf_pass=a.vmaf_pass, vmaf_warn=a.vmaf_warn,
                      ssim_pass=a.ssim_pass, ssim_warn=a.ssim_warn,
                      limit_seconds=a.limit_seconds, sample_step=a.sample_step,
-                     threads=a.threads, log=logf)
+                     threads=a.threads, vmaf_model=a.vmaf_model,
+                     vmaf_model_path=a.vmaf_model_path, cambi=a.cambi,
+                     dist_delay=a.dist_delay, log=logf)
     except Exception as e:              # noqa: BLE001
         if a.json:
             print(json.dumps({"judged": False,

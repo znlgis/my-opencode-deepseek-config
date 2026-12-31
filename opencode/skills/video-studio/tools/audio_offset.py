@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
 
@@ -74,6 +76,10 @@ def decode_mono(path: str, ffmpeg: str, sr: int = SR, max_sec: float = ANALYSIS_
     except subprocess.TimeoutExpired:
         print("[测不了] 解码超时（上限 %.0f s）：%s" % (DECODE_TIMEOUT, path), file=sys.stderr)
         raise SystemExit(_UNMEASURABLE) from None
+    except OSError as exc:
+        # 缺 ffmpeg / 不可执行：测不了（2），不是“偏移不合格”（1）。入口也预检一次。
+        print("[测不了] 无法启动 ffmpeg（%r）：%s" % (ffmpeg, exc), file=sys.stderr)
+        raise SystemExit(_UNMEASURABLE) from None
     if p.returncode != 0:
         # 退出码 2 = "测不了"（与 main() 的 0/1/2 口径一致）。裸 SystemExit("字符串")
         # 的进程码是 1，会被 CI 当成"偏移不合格"而不是"环境/媒资不可测"。
@@ -109,6 +115,18 @@ def measure(video: str, audio: str, ffmpeg: str, fps: float = 30.0,
     符号约定与 render.py 一致：**正值 = mp4 里的音频比母带晚**（听起来晚了），
     要把它整体提前，就写 mux.audio_offset_ms = 这个正值。
     """
+    try:
+        fps = float(fps)
+        max_lag_ms = float(max_lag_ms)
+        hop_ms = float(hop_ms)
+    except (TypeError, ValueError):
+        raise ValueError("fps / max_lag_ms / hop_ms 必须是数字") from None
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError("fps 必须是有限正数（收到 %r）" % (fps,))
+    if not math.isfinite(max_lag_ms) or max_lag_ms < 0.0:
+        raise ValueError("max_lag_ms 必须是有限非负数（收到 %r）" % (max_lag_ms,))
+    if not math.isfinite(hop_ms) or hop_ms <= 0.0:
+        raise ValueError("hop_ms 必须是有限正数（收到 %r）" % (hop_ms,))
     a = envelope(decode_mono(video, ffmpeg), hop_ms=hop_ms)
     b = envelope(decode_mono(audio, ffmpeg), hop_ms=hop_ms)
     m = min(len(a), len(b))
@@ -116,15 +134,22 @@ def measure(video: str, audio: str, ffmpeg: str, fps: float = 30.0,
         return {"ok": False, "why": "两边有效包络太短（%d / %d 帧）" % (len(a), len(b))}
     a, b = _norm(a[:m]), _norm(b[:m])
     max_lag = int(round(max_lag_ms / hop_ms))
+    # 至少保留 8 个重叠采样点才可比较：|lag| <= m - 8。超过窗口的 lag 会让
+    # `a[:m + lag]` 与 `b[-lag:]` 长度不匹配（np.dot 报 shapes not aligned）。
+    eff_max_lag = min(max_lag, m - 8)
+    if eff_max_lag < 0:
+        return {"ok": False,
+                "why": "有效包络只有 %d 帧，不足以做 ±%d ms 的互相关（最大可用 lag 为 %d 帧）"
+                       % (m, max_lag, m - 8)}
     # 逐 lag 算归一化互相关：a[t] 对 b[t-lag]。lag>0 = mp4 的声音晚出现。
     best_lag, best = 0, -1.0
     sims = {}
-    for lag in range(-max_lag, max_lag + 1):
+    for lag in range(-eff_max_lag, eff_max_lag + 1):
         if lag >= 0:
             x, y = a[lag:], b[: m - lag]
         else:
             x, y = a[: m + lag], b[-lag:]
-        if x.size < 8:
+        if x.size < 8 or x.size != y.size:
             continue
         sim = float(np.dot(x, y) / max(1e-9, x.size))
         sims[lag] = sim
@@ -143,7 +168,10 @@ def measure(video: str, audio: str, ffmpeg: str, fps: float = 30.0,
     offset_ms = (best_lag + frac) * hop_ms
     # 峰落在搜索边界 = 真实偏移可能超出 ±max_lag：此时 offset_ms 是被夹住的假值。
     # 以前照样报 ok=True，下游会照抄一个 -200 ms 的补偿；必须先在边界上判失败。
-    at_edge = abs(int(best_lag)) >= int(max_lag)
+    # 只有搜索半径未被包络长度截短时，峰落在 ±max_lag 才是「真实偏移可能更大」；
+    # eff_max_lag==0（仅够 lag 0）时不能把唯一的 0 也误判成边界。
+    at_edge = (int(max_lag) > 0 and int(eff_max_lag) >= int(max_lag)
+               and abs(int(best_lag)) >= int(max_lag))
     ok = bool(best >= MIN_SIM) and not at_edge
     why = None
     if at_edge:
@@ -170,18 +198,36 @@ def measure(video: str, audio: str, ffmpeg: str, fps: float = 30.0,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="实测成片音轨偏移（给 film.json 的 mux.audio_offset_ms）")
-    ap.add_argument("--video", required=True, help="成片或任意含音轨的文件（通常 out/film.mp4）")
-    ap.add_argument("--audio", required=True, help="混音母带（通常 work/audio.wav）")
+    ap.add_argument("--video", default="", help="成片或任意含音轨的文件（通常 out/film.mp4）")
+    ap.add_argument("--audio", default="", help="混音母带（通常 work/audio.wav）")
     ap.add_argument("--fps", type=float, default=30.0, help="帧率（只用于换算成帧，默认 30）")
     ap.add_argument("--max-lag-ms", type=float, default=MAX_LAG_MS,
                     help="搜索半径（默认 %d ms；超过这个值多半不是编码偏移）" % MAX_LAG_MS)
     ap.add_argument("--json", action="store_true", help="只输出 JSON（机读）")
     ap.add_argument("--write", default="", help="把结果写进这个 JSON 文件（例如 work/audio_offset.json）")
+    ap.add_argument("--selftest", action="store_true", help="离线回归（不读真实媒资，不联网）")
     a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if not a.video:
+        ap.error("--video 必填")
+    if not a.audio:
+        ap.error("--audio 必填")
     for p in (a.video, a.audio):
         if not os.path.exists(p):
             raise SystemExit("找不到文件：%s" % p)
-    res = measure(a.video, a.audio, _ffmpeg(), fps=a.fps, max_lag_ms=a.max_lag_ms)
+    ffmpeg = _ffmpeg()
+    located = ffmpeg if (os.path.dirname(ffmpeg) and os.path.isfile(ffmpeg)) else shutil.which(ffmpeg)
+    if not located:
+        # 缺 ffmpeg 是“测不了”（退出码 2），不能抛 FileNotFoundError 让调用方当“偏移不合格”（1）。
+        print("[测不了] 找不到 ffmpeg（FILMKIT_FFMPEG / PATH 都没有）；请安装或设置 FILMKIT_FFMPEG",
+              file=sys.stderr)
+        return _UNMEASURABLE
+    try:
+        res = measure(a.video, a.audio, ffmpeg, fps=a.fps, max_lag_ms=a.max_lag_ms)
+    except ValueError as exc:
+        print("[错误] %s" % exc, file=sys.stderr)
+        return _UNMEASURABLE
     if a.write:
         d = os.path.dirname(os.path.abspath(a.write))
         if d:
@@ -213,6 +259,108 @@ def main(argv=None) -> int:
         print("     \"mux\": {\"audio_offset_ms\": %.2f}" % res["offset_ms"])
         print("   然后重跑 --stage audio mux qa。")
     return 0 if res.get("ok") else 2
+
+
+def selftest() -> int:
+    """离线回归：lag 上界不越界 + 缺 ffmpeg 退 2。"""
+    import contextlib
+    import io as _io
+    import tempfile
+
+    rows = []
+
+    def check(name, fn):
+        try:
+            detail = fn()
+            ok = True
+        except Exception as exc:                       # noqa: BLE001
+            ok = False
+            detail = "%s: %s" % (type(exc).__name__, exc)
+        rows.append(ok)
+        print("  %s %s%s" % ("PASS" if ok else "FAIL", name,
+                              ("  -> " + str(detail)) if detail else ""))
+
+    def c1():
+        sr = SR
+        x = np.random.default_rng(0).standard_normal(int(0.4 * sr)).astype(np.float32)
+        old = globals()["decode_mono"]
+        globals()["decode_mono"] = lambda path, ffmpeg, sr=sr, max_sec=ANALYSIS_SEC: x.copy()
+        try:
+            for ml in (200.0, 500.0, 1000.0):
+                r = measure("v.mp4", "a.wav", "ffmpeg", fps=30.0, max_lag_ms=ml)
+                if r.get("ok") is not True or r.get("offset_ms") is None:
+                    raise AssertionError("max_lag_ms=%s 应正常测得：%r" % (ml, r))
+            # 极短包络：必须返回 ok=False，不能越界崩溃
+            y = np.ones(int(0.12 * sr), dtype=np.float32)
+            globals()["decode_mono"] = lambda path, ffmpeg, sr=sr, max_sec=ANALYSIS_SEC: y.copy()
+            r = measure("v.mp4", "a.wav", "ffmpeg", fps=30.0, max_lag_ms=500.0)
+            if r.get("ok") is not False or not r.get("why"):
+                raise AssertionError("极短包络应 ok=False 且有 why：%r" % (r,))
+            # 恰好 8 帧（eff_max_lag=0）：只在 lag 0 可测，不能把 0 误判成搜索边界
+            z = np.random.default_rng(5).standard_normal(int(0.16 * sr)).astype(np.float32)
+            globals()["decode_mono"] = lambda path, ffmpeg, sr=sr, max_sec=ANALYSIS_SEC: z.copy()
+            r0 = measure("v.mp4", "a.wav", "ffmpeg", fps=30.0, max_lag_ms=200.0)
+            if r0.get("ok") is not True or r0.get("offset_ms") != 0.0:
+                raise AssertionError("8 帧包络（仅 lag 0）应 ok=True/0ms：%r" % (r0,))
+        finally:
+            globals()["decode_mono"] = old
+        return "大 max-lag 不越界；极短包络给出 ok=False + why"
+
+    def c2():
+        sr = SR
+        x = np.zeros(int(0.4 * sr), dtype=np.float32)
+        old = globals()["decode_mono"]
+        globals()["decode_mono"] = lambda path, ffmpeg, sr=sr, max_sec=ANALYSIS_SEC: x.copy()
+        try:
+            for kw in ({"max_lag_ms": -1.0}, {"max_lag_ms": float("nan")},
+                       {"hop_ms": 0.0}, {"hop_ms": float("inf")}, {"fps": 0.0}):
+                try:
+                    measure("v.mp4", "a.wav", "ffmpeg", **kw)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("非法参数未被拒绝：%r" % (kw,))
+        finally:
+            globals()["decode_mono"] = old
+        return "max_lag_ms/hop_ms/fps 非法值直接 ValueError"
+
+    def c3():
+        try:
+            with contextlib.redirect_stderr(_io.StringIO()):
+                decode_mono("none", os.path.join(tempfile.gettempdir(), "__no_such_ffmpeg__"))
+        except SystemExit as exc:
+            if exc.code != _UNMEASURABLE:
+                raise AssertionError("缺 ffmpeg 应为 SystemExit(2)，收到 %r" % (exc.code,)) from None
+        else:
+            raise AssertionError("缺 ffmpeg 未抛 SystemExit(2)")
+        # main：缺 ffmpeg 返回 2 且无 traceback（仅 stderr 一行）
+        td = tempfile.mkdtemp(prefix="audio-offset-selftest-")
+        va = os.path.join(td, "v.bin"); au = os.path.join(td, "a.bin")
+        open(va, "wb").write(b"x"); open(au, "wb").write(b"x")
+        old_ff = globals()["_ffmpeg"]
+        globals()["_ffmpeg"] = lambda: os.path.join(td, "__no_such_ffmpeg__")
+        err = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(_io.StringIO()), contextlib.redirect_stderr(err):
+                rc = main(["--video", va, "--audio", au])
+        finally:
+            globals()["_ffmpeg"] = old_ff
+            for p in (va, au):
+                try: os.remove(p)
+                except OSError: pass
+            try: os.rmdir(td)
+            except OSError: pass
+        if rc != _UNMEASURABLE or "Traceback" in err.getvalue():
+            raise AssertionError("main 缺 ffmpeg 应 rc=2 且无 traceback（rc=%r err=%r）"
+                                 % (rc, err.getvalue()[:120]))
+        return "缺 ffmpeg：decode_mono 与 main 均报 2、无 traceback"
+
+    print("audio_offset 自检")
+    check("1 大 max-lag 不越界 + 极短包络 ok=False", c1)
+    check("2 非法参数 ValueError", c2)
+    check("3 缺 ffmpeg 退出 2 且无 traceback", c3)
+    print("结果：%d/%d PASS" % (sum(1 for x in rows if x), len(rows)))
+    return 0 if all(rows) else 1
 
 
 if __name__ == "__main__":

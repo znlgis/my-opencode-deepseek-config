@@ -29,8 +29,10 @@ film.json 是唯一内容真源，但 render.py 的 load_script() 只拦四类�
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -469,7 +471,15 @@ SCRIPT_SPEC = {
         # TTS 后端选择（接口化；默认 edge，其它后端需先 register_tts_backend）
         "tts": {"t": "dict", "props": {
             "backend": {"t": "str"},
-            "voice": {"t": ("str", "dict")}}},
+            "voice": {"t": ("str", "dict")},
+            # render.py:663-664 / filmkit.py:1984-2151 真实读取：读音词典与本地 TTS 后端模块。
+            # 以前 schema 漏了这两个键，合法配置会被报成“未知键：render.py 不读它”（实测踩过）。
+            "pronunciations": {"t": ("dict", "list")},
+            "backend_module": {"t": "str"},
+            # P1-5 可选本地 TTS：配置只写 work/tts_local.json，不用改 backend_module。
+            "local_cmd": {"t": ("str", "list")},
+            "local_engine": {"t": "str"},
+            "local_timeout": {"t": "num", "min": 1.0}}},
         # 画幅与帧率：横屏 16:9 与竖屏 9:16 各自只能同比例下采样（见 filmkit.video_plan）
         "video": {"t": "dict", "props": {
             "width": {"t": "int", "min": 2},
@@ -485,6 +495,18 @@ SCRIPT_SPEC = {
             "true_peak_db": {"t": "num", "max": -0.1}}},
         # 质检门禁参数（全片 VMAF/SSIM 阻断 + ASR 回读）
         "qa": {"t": "dict", "props": {
+            # P0-5 声明式变更校验（G18，advisory）：render._qa_change_gate 读取。
+            "changecheck": {"t": "dict", "props": {
+                "before": {"t": "str"},
+                "after": {"t": "str"},
+                "expect_changed": {"t": "any"},
+                "expect_audio_changed": {"t": "any"},
+                "expect_removed": {"t": "any"},
+                "ssim_changed_max": {"t": "num"},
+                "ssim_unchanged_min": {"t": "num"},
+                "psnr_changed_max": {"t": "num"},
+                "psnr_unchanged_min": {"t": "num"},
+                "audio_diff_db": {"t": "num"}}},
             "vmaf": {"t": "dict", "props": {
                 # enabled / require_vmaf 是起草时留下的**惰性键**：schema 与这里都认，
                 # 但 render.py / qavmaf.py 全仓没有读取点——写了它门禁照跑，用户以为自己关掉了。
@@ -565,6 +587,14 @@ def _check(val, rule, path, rep, ctx):
         return
 
     if isinstance(val, (int, float)) and not isinstance(val, bool):
+        # NaN / Infinity 是 json.loads 默认接受的扩展字面量（标准 JSON 不允许，但 Python
+        # 侧照单全收），而 NaN 与任何 min/max 比较都恒为 False —— 只查上下界会把
+        # qa.vmaf.pass=NaN 这类配置静默放行，下游 qavmaf._grade 的 `<` 也全为 False → 恒 pass。
+        # 这类非有限值没有可比的语义，直接报 error 并停止后续范围判断。
+        if isinstance(val, float) and not math.isfinite(val):
+            rep.err(path, "必须是有限实数（收到 %r）：NaN / Infinity 会让所有阈值比较恒为 False，"
+                           "下游门禁会静默失效（请改成合法数值）" % (val,), "not_finite")
+            return
         if rule.get("positive") and val <= 0:
             rep.err(path, "必须大于 0（收到 %r；bpm 这类字段也可以写 \"auto\"）" % val, "bad_range")
         if rule.get("min") is not None and val < rule["min"]:
@@ -727,6 +757,7 @@ def _find_timeline(script_path):
 
 def check_cross(script, script_path, rep, ctx):
     """schema 表达不了的跨字段约束：id 引用、hold 与 timeline 对账。"""
+    script_path = Path(script_path)
     lines = [ln for ln in (script.get("lines") or []) if isinstance(ln, dict)]
 
     # ---- lines id：缺失 / 重复 ----
@@ -776,6 +807,19 @@ def check_cross(script, script_path, rep, ctx):
                 "persona 字段已废弃（voicekit 不再支持，写了会在 TTS 阶段报错）。"
                  "单声线请写 lines[].voice（或用 design.audio.voice 统一设声线）",
                 "removed_persona")
+
+    # ---- 顶层 voice 单值：旧写法；有 design 时 render 走 voicekit 必然拒绝。----
+    # 无 design 的 legacy 夹具仍可被 filmcheck 检查（render 在 legacy 计划下不走 voicekit）；
+    # 一旦存在冻结设计或 tts.voice 现代覆盖，就应在 0 帧阶段拦下来并提供迁移文案。
+    raw_voice = script.get("voice")
+    tts_v = (script.get("tts") or {}).get("voice") if isinstance(script.get("tts"), dict) else None
+    if isinstance(raw_voice, str) and raw_voice.strip() and tts_v in (None, "", {}):
+        design_path = os.path.join(os.path.dirname(os.path.abspath(str(script_path))), "work", "design.json")
+        has_design = isinstance(script.get("design"), dict) or os.path.exists(design_path)
+        if has_design:
+            rep.err("voice", "顶层 voice 单值 %r 已废弃：有 design 时 voicekit 会以“老结构”拒绝（render 到 TTS 阶段才炸）。"
+                    "请删掉顶层 voice，改用 work/design.json 的 audio.voice（propose.py 冻结）或 lines[].voice / tts.voice"
+                    % raw_voice.strip(), "removed_voice_string")
 
     # ---- lines[].tail 当前不生效（保留字段）：写了会静默无效，必须说出来 ----
     for i, ln in enumerate(lines):
@@ -1045,11 +1089,67 @@ def _default_path():
     return None
 
 
+
+def _selftest():
+    """纯内存自检：数值规则必须拒绝 NaN/Infinity，且不误伤合法值与超大整数。"""
+    def run(raw, path="$"):
+        data = json.loads(raw)
+        rep = Report()
+        _check(data, SCRIPT_SPEC, path, rep, {"timeline": None})
+        return rep
+
+    cases = [
+        ('{"title":"t","lines":[{"id":"l01","text":"x"}],"qa":{"vmaf":{"pass":NaN}}}',
+         "$.qa.vmaf.pass"),
+        ('{"title":"t","lines":[{"id":"l01","text":"x"}],"qa":{"vmaf":{"warn":Infinity}}}',
+         "$.qa.vmaf.warn"),
+        ('{"title":"t","lines":[{"id":"l01","text":"x"}],"sfx":{"cues":[{"at":"l01","type":"impact","gain":-Infinity}]}}',
+         "$.sfx.cues[0].gain"),
+        ('{"title":"t","lines":[{"id":"l01","text":"x","hold":NaN}]}',
+         "$.lines[0].hold"),
+    ]
+    ok = 0
+    failures = []
+    for raw, path in cases:
+        try:
+            rep = run(raw)
+        except Exception as e:
+            failures.append("%s 抛异常 %s: %s" % (path, type(e).__name__, e))
+            continue
+        hits = [e for e in rep.errors if e.get("path") == path and e.get("code") == "not_finite"]
+        if not hits:
+            failures.append("%s 没报 not_finite（errors=%r）" % (path, rep.errors[:2]))
+        else:
+            ok += 1
+    # 合法阈值仍通过
+    good = run('{"title":"t","lines":[{"id":"l01","text":"x"}],'
+               '"qa":{"vmaf":{"pass":92.0,"warn":96.0}}}', "$")
+    if good.errors:
+        failures.append("合法阈值被拒：%r" % good.errors[:2])
+    else:
+        ok += 1
+    # 超大整数（JSON 合法整数）不能因为 float 转换 OverflowError 而崩，也不该报 not_finite
+    try:
+        big = run('{"title":"t","lines":[{"id":"l01","text":"x"}],'
+                  '"sfx":{"cues":[{"at":"l01","type":"impact","gain":' + ('9' * 400) + '}]}}', "$")
+        if big.errors:
+            failures.append("超大整数被误拒：%r" % big.errors[:2])
+        else:
+            ok += 1
+    except Exception as e:
+        failures.append("超大整数抛异常 %s: %s" % (type(e).__name__, e))
+    for f in failures:
+        print("  FAIL " + f)
+    print("filmcheck --selftest: PASS %d / FAIL %d" % (ok, len(failures)))
+    return 0 if not failures else 1
+
+
 def main(argv=None):
     _setup_stdio()
     ap = argparse.ArgumentParser(
         description="film.json 契约校验器（未知键 WARN + 枚举/范围 ERROR + 跨字段对账）")
     ap.add_argument("path", nargs="?", default="", help="film.json 路径（缺省找 cwd/film.json）")
+    ap.add_argument("--selftest", action="store_true", help="纯内存自检（NaN/Inf 数值规则）")
     ap.add_argument("--strict", action="store_true", help="warning 也算失败（退出码 1）")
     ap.add_argument("--layout", default="", choices=("", "landscape", "portrait"),
                     help="画布布局：landscape=1920x1080（默认）；portrait=1080x1920"
@@ -1059,6 +1159,8 @@ def main(argv=None):
     ap.add_argument("--scenes", default="",
                     help="自定义渲染器 scenes.py（缺省读技能内置 assets/scenes.py）")
     args = ap.parse_args(argv)
+    if args.selftest:
+        return _selftest()
     global _SCENES_PATH
     if args.scenes:
         _SCENES_PATH = Path(args.scenes).expanduser().resolve()

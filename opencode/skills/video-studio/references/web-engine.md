@@ -196,6 +196,39 @@ PNG 截图比 JPEG q94 慢但无压缩伪影，本模块按契约固定 PNG。
 | 中文变成方块 | 系统缺中文字体 | 改用系统已有字体（Windows 用 Microsoft YaHei）；要自带字体就放到**你自己项目**的 `web/fonts/` 并在页面里用 `@font-face` 引用（`assets/web/` 是只读模板，别往里放东西） |
 | 渲染速度慢 | workers 太多/截图慢 | 2 个 worker 通常最优；确认 --enable-gpu 生效；必要时 crf 20 + preset veryfast 预览 |
 
+### 11.1 源级确定性扫描（sourcelint.py，P1-7，advisory）
+
+在打开浏览器之前先扫源码，能提前抓到 `Math.random / Date.now / performance.now / new Date()`、
+rAF 驱动动画、CSS animation/transition、`fetch/XHR/WebSocket` 与外部 URL、`setTimeout/setInterval`、
+缺失的本地资源（图片/字体/脚本）：
+
+    python <SKILL_DIR>/scripts/sourcelint.py --web web/index.html
+    python <SKILL_DIR>/scripts/sourcelint.py --web web/index.html --fail-on error   # 当门禁用
+    python <SKILL_DIR>/scripts/sourcelint.py --web web/index.html --json
+
+- 默认 **advisory**（退出 0）；`--fail-on error|warn|info` 才按阈值判 `gate=fail` 并退出 1（`--strict` = `--fail-on warn`）。
+- 规则：`network`(error)、`missing_asset`(error)、`nondet_random`/`wall_clock`/`rAF_animation`/`timer`/
+  `css_animation`(warn)、`rAF_wait`/`dynamic_code`(info)。`new Date(ms)` 确定，不报；"等待一帧"的 rAF
+  （回调只有 resolve）记 `rAF_wait` info，不报 `rAF_animation`；注释里的示例写法不误报。
+- 豁免：同行/上一行 `// sourcelint: ignore`、`// sourcelint: ignore[rule1,rule2]`、`/* sourcelint: ignore */`、
+  `<!-- sourcelint: ignore -->`；文件前 10 行 `sourcelint: ignore-file` 整文件跳过（会在输出里显式列出，不算通过）。
+  示例：`assets/web/engine.js` 的 `setTimeout(..., 0)` 兜底若确认合法，可写成
+  `else setTimeout(function () { res(true); }, 0); // sourcelint: ignore[timer]`。
+- 为什么仍需要运行时校验：静态扫描只能抓已知 API，抓不到 GPU 光栅差异/字体加载竞态/隐式状态；最终以
+  "同一帧两次截图 byte 相同"与金帧回归为准。完整规则/豁免/退出码见 [sourcelint.md](sourcelint.md)。
+
+### 11.2 字体就绪与 CJK 检查（webengine fontcheck，P1-7，可选）
+
+    python <SKILL_DIR>/scripts/webengine.py fontcheck web/index.html [--out work/fontcheck.json] [--timeout-ms 5000]
+
+或 `webengine.font_ready_report(html_path, style=None, width=1920, height=1080, timeout_ms=5000)`：
+打开页面（确定性模式）等待 `document.fonts.ready`（带超时），返回 `{ok, skipped, ready, fontsStatus,
+faces[], bodyFont, cjk:{ok, detail, widths, fontStack}, reason}`；`cjk` 用 canvas 比较 `中` 与私用区字符宽度做
+**缺字启发式**（不是鉴定，仍以实际截图为准）。`playwright` 未安装/浏览器不可用时不抛异常：返回
+`skipped:true, ok:false`，CLI 退出 2 并明说"skipped != 通过"。`preflight.py --engine web` 同时会扫描入口页/
+CSS 的 `font-family` 与 `@font-face`：本地字体缺失给 `web_font_missing` warning；字体回退映射（PingFang SC /
+Microsoft YaHei → Noto Sans SC 等）与字体文件 sha256/许可提示见 [sourcelint.md](sourcelint.md) §5。
+
 ## 12. 版权
 
 - 逐帧 seek、分块并行、崩溃重开、断点续跑的算法改编自 ai-history-film（MIT）的 video/render.py；

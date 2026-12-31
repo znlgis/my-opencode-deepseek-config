@@ -552,6 +552,238 @@ def main():
             assert r3["status"] == "skipped", "没有声明且看不到可见区时应 skipped：%r" % (r3,)
             return "坏声明/矛盾 fail 先于可见区 skipped"
 
+        def t_deep_check_fail_closed():
+            """qa_frames exit 0 但没写报告（缺 numpy/PIL 走 [SKIP]）时，深检必须 fail-closed。"""
+            import types
+            import footage
+            work = Path(tmp) / "w_deep_probe"
+            (work / "qa").mkdir(parents=True, exist_ok=True)
+            stale = work / "qa" / "deep.json"
+            stale.write_text(json.dumps({"errors": [], "black_windows": [], "flicker": []}),
+                             encoding="utf-8")
+            tl = {"lines": [{"start": 0.0, "shot_start": 0.0}]}
+            orig_run = subprocess.run
+            mode = {"how": "skip"}
+
+            def fake_run(cmd, **kw):
+                if mode["how"] != "skip":
+                    out = cmd[cmd.index("--out") + 1]
+                    if mode["how"] == "badjson":
+                        Path(out).write_text("{not json", encoding="utf-8")
+                    elif mode["how"] == "badschema":
+                        Path(out).write_text(json.dumps({"foo": 1}), encoding="utf-8")
+                    elif mode["how"] == "good":
+                        Path(out).write_text(json.dumps(
+                            {"errors": [], "black_windows": [], "flicker": []}), encoding="utf-8")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="[SKIP] 缺 numpy")
+
+            subprocess.run = fake_run
+            try:
+                r = footage._run_deep_check(work, Path(tmp) / "whatever.mp4", tl)
+                assert r.get("ok") is False, "缺报告被判成通过/未知：%r" % (r,)
+                assert "没有产出报告" in r.get("error", ""), r
+                assert not stale.exists(), "跑之前没有删旧 deep.json（会读到上一轮旧结论）"
+                mode["how"] = "badjson"
+                r = footage._run_deep_check(work, Path(tmp) / "whatever.mp4", tl)
+                assert r.get("ok") is False and "读不出来" in r.get("error", ""), r
+                mode["how"] = "badschema"
+                r = footage._run_deep_check(work, Path(tmp) / "whatever.mp4", tl)
+                assert r.get("ok") is False and "结构不合法" in r.get("error", ""), r
+                mode["how"] = "good"
+                r = footage._run_deep_check(work, Path(tmp) / "whatever.mp4", tl)
+                assert r.get("ok") is True and r.get("errors") == [], r
+            finally:
+                subprocess.run = orig_run
+            return "无报告/坏JSON/坏结构均 fail；合法报告 ok"
+
+        def t_clean_claim_strict():
+            """clean 只认 True/False：字符串 "false"/"0" 不能被 bool() 当真值判 pass。"""
+            import footagekit, footageqa
+            w = Path(tmp) / "w_clean_strict"
+            w.mkdir(parents=True, exist_ok=True)
+            (w / "sources.json").write_text(json.dumps(
+                {"a": {"display_width": 1920, "display_height": 1080, "dur": 10}}),
+                encoding="utf-8")
+            foot = {"treatment": {}, "sources": [{"id": "a", "path": "x.mp4",
+                                                  "clean": {"burned_subs": "false", "why": "x"}}],
+                    "lines": [{"id": "l1", "text": "t", "shot": {"source": "a", "at": 0}}]}
+            r = footageqa.f2_subtitle_bleed(foot, w, None, {}, {}, {"sample_times": []})
+            assert r["status"] == "fail", "clean.burned_subs='false' 应 fail：%r" % r
+            assert "a" in (r["values"].get("bad_declaration") or []), r
+            foot3 = {"sources": [{"id": "a", "path": "x.mp4",
+                                  "clean": {"watermark": "0", "why": "x"}}]}
+            r3 = footageqa.f3_watermark(foot3, w, w / "missing.mp4", {}, {}, {})
+            assert r3["status"] == "fail", "clean.watermark='0' 应 fail：%r" % r3
+            # load_footage 与门禁同口径：非法 clean 在加载期就是契约硬错误
+            for bad_clean in ({"burned_subs": "false", "why": "x"}, "false", ["true"]):
+                try:
+                    footagekit.load_footage({"title": "t", "sources": [
+                        {"id": "a", "path": "a.mp4", "clean": bad_clean}],
+                        "lines": [{"id": "l1", "text": "t"}]})
+                except SystemExit:
+                    pass
+                else:
+                    raise AssertionError("load_footage 接受了非法 clean=%r" % (bad_clean,))
+            return "字符串 clean 声明在门禁 fail、在 load 被拒"
+
+        def t_ids_validated():
+            """id 会拼进 dl/ 与 segs/ 文件名：非法 id 必须被 load_footage 与 cut 拒绝。"""
+            import footagekit, footageedit
+            for foot in (
+                {"title": "t", "sources": [{"id": "../escape", "path": "a.mp4"}],
+                 "lines": [{"id": "l1", "text": "t"}]},
+                {"title": "t", "sources": [{"id": "s1", "path": "a.mp4"}],
+                 "lines": [{"id": "../escape", "text": "t"}]},
+                {"title": "t", "sources": [{"id": "a b", "path": "a.mp4"}],
+                 "lines": [{"id": "l1", "text": "t"}]},
+            ):
+                try:
+                    footagekit.load_footage(foot)
+                except SystemExit:
+                    pass
+                else:
+                    raise AssertionError("非法 id 被 load_footage 接受：%r" % (foot["sources"],))
+            ok = footagekit.load_footage({"title": "t",
+                                          "sources": [{"id": "s.1_a-b", "path": "a.mp4"}],
+                                          "lines": [{"id": "l.01", "text": "t"}]})
+            assert ok["sources"][0]["id"] == "s.1_a-b"
+            foot = {"sources": [{"id": "s1", "path": "a.mp4"}], "video": {}}
+            edl = {"shots": [{"id": "../evil", "source": "s1", "at": 0, "len": 1}]}
+            try:
+                footageedit.cut_shots(foot, edl, Path(tmp) / "w_idprobe")
+            except SystemExit as e:
+                assert "id=" in str(e), e
+            else:
+                raise AssertionError("手改 EDL 的 ../evil id 没被 cut_shots 拦住")
+            return "load_footage 拒绝 sources/lines 非法 id；手改 EDL 的非法 id 被 cut 拦住"
+
+        def t_transcribe_cache_key_path():
+            """不同目录、同名同大小同 mtime 的文件不能共用一份转写缓存。"""
+            import os
+            import types
+            import numpy as np
+            import footagekit
+            base = Path(tmp) / "w_tr_probe"
+            a = base / "dir1" / "clip.mp4"
+            b = base / "dir2" / "clip.mp4"
+            a.parent.mkdir(parents=True, exist_ok=True)
+            b.parent.mkdir(parents=True, exist_ok=True)
+            a.write_bytes(b"A" * 4096)
+            b.write_bytes(b"B" * 4096)
+            ts = 1700000000
+            os.utime(a, (ts, ts))
+            os.utime(b, (ts, ts))
+            calls = {"n": 0}
+
+            class _Model:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, audio, **kwargs):
+                    calls["n"] += 1
+                    tag = "A" if calls["n"] == 1 else "B"
+                    seg = types.SimpleNamespace(start=0.0, end=0.5, text=tag)
+                    return [seg], types.SimpleNamespace(language="zh")
+
+            fake_mod = types.ModuleType("faster_whisper")
+            fake_mod.WhisperModel = _Model
+            old_mod = sys.modules.get("faster_whisper")
+            sys.modules["faster_whisper"] = fake_mod
+            orig_decode = footagekit._decode_pcm
+            footagekit._decode_pcm = lambda path, sr=16000: np.zeros(sr, dtype=np.float32)
+            try:
+                work = base / "work"
+                d1 = footagekit.transcribe(a, work, model="small", lang="zh")
+                d2 = footagekit.transcribe(b, work, model="small", lang="zh")
+                assert d1["segs"][0]["t"] == "A" and d2["segs"][0]["t"] == "B", \
+                    "不同路径的同名文件撞了转写缓存：%r / %r" % (d1["segs"], d2["segs"])
+                assert Path(str(d2["src"])).resolve() == b.resolve(), d2.get("src")
+                assert calls["n"] == 2, "第二次转写错误地复用了第一次缓存（模型调用 %d 次）" % calls["n"]
+                # 同一文件第二次仍应命中自己的缓存
+                d2b = footagekit.transcribe(b, work, model="small", lang="zh")
+                assert d2b["segs"][0]["t"] == "B" and calls["n"] == 2, "同文件缓存失效"
+            finally:
+                footagekit._decode_pcm = orig_decode
+                if old_mod is None:
+                    sys.modules.pop("faster_whisper", None)
+                else:
+                    sys.modules["faster_whisper"] = old_mod
+            return "两目录同名文件各自转写；同文件仍命中缓存"
+
+        def t_music_file_relative_to_footage():
+            """audio.music_file 相对路径按 footage._base 解析，不随 cwd 漂移。"""
+            import os
+            import numpy as np
+            import footageedit
+            base = Path(tmp) / "w_music_probe"
+            proj = base / "proj"
+            work = base / "work"
+            (work / "tts").mkdir(parents=True, exist_ok=True)
+            proj.mkdir(parents=True, exist_ok=True)
+            (proj / "music.wav").write_bytes(b"RIFF")
+            (work / "tts" / "l1.mp3").write_bytes(b"MP3")
+            tl = {"total": 1.0,
+                  "lines": [{"id": "l1", "start": 0.0, "end": 0.5,
+                             "shot_start": 0.0, "shot_end": 1.0}]}
+            tts = [{"id": "l1", "dur": 0.5}]
+            seen = []
+            orig_decode = footageedit.decode_audio
+
+            def fake_decode(path, sr=48000):
+                seen.append(str(path))
+                return np.zeros((sr, 2), dtype=np.float32)
+
+            footageedit.decode_audio = fake_decode
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(str(base))            # 故意在 footage.json 的父目录跑，而不是 proj/
+                foot = {"_base": str(proj), "audio": {"music_file": "music.wav",
+                                                      "music_gain": 0.05, "env_gain": 0}}
+                footageedit.mix_tracks(tts, tl, [], foot, work)
+                music_seen = [p for p in seen if p.endswith("music.wav")]
+                assert music_seen, "music_file 根本没进 mix：%r" % seen
+                assert Path(music_seen[0]).resolve() == (proj / "music.wav").resolve(), \
+                    "music_file 没按 _base 解析：%r" % music_seen[0]
+                seen.clear()
+                foot_abs = {"_base": str(proj), "audio": {
+                    "music_file": str(proj / "music.wav"),
+                    "music_gain": 0.05, "env_gain": 0}}
+                footageedit.mix_tracks(tts, tl, [], foot_abs, work)
+                assert any(Path(p).resolve() == (proj / "music.wav").resolve() for p in seen), seen
+            finally:
+                footageedit.decode_audio = orig_decode
+                os.chdir(old_cwd)
+            return "相对路径按 _base 命中；绝对路径保持可用"
+
+        def t_jianying_check_regressions():
+            """剪映草稿校验：空 materials 悬空引用、body 缺字段、draft_id 不一致都要报错。"""
+            import os
+            import jianying_check as JC
+            doc = {"duration": 3_000_000, "version": 360000,
+                   "canvas_config": {"width": 1080, "height": 1920}, "materials": {},
+                   "tracks": [{"type": "video", "segments": [
+                       {"material_id": "NOPE",
+                        "target_timerange": {"start": 0, "duration": 3_000_000}}]}]}
+            r = JC.check_draft(doc, check_media_paths=False)
+            assert not r["ok"] and any("不存在" in e for e in r["errors"]), r
+            with tempfile.TemporaryDirectory() as d:
+                good = {"duration": 3_000_000, "canvas_config": {"width": 1080, "height": 1920}}
+                open(os.path.join(d, "draft_meta_info.json"), "w", encoding="utf-8").write(
+                    json.dumps({"draft_id": "D-1"}))
+                open(os.path.join(d, "draft_body.json"), "w", encoding="utf-8").write(
+                    json.dumps(dict(good, draft_id="D-2")))
+                rb = JC.check_bodies(d)
+                assert not rb["ok"] and any("draft_id" in e for e in rb["errors"]), rb
+            with tempfile.TemporaryDirectory() as d:
+                open(os.path.join(d, "draft_content.json"), "w", encoding="utf-8").write(
+                    json.dumps({"canvas_config": {"width": 1080, "height": 1920}}))
+                open(os.path.join(d, "draft_body.json"), "w", encoding="utf-8").write(
+                    json.dumps({"duration": 3_000_000,
+                                "canvas_config": {"width": 1080, "height": 1920}}))
+                rb = JC.check_bodies(d)
+                assert not rb["ok"] and any("缺关键字段" in e for e in rb["errors"]), rb
+            return "空 materials 悬空引用 / body 缺字段 / draft_id 不一致均被抓"
+
         def t_strict_general_errors():
             """--strict-qa 必须把通用质检的 errors 与 qa_report 执行失败算作失败。"""
             import filmkit, footageqa
@@ -604,7 +836,13 @@ def main():
                         ("--stage 多值归一", t_stage_list),
                         ("F6 整轨静音不判 pass", t_f6_silence),
                         ("F3 坏声明先于 skipped", t_f3_bad_decl_without_visible),
-                        ("strict 计入通用质检错误", t_strict_general_errors)):
+                        ("strict 计入通用质检错误", t_strict_general_errors),
+                        ("深检无报告 fail-closed", t_deep_check_fail_closed),
+                        ("clean 声明只认布尔", t_clean_claim_strict),
+                        ("sources/lines/EDL id 校验", t_ids_validated),
+                        ("转写缓存按路径隔离", t_transcribe_cache_key_path),
+                        ("music_file 按 _base 解析", t_music_file_relative_to_footage),
+                        ("剪映草稿校验盲区", t_jianying_check_regressions)):
             check(name, fn)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

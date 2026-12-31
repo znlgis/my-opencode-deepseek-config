@@ -1196,8 +1196,9 @@ def _load_cues(cues_json):
     warns = []
     info = {"cues": 0, "anchors": 0, "same": 0, "judged": 0, "blockers": []}
     if cues_json is None:
-        info["blockers"].append(
-            "没有提供 cues.json：音画同步对照没有执行（传 --cues work/cues.json 才能检查）")
+        msg = "没有提供 cues.json：音画同步对照没有执行（传 --cues work/cues.json 才能检查）"
+        info["blockers"].append(msg)
+        warns.append(msg)
         return [], [], warns, info
     data = cues_json
     if not isinstance(data, dict):
@@ -1416,6 +1417,735 @@ def _static_warnings(drift, fps, blacks=None) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------- 运动健康 / 首帧 / 纯色闪 / 冻结联判
+# 2026-12 开源对标（huashu-motion qa.js / cinecode qc.py / open-edit dead-air & blank-frames /
+# ffmpeg-skill contentcheck / vidlint frozen-with-audio）：原模块只有"单帧闪烁 + 近黑空窗 + 6 s
+# 静止"，抓不到"整片低动态""开场 2 s 没钩子""首帧空窗""纯色闪一帧""画面冻结但声音还在"。
+# 这些新增项**全部是加法**：不修改 flicker/black 字段与阈值、不改 errors/退出码；
+# 结果写进报告的附加字段并只进 warnings（advisory），由上层 G19/G20 决定是否升级。
+# 阈值按本项目 160x90 灰度采样重新标定（见各常量注释），不是照抄上游数值。
+
+# 帧间"活动度"：相邻两帧平均绝对差（0–255 灰度）。实测（合成慢速运动 0.7 / 真冻结 0.003）；
+# 死区阈值取 0.25：比编码噪声高一个量级，又远低于任何可见运动。
+MOTION_DEAD_EPS = 0.25
+MOTION_DEAD_MIN_S = 1.0        # 连续 "没动" 至少多久才算死区（秒）
+MOTION_STATIC_MAX_S = 1.1      # 开场（前 5 s）最长允许静止（秒）：超过即提示"开场拖"
+MOTION_FLAT_MEAN = 0.8         # 全片活动均值低于此值且切点稀少 -> flatFilm 风险（提示低动态整片）
+MOTION_FLAT_MIN_DUR = 6.0      # 短片不做 flatFilm 判定（与 FLAT_MIN_DUR 同口径）
+MOTION_FLAT_CUT_RATE = 3.0     # flatFilm 的"每分钟硬切数"下限（低于它才判 flat）
+MOTION_HARD_CUT_STEP = 6.0     # 硬切：相邻帧差 >= 此值且下一帧差回落到 40% 以下
+MOTION_HARD_CUT_DROP = 0.40
+MOTION_HARD_CUT_FPS_MIN = 24.0
+
+# 首帧：与 BLACK_LUMA_MAX 同口径（近黑）。
+FIRST_FRAME_DARK = 0.045
+FIRST_FRAME_EMPTY_S = 1.0      # 首帧起持续近黑超过 1.0 s 才算"首帧空窗"；<=0.7 s 视为淡入
+FIRST_FRAME_FADE_S = 0.7
+HOOK_WINDOW_S = 2.0            # 钩子窗口：前 2 秒
+HOOK_MIN_ACTIVITY = 0.35       # 前 2 s 平均活动度低于此值 -> 弱开场提示
+HOOK_WEAK_DRIFT = 2.0          # 前 2 s 内 0.5 s 块峰值（drift）<= 此值 -> 无可感知运动
+
+# 纯色闪（非黑）：当前帧块峰值差 >= 20、前后两帧块峰值差也 >= 20、前后两帧彼此差 <= 3（单帧事件），
+# 且当前帧近似纯色。为什么看"前后两帧彼此差"：硬切是阶跃（前后帧差很大），单帧闪会回到原位。
+FLASH_COLOR_STEP = 20.0
+FLASH_COLOR_NEIGHBOR = 10.0    # 实测：正常运动段 backs 均值 ~4/最大 ~6.6，单帧纯色闪回原位后
+                               # backs 约 6–11（H.264 块效应），硬切 backs 140+ —— 10 能分开两者
+FLASH_COLOR_STD = 12.0         # 帧内灰度标准差 <= 此值 -> 近纯色（0–255）
+FLASH_COLOR_LUMA_MIN = 0.02    # 近黑帧已由 black_windows / flicker 覆盖，不重复算纯色闪
+FLASH_COLOR_LUMA_MAX = 0.985
+
+# 冻结 + 有声联合分类（vidlint "frozen-with-audio" 口径）：
+FROZEN_MIN_S = 1.2             # 连续低活动至少多久才算"冻结候选"（比 MOTION_DEAD_MIN_S 略宽，
+                               # 避免把单句停顿/短定格当成事故；与 FLAT_MIN_DUR=6s 的"长静止"分档）
+FROZEN_ACTIVE_LUFS = -45.0     # 近似 LUFS 高于此值 -> 该窗"有声"（近似值，仅作联合分档）
+
+# 母版前静止探针（pre_freeze_probe）：与 video-talkcraft 的"母版前零成本探针"同思路，
+# 但按本项目 draw_frame 直接出图，不依赖 Remotion；每镜 25/50/75% 取两帧（相隔 gap 秒）。
+PRE_FREEZE_FRACS = (0.25, 0.50, 0.75)
+PRE_FREEZE_GAP_S = 0.8         # 两帧相隔：过短会被入场动画误判成"在动"，过长会跨过整段入场
+PRE_FREEZE_EPS = 1.5           # 两帧最活跃 8x8 块平均变化 <= 此值 -> 静止候选（与 FLAT_DRIFT_EPS 同源）
+
+# 背景扫光/呼吸（整屏周期明暗）：单帧闪烁判据（flicker）只看孤立尖峰，运动健康只看
+# 平均活动度，两者都会放过「整片背景随 2~10 s 周期缓慢起伏」的扫光/呼吸层。
+# 判据：160x90 灰度每帧均值去趋势后，周期 0.8~10 s 内最强谱峰能量占比 >= 0.35，
+# 且该分量引起的亮度摆幅 >= 0.035（约 9/255 灰度），持续片段 >= 2 个周期。
+# 只做 advisory warning（不改 errors/退出码）；短于 2 个周期的片子直接跳过。
+BG_CYCLE_MIN_S = 0.8
+BG_CYCLE_MAX_S = 10.0
+BG_CYCLE_PEAK_FRAC = 0.35
+BG_CYCLE_AMP = 0.035
+BG_CYCLE_MIN_SAMPLES = 60
+BG_CYCLE_SPLIT_S = 20.0        # 长片按 20 s 窗滑检，只报最差窗，避免转场/静默拉低全局谱
+
+
+def _scan_motion(path, w=SAMPLE_W, h=SAMPLE_H, fps=None, block=FLICKER_BLOCK):
+    """一次流式解码量"运动"：返回 dict（steps / bsteps / backs / means / stds / drift / align / fps）。
+
+    为什么不复用 _scan_full 的返回值：它返回 6 元组，仓库里已有解包调用方与自检里的
+    假 _scan_full 替身；改元组会破坏兼容。这里独立流式扫一遍（160x90，30 s 片约 0.5 s），
+    换来的是新增判据与旧闪烁判据互不影响。
+      steps[t]  = mean |F[t]-F[t-1]| * 255（0–255，t=0 为 NaN）——全帧平均活动
+      bsteps[t] = max over 8x8 blocks mean |F[t]-F[t-1]| * 255——局部活动（文字入场/小元素）
+      backs[t]  = max over 8x8 blocks mean |F[t+1]-F[t-1]| * 255——前后两帧彼此差（纯色闪回原位判据）
+      drift[t]  = 最活跃 8x8 块在 0.5 s 里的平均变化（与 _scan_full 的 drift 同口径）
+      stds[t]   = 帧内灰度标准差（纯色闪判定用）
+    """
+    if np is None:
+        raise RuntimeError("缺少 numpy：运动扫描没有执行（没查 != 通过）")
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    lag = max(1, int(round(float(FLAT_LAG_S) * use_fps)))
+    means, stds, steps, bsteps, backs, drift = [], [], [], [], [], []
+    obs_frames, decoded = [], 0
+    prev2 = prev1 = None
+    history = []
+    for fr in _iter_frames(path, w, h):
+        obs_frames.append(decoded)
+        decoded += 1
+        means.append(float(fr.mean()))
+        stds.append(float(fr.std()))
+        if prev1 is None:
+            steps.append(float("nan"))
+            bsteps.append(float("nan"))
+        else:
+            d = np.abs(fr - prev1) * 255.0
+            steps.append(float(d.mean()))
+            bsteps.append(float(_block_peak(d, block)))
+        # backs 的 t 需要 t-1 与 t+1 两帧：在 t+1 到达时回填 backs[t]
+        if prev2 is not None:
+            backs.append(float(_block_peak(np.abs(fr - prev2) * 255.0, block)))
+        drift.append(_block_peak(np.abs(fr - history[-lag]) * 255.0, block)
+                     if len(history) >= lag else float("nan"))
+        history.append(fr)
+        if len(history) > lag:
+            history.pop(0)
+        prev2, prev1 = prev1, fr
+    # backs 少首尾两帧 -> 对齐到长度 n，t=0 与 t=n-1 为 NaN
+    bk = np.full(decoded, np.nan, dtype=np.float64)
+    if backs:
+        bk[1:1 + len(backs)] = backs[:max(0, decoded - 2)]
+    align = check_frame_observations(obs_frames, decoded)
+    if decoded and (len(means) != decoded or len(steps) != decoded
+                    or len(drift) != decoded or len(stds) != decoded):
+        align["ok"] = False
+        align["detail"] = (align.get("detail") or "") + (
+            "；运动序列长度与解码帧数不符：means=%d steps=%d drift=%d stds=%d decoded=%d"
+            % (len(means), len(steps), len(drift), len(stds), decoded))
+    return {"steps": np.asarray(steps, dtype=np.float64),
+            "bsteps": np.asarray(bsteps, dtype=np.float64),
+            "backs": bk,
+            "means": np.asarray(means, dtype=np.float64),
+            "stds": np.asarray(stds, dtype=np.float64),
+            "drift": np.asarray(drift, dtype=np.float64),
+            "fps": use_fps, "align": align}
+
+
+def _safe_duration(n, fps):
+    f = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    return int(n) / f, f
+
+
+def _hard_cuts_from_steps(steps, fps, backs=None):
+    """硬切点：相邻帧全帧差突然升高且下一帧回落（秒 + step）。
+
+    为什么不用二阶差分：qa_frames 的 flicker 用 |F[t]-(F[t-1]+F[t+1])/2| 抓孤立尖峰；
+    硬切是"阶跃"（切后画面持续不同），二阶差分在切点不孤立，所以已有判据基本不报它。
+    这里用 step[t] 的突增 + step[t+1] 回落：切点前正常、切点那帧大、切后一帧回到正常，
+    正好是硬切的形状。仅 24 fps 及以上启用（低帧率下相邻帧差本来就大）。
+    """
+    arr = np.asarray(steps, dtype=np.float64)
+    n = int(len(arr))
+    if n < 3:
+        return []
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    if use_fps < MOTION_HARD_CUT_FPS_MIN:
+        return []
+    out = []
+    bk = None
+    if backs is not None:
+        try:
+            bk = np.asarray(backs, dtype=np.float64)
+            if len(bk) != n:
+                bk = None
+        except Exception:                       # noqa: BLE001
+            bk = None
+    for t in range(1, n - 1):
+        v = arr[t]
+        if not math.isfinite(v) or v < MOTION_HARD_CUT_STEP:
+            continue
+        nxt = arr[t + 1]
+        if math.isfinite(nxt) and nxt > max(1.0, v * MOTION_HARD_CUT_DROP):
+            continue
+        # 冻结的起点也满足"step 突然降到 0"（之前 0.7 -> 现在 0.0），但那不是切画面：
+        # 切点前后两帧彼此差（backs = |F[t+1]-F[t-1]|）必须也大。实测合成冻结起点 backs≈1.5，
+        # 真硬切 backs 为数十级；没有 backs 时不做这条额外闸（保持纯函数可单测）。
+        if bk is not None:
+            b = float(bk[t]) if math.isfinite(float(bk[t])) else 0.0
+            if b < 8.0:
+                continue
+        out.append({"t": round(t / use_fps, 3), "step": round(float(v), 2)})
+    return out
+
+
+def find_hard_cuts(steps, fps, backs=None):
+    """对外别名：硬切点列表（见 _hard_cuts_from_steps）。"""
+    return _hard_cuts_from_steps(steps, fps, backs=backs)
+
+
+def _runs_secs(mask, fps):
+    """布尔逐帧序列 -> [(t0, t1, n_frames)]（秒）。"""
+    out = []
+    for a, b in _runs(mask):
+        out.append((round(a / float(fps), 3), round(b / float(fps), 3), int(b - a)))
+    return out
+
+
+def _overlaps_black(t0, t1, blacks):
+    if not blacks:
+        return False
+    return any(not (t1 <= float(bw.get("t0", 0.0)) or t0 >= float(bw.get("t1", 0.0)))
+               for bw in blacks)
+
+
+def motion_health(steps, drift, means, fps, *, duration=None, cuts=None, blacks=None,
+                  backs=None,
+                  dead_eps=MOTION_DEAD_EPS, dead_min_s=MOTION_DEAD_MIN_S,
+                  static_max_s=MOTION_STATIC_MAX_S, flat_mean=MOTION_FLAT_MEAN,
+                  flat_min_dur=MOTION_FLAT_MIN_DUR, flat_cut_rate=MOTION_FLAT_CUT_RATE):
+    """纯函数：从逐帧活动序列算运动健康指标（不改任何旧字段）。
+
+    返回 dict：
+      judged / duration_s / mean_activity / first_5s_mean / first_5s_peak
+      max_static_s / longest_static / dead_time_s / dead_ratio / dead_runs
+      per_second_mean / hard_cut_count / hard_cut_density_per_min / flat_film
+    dead_runs 用全帧 step <= dead_eps 的连续段（>= dead_min_s），与近黑空窗重叠的段不计
+    （空窗已由 G8/G9 error 覆盖，再报死区只是噪音）；最长静止用 drift（0.5 s 块峰值）
+    <= FLAT_DRIFT_EPS 的连续段——与 _static_segments 同口径，但这里只量不告警。
+    """
+    s = np.asarray(steps, dtype=np.float64)
+    d = np.asarray(drift, dtype=np.float64)
+    n = int(len(s))
+    dur, use_fps = _safe_duration(n, fps)
+    if duration is not None:
+        try:
+            dv = float(duration)
+            if math.isfinite(dv) and dv > 0:
+                dur = dv
+        except (TypeError, ValueError):
+            pass
+    if n == 0:
+        return dict(judged=False, duration_s=0.0, mean_activity=None, first_5s_mean=None,
+                    first_5s_peak=None, max_static_s=0.0, longest_static=None,
+                    dead_time_s=0.0, dead_ratio=0.0, dead_runs=[], per_second_mean=[],
+                    hard_cut_count=0, hard_cut_density_per_min=0.0, flat_film=False,
+                    reason="没有帧数据")
+    fin = np.isfinite(s)
+    valid = s[fin]
+    mean_act = float(valid.mean()) if valid.size else None
+    w5 = max(1, int(round(5.0 * use_fps)))
+    v5 = s[1:min(n, w5)]
+    v5 = v5[np.isfinite(v5)]
+    first5_mean = float(v5.mean()) if v5.size else None
+    first5_peak = float(v5.max()) if v5.size else None
+    per_sec = []
+    for k in range(int(math.ceil(n / use_fps))):
+        a, b = int(round(k * use_fps)), min(n, int(round((k + 1) * use_fps)))
+        if b <= a:
+            per_sec.append(None)
+            continue
+        seg = s[a:b]
+        seg = seg[np.isfinite(seg)]
+        per_sec.append(round(float(seg.mean()), 3) if seg.size else None)
+    act = np.where(np.isfinite(s), s, np.inf) <= float(dead_eps)
+    dead_runs = []
+    dead_s = 0.0
+    for a, b, _nf in _runs_secs(act, use_fps):
+        if (b - a) + 1e-9 < float(dead_min_s):
+            continue
+        if _overlaps_black(a, b, blacks):
+            continue
+        dead_runs.append({"t0": a, "t1": b})
+        dead_s += (b - a)
+    quiet = np.isfinite(d) & (d <= float(FLAT_DRIFT_EPS))
+    longest = None
+    max_static = 0.0
+    for a, b_ in _runs(quiet):
+        t0 = a / use_fps
+        t1 = (b_ - 1) / use_fps
+        if t1 - t0 > max_static:
+            max_static = t1 - t0
+            longest = {"t0": round(t0, 3), "t1": round(t1, 3)}
+    cuts_list = list(cuts) if cuts is not None else _hard_cuts_from_steps(s, use_fps,
+                                                                         backs=backs)
+    n_cuts = len(cuts_list)
+    density = round(n_cuts / (dur / 60.0), 2) if dur > 0 else 0.0
+    flat = bool(dur >= float(flat_min_dur) and mean_act is not None
+                and mean_act < float(flat_mean) and density < float(flat_cut_rate))
+    out = dict(judged=True, duration_s=round(dur, 3),
+               mean_activity=(round(mean_act, 3) if mean_act is not None else None),
+               first_5s_mean=(round(first5_mean, 3) if first5_mean is not None else None),
+               first_5s_peak=(round(first5_peak, 3) if first5_peak is not None else None),
+               max_static_s=round(max_static, 3), longest_static=longest,
+               dead_time_s=round(dead_s, 3),
+               dead_ratio=round(dead_s / dur, 4) if dur > 0 else 0.0,
+               dead_runs=dead_runs,
+               per_second_mean=per_sec,
+               hard_cut_count=n_cuts,
+               hard_cut_density_per_min=density,
+               hard_cuts=[dict(c) if isinstance(c, dict) else {"t": round(float(c), 3),
+                                                               "step": None}
+                          for c in cuts_list][:40],
+               flat_film=flat)
+    if flat:
+        out["flat_reason"] = ("全片平均活动度 %.2f < %.1f 且硬切密度 %.1f/min < %.1f"
+                              % (mean_act, flat_mean, density, flat_cut_rate))
+    return out
+
+
+def bg_cycle_check(means, fps, *, min_s=BG_CYCLE_MIN_S, max_s=BG_CYCLE_MAX_S,
+                   peak_frac=BG_CYCLE_PEAK_FRAC, amp_min=BG_CYCLE_AMP,
+                   min_samples=BG_CYCLE_MIN_SAMPLES, split_s=BG_CYCLE_SPLIT_S):
+    """纯函数：整屏背景周期性扫光/呼吸闪动检测（advisory）。
+
+    只看 160x90 逐帧平均亮度 means（0..1）：先线性去趋势，再在 [min_s, max_s] 周期内
+    找最强 rFFT 谱峰。命中条件（全部满足）：
+      * 样本数 >= min_samples（至少 2 个最长周期，短片不判）；
+      * 主峰能量占去趋势后总能量（排除 DC）>= peak_frac；
+      * 该频率重构分量的峰峰值 >= amp_min（0..1 归一化亮度，0.035 ≈ 9/255）。
+    长片按 split_s 秒滑窗（50% 重叠）取幅度最大的窗，避免片头转场/静音段稀释。
+
+    返回 {judged, status: ok|warn|skipped, period_s, amplitude, peak_frac,
+          t0, t1, detail}。只是启发式告警：正常内容本身的低频明暗变化也会命中，
+    人工复核后可按设计接受；不产生 error、不改退出码。
+    """
+    m = np.asarray(means, dtype=np.float64)
+    n = int(len(m))
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    if n < int(min_samples) or n < int(round(float(min_s) * use_fps * 2.0)):
+        return dict(judged=False, status="skipped", period_s=None, amplitude=None,
+                    peak_frac=None, t0=None, t1=None,
+                    detail="片长 %.2fs 不足 2 个检测周期（%.1f–%.1fs），不做背景周期判定"
+                           % (n / use_fps, float(min_s), float(max_s)))
+    # 滑窗：按 split_s 秒、50% 重叠；短片一个窗
+    win = max(1, int(round(float(split_s) * use_fps)))
+    if n <= win:
+        windows = [(0, n)]
+    else:
+        step = max(1, win // 2)
+        starts = list(range(0, max(1, n - win + 1), step))
+        if starts[-1] != n - win:
+            starts.append(n - win)
+        windows = [(s, min(n, s + win)) for s in starts]
+    best = None
+    for a, b in windows:
+        seg = m[a:b]
+        k = int(len(seg))
+        if k < int(min_samples):
+            continue
+        t = np.arange(k, dtype=np.float64) / use_fps
+        # 线性去趋势：消掉缓慢单调漂移（不是周期性扫光）
+        A = np.column_stack([t, np.ones(k)])
+        coef, *_ = np.linalg.lstsq(A, seg, rcond=None)
+        det = seg - A @ coef
+        if not np.any(np.isfinite(det)):
+            continue
+        spec = np.fft.rfft(det)
+        freqs = np.fft.rfftfreq(k, d=1.0 / use_fps)
+        power = np.abs(spec) ** 2
+        lo = 1.0 / float(max_s)
+        hi = 1.0 / float(min_s)
+        band = (freqs >= lo) & (freqs <= hi)
+        tot = float(power[1:].sum())
+        if tot <= 1e-12:
+            # 完全线性/恒定：去趋势后无能量 = 无周期波动（ok，不是 skipped）
+            if best is None:
+                best = dict(judged=True, period_s=None, amplitude=0.0, peak_frac=0.0,
+                            t0=round(a / use_fps, 2), t1=round(b / use_fps, 2))
+            continue
+        idxs = np.where(band)[0]
+        if idxs.size == 0:
+            continue
+        ip = int(idxs[int(np.argmax(power[idxs]))])
+        pf = float(power[ip] / tot)
+        # 用该频率的正弦分量幅度估摆幅：2*|X[k]|/N，正弦峰峰 = 2*amp = 4*|X[k]|/N
+        seg_bin = float(2.0 * np.abs(spec[ip]) / k)
+        amp = seg_bin * 2.0
+        cand = dict(judged=True, period_s=round(float(1.0 / freqs[ip]), 3),
+                    amplitude=round(float(amp), 4), peak_frac=round(pf, 3),
+                    t0=round(a / use_fps, 2), t1=round(b / use_fps, 2))
+        if best is None or cand["amplitude"] > best["amplitude"]:
+            best = cand
+    if best is None:
+        return dict(judged=False, status="skipped", period_s=None, amplitude=None,
+                    peak_frac=None, t0=None, t1=None, detail="没有可判定的亮度窗")
+    if best.get("period_s") is None:
+        best.update(status="ok", period_s=None, amplitude=0.0, peak_frac=0.0,
+                    detail="去趋势后无周期亮度能量（线性漂移/恒定画面不判背景闪动）")
+        return best
+    hit = bool(best["peak_frac"] >= float(peak_frac) and best["amplitude"] >= float(amp_min))
+    best["status"] = "warn" if hit else "ok"
+    best["detail"] = ("最可疑窗 %.2f–%.2fs：主周期 %.2fs，亮度摆幅 %.3f（≈%.1f/255），"
+                      "主峰能量占比 %.2f（阈值：周期 %.1f–%.1fs / 幅度 %.3f / 占比 %.2f）"
+                      % (best["t0"], best["t1"], best["period_s"], best["amplitude"],
+                         best["amplitude"] * 255.0, best["peak_frac"],
+                         float(min_s), float(max_s), float(amp_min), float(peak_frac)))
+    if hit:
+        best["detail"] = ("疑似背景扫光/呼吸闪动：" + best["detail"]
+                           + "——整屏亮度按周期起伏；检查是否叠加了全屏多层扫光带/点阵/扫描线")
+    return best
+
+
+def _bg_cycle_warnings(bg):
+    """把 bg_cycle_check 结果翻成一条 advisory warning（不产生 error）。"""
+    if not isinstance(bg, dict) or bg.get("status") != "warn":
+        return []
+    return [
+        "背景周期闪动（扫光/呼吸）：%s；反复叠加的整屏扫光层会被读成背景在闪，"
+        "首选把光带做时间平均后静止预烘焙（配方见 references/scene-authoring.md §12；"
+        "去点阵/扫描线/高频分量只是缓解，实测十几级摆幅仍被读成呼吸）。"
+        "静态化后 motion_health 的 flatFilm/低活动度告警属预期权衡：不要为过 G20 把扫光加回来，"
+        "运动感改由内容动效承担，并在签核 note 显式接受（见 references/aesthetic-rules.md Q4）"
+        % (bg.get("detail") or "")
+    ]
+
+
+def _motion_warnings(mh, *, static_max_s=MOTION_STATIC_MAX_S):
+    """把 motion_health 指标翻译成 advisory 警告文本（不产生 error）。"""
+    warns = []
+    if not isinstance(mh, dict) or not mh.get("judged"):
+        return warns
+    dur = float(mh.get("duration_s") or 0.0)
+    f5m = mh.get("first_5s_mean")
+    ls = mh.get("longest_static")
+    if dur >= 3.0 and ls is not None:
+        ls_dur = float(ls["t1"]) - float(ls["t0"])
+        if ls_dur > static_max_s and float(ls["t0"]) < 5.0:
+            warns.append("运动健康：开场 5 s 内有一段 %.2fs 静止（%.2f–%.2fs，阈值 %.1fs）——"
+                         "前 5 s 是留人窗口，建议给开场加可见运动/切换"
+                         % (ls_dur, float(ls["t0"]), float(ls["t1"]), static_max_s))
+    if mh.get("flat_film"):
+        warns.append("运动健康：疑似 flatFilm（%s）——整片画面几乎不动，静态字幕卡式的低动态"
+                     "片子前 5 s 极易流失观众；确认是否为刻意静态风格"
+                     % (mh.get("flat_reason") or "低动态"))
+    if dur >= 5.0 and f5m is not None and float(f5m) < float(MOTION_DEAD_EPS):
+        warns.append("运动健康：前 5 s 几乎没有运动（平均活动度 %.3f < %.2f）——"
+                     "开场 2 s 无钩子风险（纯黑/纯静止开场）"
+                     % (float(f5m), float(MOTION_DEAD_EPS)))
+    dr = mh.get("dead_ratio")
+    dts = float(mh.get("dead_time_s") or 0.0)
+    if dur >= 4.0 and dr is not None and float(dr) >= 0.18 and dts >= 1.5:
+        runs = "、".join("%.2f–%.2fs" % (r["t0"], r["t1"])
+                          for r in (mh.get("dead_runs") or [])[:4])
+        warns.append("运动健康：死时间合计 %.2fs（占 %.0f%%，阈值 18%%），主要区间 %s——"
+                     "画面长时间无变化（可能是静帧停留/忘了加动画）"
+                     % (dts, float(dr) * 100.0, runs or "-"))
+    return warns
+
+
+def first_frame_check(means, fps, *, dark=FIRST_FRAME_DARK,
+                      empty_s=FIRST_FRAME_EMPTY_S, fade_s=FIRST_FRAME_FADE_S):
+    """纯函数：首帧是否空/近黑/淡入中（open-edit blank-frames + ffmpeg-skill 首帧口径）。
+
+    本项目渲染器在片头 0.5 s 有淡入（Image.blend 到 wipe 色），第 0 帧**本来就是暗的**：
+    不能把"首帧近黑"一律判空窗，否则每部片都误报。分档：
+      * 首帧不近黑 -> status=pass，empty=False；
+      * 近黑且 0.7 s 内升到阈值以上 -> status=fade_in（刻意淡入/开场黑），empty=False；
+      * 近黑 0.7–1.0 s -> status=dark_open（提示"开场偏暗"），empty=False；
+      * 近黑持续 > 1.0 s -> status=empty（首帧空窗，warning），empty=True。
+    返回 dict：judged / t0_luma / near_black / dark_run_s / fade_in_likely / empty / status / detail。
+    """
+    m = np.asarray(means, dtype=np.float64)
+    n = int(len(m))
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    if n == 0:
+        return dict(judged=False, status="skipped", detail="没有帧数据", t0_luma=None,
+                    near_black=None, dark_run_s=0.0, fade_in_likely=False, empty=False)
+    t0 = float(m[0])
+    if t0 >= float(dark):
+        return dict(judged=True, status="pass", t0_luma=round(t0, 5), near_black=False,
+                    dark_run_s=0.0, fade_in_likely=False, empty=False,
+                    detail="首帧平均亮度 %.3f ≥ %.3f（非近黑）" % (t0, float(dark)))
+    k = 0
+    while k < n and float(m[k]) < float(dark):
+        k += 1
+    run_s = round(k / use_fps, 3)
+    if run_s > float(empty_s) + 1e-9:
+        return dict(judged=True, status="empty", t0_luma=round(t0, 5), near_black=True,
+                    dark_run_s=run_s, fade_in_likely=False, empty=True,
+                    detail="首帧近黑（亮 %.3f < %.3f）且持续 %.2fs > %.1fs：疑似首帧空窗"
+                           % (t0, float(dark), run_s, float(empty_s)))
+    if run_s > float(fade_s) + 1e-9:
+        return dict(judged=True, status="dark_open", t0_luma=round(t0, 5), near_black=True,
+                    dark_run_s=run_s, fade_in_likely=False, empty=False,
+                    detail="首帧近黑（亮 %.3f），持续 %.2fs：开场偏暗（>%.1fs），请确认不是空窗"
+                           % (t0, run_s, float(fade_s)))
+    return dict(judged=True, status="fade_in", t0_luma=round(t0, 5), near_black=True,
+                dark_run_s=run_s, fade_in_likely=True, empty=False,
+                detail="首帧近黑（亮 %.3f）但 %.2fs 内出画：判为片头淡入（%.1fs 阈值内）"
+                       % (t0, run_s, float(fade_s)))
+
+
+def hook_check(motion_health_rep, fps=None, *, window_s=HOOK_WINDOW_S,
+               min_activity=HOOK_MIN_ACTIVITY, weak_drift=HOOK_WEAK_DRIFT):
+    """前 2 秒钩子判定（cinecode qc.py hook 的保守版：只提示，不硬失败）。
+
+    输入是 motion_health() 的返回（含 per_second_mean）。判定：
+      * 片长 < 2 s -> skipped（太短没有钩子窗口）；
+      * 前 2 s 平均活动度 < min_activity -> weak（warning）；
+      * 否则 -> ok。返回 {judged, status: ok|weak|skipped, activity_2s, detail}。
+    """
+    if not isinstance(motion_health_rep, dict) or not motion_health_rep.get("judged"):
+        return dict(judged=False, status="skipped", activity_2s=None,
+                    detail="没有运动数据，钩子未判")
+    dur = float(motion_health_rep.get("duration_s") or 0.0)
+    if dur < float(window_s):
+        return dict(judged=False, status="skipped", activity_2s=None,
+                    detail="片长 %.2fs < %.1fs 钩子窗口，不判" % (dur, float(window_s)))
+    per = motion_health_rep.get("per_second_mean") or []
+    use = [v for v in per[:int(math.ceil(window_s))] if v is not None]
+    act = float(np.mean(use)) if use else None
+    if act is None:
+        return dict(judged=False, status="skipped", activity_2s=None,
+                    detail="前 %.1fs 没有活动数据" % float(window_s))
+    weak = bool(act < float(min_activity))
+    return dict(judged=True, status=("weak" if weak else "ok"),
+                activity_2s=round(act, 3),
+                detail=("前 %.0fs 平均活动度 %.3f%s（阈值 %.2f）"
+                        % (window_s, act, "，偏低" if weak else "", float(min_activity))))
+
+
+def _flash_from_series(means, stds, bsteps, backs, fps, *, explained=None,
+                       transition_windows=None, step_thresh=FLASH_COLOR_STEP,
+                       neighbor=FLASH_COLOR_NEIGHBOR, std_max=FLASH_COLOR_STD):
+    """纯函数：找"单帧纯色闪"（非黑帧）。
+
+    判据（四道闸）：
+      1. bsteps[t] 与 bsteps[t+1] 都 >= step_thresh（进入与退出都是整屏突变）；
+      2. backs[t] <= neighbor（F[t-1] 与 F[t+1] 几乎相同 = 回到原位；硬切两端场景不同 -> 很大）；
+      3. 当前帧帧内标准差 <= std_max（近纯色）；
+      4. 平均亮度不在近黑/近白区间（近黑由 black_windows/flicker 覆盖）。
+    命中已登记视觉事件（flash/shake/ring…）或转场窗口内的候选标 expected/at_transition，交上层降级。
+    返回 [{"t","step","back","std","luma","kind":"flash_color","expected","at_transition"}]。
+    """
+    m = np.asarray(means, dtype=np.float64)
+    sd = np.asarray(stds, dtype=np.float64)
+    s = np.asarray(bsteps, dtype=np.float64)
+    bk = np.asarray(backs, dtype=np.float64)
+    n = int(len(m))
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    if n < 3:
+        return []
+    exp = list(explained or [])
+    out = []
+    for t in range(1, n - 1):
+        cur = float(s[t]) if math.isfinite(float(s[t])) else 0.0
+        nxt = float(s[t + 1]) if math.isfinite(float(s[t + 1])) else 0.0
+        if cur < float(step_thresh) or nxt < float(step_thresh):
+            continue
+        back = float(bk[t]) if math.isfinite(float(bk[t])) else None
+        if back is None or back > float(neighbor):
+            continue
+        if float(sd[t]) > float(std_max):
+            continue
+        luma = float(m[t])
+        if luma <= FLASH_COLOR_LUMA_MIN or luma >= FLASH_COLOR_LUMA_MAX:
+            continue
+        tt = round(t / use_fps, 3)
+        is_exp = any(abs(tt - float(x)) <= FLICKER_EXPLAIN_WIN for x in exp)
+        out.append({"t": tt, "step": round(cur, 2), "back": round(float(back), 2),
+                    "std": round(float(sd[t]), 2), "luma": round(luma, 4),
+                    "kind": "flash_color", "expected": bool(is_exp),
+                    "at_transition": bool(_in_transition_window(tt, transition_windows))})
+    return out
+
+
+def flash_colors(path, *, explained=None, transition_windows=None, fps=None):
+    """对成片做纯色闪扫描（非黑帧）——对外入口，内部调 _scan_motion + _flash_from_series。"""
+    meta = _probe(path)
+    use_fps = float(fps) if fps else float(meta.get("fps") or FPS_FALLBACK)
+    sm = _scan_motion(path, SAMPLE_W, SAMPLE_H, use_fps)
+    if not (sm.get("align") or {}).get("ok"):
+        raise RuntimeError("帧观测契约不成立（%s）：%s"
+                           % (path, (sm.get("align") or {}).get("detail") or ""))
+    cands = _flash_from_series(sm["means"], sm["stds"], sm["bsteps"], sm["backs"],
+                               use_fps, explained=explained,
+                               transition_windows=transition_windows)
+    return {"judged": True, "candidates": cands,
+            "count": len(cands),
+            "unexplained": sum(1 for c in cands if not c.get("expected") and not c.get("at_transition"))}
+
+
+def freeze_runs(steps, fps, *, eps=MOTION_DEAD_EPS, min_s=FROZEN_MIN_S, blacks=None):
+    """低活动连续段 -> [{"t0","t1","dur"}]（冻结候选；与近黑空窗重叠的段不计）。"""
+    s = np.asarray(steps, dtype=np.float64)
+    use_fps = float(fps) if fps and math.isfinite(float(fps)) and float(fps) > 0 else FPS_FALLBACK
+    act = np.where(np.isfinite(s), s, np.inf) <= float(eps)
+    out = []
+    for a, b, _nf in _runs_secs(act, use_fps):
+        if (b - a) + 1e-9 < float(min_s):
+            continue
+        if _overlaps_black(a, b, blacks):
+            continue
+        out.append({"t0": a, "t1": b, "dur": round(b - a, 3)})
+    return out
+
+
+def classify_freeze(runs, loudness, *, win=0.1, active_lufs=FROZEN_ACTIVE_LUFS):
+    """纯函数：冻结区间 × 响度曲线联合分类（vidlint frozen-with-audio 口径）。
+
+    画面冻结而声音仍在继续 = 强信号（severity="error"，通常意味着渲染卡帧/掉帧但音轨照走）；
+    冻结且静音 = "warning"（可能是刻意定格/静场）。
+    loudness 为空（无音轨/解码失败）时 audio="unknown"、severity="warning"，并写 reason——
+    **不知道有没有声音不等于静音**，不能因此把有声冻结降成普通 warning。
+    冻结段与响度窗按时间重叠（任一 0.1 s 窗中心落在冻结区间内且 lufs > active_lufs 即"有声"）。
+    返回 {"judged": bool, "runs": [{..., "audio": "active|silent|unknown", "severity": ...}],
+          "strong": [...], "warnings": [...], "reason": str|None}。
+    """
+    out = {"judged": False, "runs": [], "strong": [], "warnings": [], "reason": None}
+    if not runs:
+        out["reason"] = "没有冻结候选区间"
+        return out
+    if not loudness:
+        out["judged"] = True
+        for r in runs:
+            row = dict(r)
+            row.update(audio="unknown", severity="warning", active_windows=0,
+                       windows=0, active_ratio=None,
+                       note="无响度曲线（无音轨/解码失败）：不知是否有声，按未知处理")
+            out["runs"].append(row)
+        out["warnings"].append("冻结联判：没有响度曲线，%d 段冻结只按无声 warning 处理（不知是否有声）"
+                               % len(runs))
+        return out
+    out["judged"] = True
+    for r in runs:
+        t0, t1 = float(r["t0"]), float(r["t1"])
+        ws = [float(p.get("lufs")) for p in loudness
+              if p.get("lufs") is not None and t0 - 1e-9 <= float(p.get("t") or 0.0) <= t1 + 1e-9
+              and math.isfinite(float(p.get("lufs")))]
+        act = sum(1 for v in ws if v > float(active_lufs))
+        ratio = (act / len(ws)) if ws else None
+        if not ws:
+            audio, sev, note = "unknown", "warning", "冻结段内没有响度采样窗"
+        elif act > 0:
+            audio, sev = "active", "error"
+            note = ("冻结期间仍有声音（%d/%d 个 %.1fs 窗 > %.0f LUFS，最响 %.1f）："
+                    "画面卡帧但音轨继续，通常是渲染/掉帧事故"
+                    % (act, len(ws), float(win), float(active_lufs), max(ws)))
+        else:
+            audio, sev = "silent", "warning"
+            note = ("冻结期间无声音（%d 个 %.1fs 窗均 ≤ %.0f LUFS，最响 %.1f）："
+                    "可能是刻意定格/静场" % (len(ws), float(win), float(active_lufs), max(ws)))
+        row = dict(r)
+        row.update(audio=audio, severity=sev, active_windows=act, windows=len(ws),
+                   active_ratio=(round(ratio, 3) if ratio is not None else None),
+                   max_lufs=(round(max(ws), 2) if ws else None), note=note)
+        out["runs"].append(row)
+        if sev == "error":
+            out["strong"].append(row)
+    return out
+
+
+def _pre_render_blocks(frame, block=FLICKER_BLOCK):
+    """PIL/ndarray 帧 -> 8x8 块均值矩阵（预渲染探针用，避免整帧逐像素 diff 的噪声）。"""
+    arr = frame
+    if not isinstance(arr, np.ndarray):
+        try:
+            arr = np.asarray(frame.convert("L"), dtype=np.float32)
+        except Exception:                       # noqa: BLE001
+            arr = np.asarray(frame, dtype=np.float32)
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim == 3:
+        a = a.mean(axis=2)
+    h, w = a.shape
+    bh, bw = max(1, h // block), max(1, w // block)
+    a = a[:bh * block, :bw * block].reshape(bh, block, bw, block).mean(axis=(1, 3))
+    return a
+
+
+def pre_freeze_probe(tl, scenes_mod, script, *, fracs=PRE_FREEZE_FRACS,
+                     gap_s=PRE_FREEZE_GAP_S, eps=PRE_FREEZE_EPS, max_shots=None):
+    """母版前静止探针：渲染每镜 25/50/75% 的两帧（相隔 gap_s），按块差提示静止候选。
+
+    为什么在编码前探：整片渲完才发现一段冻结，返工成本是几十秒到几分钟；这里每镜只
+    抽 6 帧（15 镜约 90 帧、约 2 分钟），却能提前标出"这段大概率静止"，供 make.py/render
+    在 frames 阶段前提示。**默认不阻断**：静态字幕卡、定版页本来就可能是静止的，
+    所以结果只是候选（static_candidates），由调用方/人决定。
+
+    参数：
+      tl          timeline dict（scenes 带 start/dur；需要 fps）
+      scenes_mod  scenes.py 模块（需有 draw_frame(scene, t_local, dur, t_global, script, frame)）
+      script      film.json dict（与渲染同源；含 _style 时字幕同源）
+      fracs       每镜采样比例（默认 25/50/75%）
+      gap_s       两帧间隔（秒，默认 0.8：太短会被入场动画误判"在动"）
+      eps         静止阈值（8x8 块平均灰度差，0–255，默认 1.5；与 FLAT_DRIFT_EPS 同源）
+      max_shots   最多探多少镜（None = 全部）
+    返回 {"judged": bool, "shots": int, "points": int, "static_candidates": [...],
+          "warnings": [...], "skipped": str|None}。异常/缺场景一律 skipped（写明原因），
+    绝不把"没探"当"没有静止"。
+    """
+    rep = {"judged": False, "shots": 0, "points": 0, "static_candidates": [],
+           "warnings": [], "skipped": None, "eps": float(eps), "gap_s": float(gap_s)}
+    if np is None:
+        rep["skipped"] = "缺 numpy：母版前静止探针没有执行"
+        return rep
+    if scenes_mod is None or not callable(getattr(scenes_mod, "draw_frame", None)):
+        rep["skipped"] = "缺 scenes.draw_frame：母版前静止探针没有执行"
+        return rep
+    scenes = list((tl or {}).get("scenes") or [])
+    if not scenes:
+        rep["skipped"] = "timeline 没有 scenes"
+        return rep
+    if max_shots:
+        scenes = scenes[:int(max_shots)]
+    try:
+        fps = float((tl or {}).get("fps") or FPS_FALLBACK)
+    except (TypeError, ValueError):
+        fps = FPS_FALLBACK
+    if not math.isfinite(fps) or fps <= 0:
+        fps = FPS_FALLBACK
+    for s in scenes:
+        try:
+            dur = float(s.get("dur") or (float(s.get("end") or 0) - float(s.get("start") or 0)))
+            st = float(s.get("start") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if dur <= 1e-6:
+            continue
+        rep["shots"] += 1
+        worst = None
+        for f in fracs:
+            lt = max(0.0, min(dur - 1e-3, dur * float(f)))
+            lt2 = min(dur - 1e-3, lt + float(gap_s))
+            try:
+                f1 = scenes_mod.draw_frame(s, lt, dur, st + lt, script,
+                                           int(round((st + lt) * fps)))
+                f2 = scenes_mod.draw_frame(s, lt2, dur, st + lt2, script,
+                                           int(round((st + lt2) * fps)))
+            except Exception as e:              # noqa: BLE001
+                rep["warnings"].append("%s@%.2fs 预渲染失败（本点没探）：%s"
+                                       % (s.get("id"), st + lt, e))
+                continue
+            if f1 is None or f2 is None:
+                continue
+            b1, b2 = _pre_render_blocks(f1), _pre_render_blocks(f2)
+            if b1.shape != b2.shape:
+                continue
+            diff = float(np.max(np.abs(b1 - b2)))       # 最活跃块的平均灰度差
+            rep["points"] += 1
+            if worst is None or diff > worst["diff"]:
+                worst = {"frac": float(f), "t_local": round(lt, 3),
+                         "t_global": round(st + lt, 3), "diff": round(diff, 2)}
+        if worst is not None and worst["diff"] <= float(eps):
+            cand = dict(worst, id=str(s.get("id") or ""), start=round(st, 3),
+                        dur=round(dur, 3), scene_type=str(s.get("scene_type") or ""))
+            rep["static_candidates"].append(cand)
+            rep["warnings"].append(
+                "%s：静止候选（3 个采样点最活跃 8x8 块在 %.1fs 内最大变化 %.2f ≤ %.2f）——"
+                "可能整段无动画；若为刻意定格/纯字幕卡可忽略"
+                % (cand["id"], float(gap_s), cand["diff"], float(eps)))
+    rep["judged"] = True
+    return rep
+
+
 def _write_json(rep, out_json):
     out_json = str(out_json)
     d = os.path.dirname(os.path.abspath(out_json))
@@ -1428,7 +2158,7 @@ def _write_json(rep, out_json):
 
 def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
            out_json=None, out_png=None, require_sync=None, luma_max=None,
-           transition_windows=None) -> dict:
+           transition_windows=None, motion_scan=True) -> dict:
     """对成片做帧级深检，返回 CONTRACT §4.5 结构的 dict（并可选写 JSON / PNG）。
 
     1.2.0 起多一个**附加**字段 frame_alignment（帧观测契约核对结果：输入帧数、各逐帧
@@ -1626,6 +2356,82 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
         warnings.append("成片没有音轨，响度曲线为空（帧级判据照常检查）")
     warnings.extend(_static_warnings(drift, fps, blacks=blacks))
 
+    # ---- 2026-12 新增：运动健康 / 首帧 / 钩子 / 纯色闪 / 冻结×有声（全部 advisory） ----
+    # 这些是**附加**判据：写进报告的新字段并只进 warnings，不往 errors 里加、不改退出码。
+    # 上层 G19/G20 若要把某类升级为阻断，读 motion_health / hook / first_frame /
+    # flash_colors / freeze_audio 的 status/severity 自行决定——判据真源只在本模块。
+    motion_rep = None
+    if motion_scan:
+        try:
+            _sm = _scan_motion(film, SAMPLE_W, SAMPLE_H, fps)
+            _mal = _sm.get("align") or {}
+            if not _mal.get("ok"):
+                warnings.append("运动扫描帧观测契约不成立（运动健康/钩子/纯色闪本次不可信）：%s"
+                                % (_mal.get("detail") or ""))
+            _mh = motion_health(_sm["steps"], _sm["drift"], _sm["means"], fps,
+                                duration=duration, blacks=blacks,
+                                backs=_sm["backs"])
+            _hk = hook_check(_mh)
+            _ff = first_frame_check(_sm["means"], fps)
+            _fl = _flash_from_series(_sm["means"], _sm["stds"], _sm["bsteps"],
+                                     _sm["backs"], fps, explained=explained_times,
+                                     transition_windows=transition_windows)
+            _fr = freeze_runs(_sm["steps"], fps, blacks=blacks)
+            _fz = classify_freeze(_fr, loud)
+            _bg = bg_cycle_check(_sm["means"], fps)
+            for _w in _motion_warnings(_mh):
+                warnings.append(_w)
+            for _w in _bg_cycle_warnings(_bg):
+                warnings.append(_w)
+            if _ff.get("status") == "empty":
+                warnings.append("首帧空窗：%s" % _ff.get("detail"))
+            elif _ff.get("status") == "dark_open":
+                warnings.append("首帧偏暗：%s" % _ff.get("detail"))
+            if _hk.get("status") == "weak":
+                warnings.append("钩子弱：%s——前 2 s 没有可见运动/切换，开场容易划走"
+                                % _hk.get("detail"))
+            for _c in _fl:
+                if _c.get("expected") or _c.get("at_transition"):
+                    continue
+                warnings.append(
+                    "纯色闪（非黑）：t=%.3fs 单帧近似纯色（亮度 %.3f，帧内标准差 %.1f），"
+                    "前后帧几乎相同（块峰值差 %.1f）——若为设计好的闪色请登记视觉事件；"
+                    "单帧纯色闪会被观众读成跳帧"
+                    % (_c["t"], _c["luma"], _c["std"], _c["back"]))
+            for _r in _fz.get("runs") or []:
+                if _r.get("severity") == "error":
+                    warnings.append("【强】冻结×有声：%.2f–%.2fs 画面冻结但声音仍在（%s）"
+                                    % (_r["t0"], _r["t1"], _r.get("note") or ""))
+                else:
+                    warnings.append("冻结（无声/未知）：%.2f–%.2fs %s"
+                                    % (_r["t0"], _r["t1"], _r.get("note") or ""))
+            for _w in _fz.get("warnings") or []:
+                warnings.append(_w)
+            motion_rep = {
+                "motion_health": _mh,
+                "hook": _hk,
+                "first_frame": _ff,
+                "flash_colors": {"judged": True, "candidates": _fl,
+                                 "count": len(_fl),
+                                 "unexplained": sum(1 for c in _fl
+                                                    if not c.get("expected")
+                                                    and not c.get("at_transition"))},
+                "freeze_audio": _fz,
+                "bg_cycle": _bg,
+            }
+        except Exception as e:                  # noqa: BLE001 —— 新增判据不能拖垮既有深检
+            warnings.append("新增运动/首帧/冻结判据执行失败（本次没查，不影响既有结论）：%s" % e)
+    if motion_rep is None:
+        _skip = lambda why: {"judged": False, "status": "skipped", "reason": why}  # noqa: E731
+        motion_rep = {
+            "motion_health": dict(_skip("本次关闭（motion_scan=False）"), duration_s=None),
+            "hook": _skip("本次关闭（motion_scan=False）"),
+            "first_frame": _skip("本次关闭（motion_scan=False）"),
+            "flash_colors": dict(_skip("本次关闭（motion_scan=False）"), candidates=[], count=0),
+            "freeze_audio": dict(_skip("本次关闭（motion_scan=False）"), runs=[], strong=[]),
+            "bg_cycle": _skip("本次关闭（motion_scan=False）"),
+        }
+
     rep = {"flicker": flicker, "flicker_shot_cut": cut_downgraded,
            # 条数（不是列表）：报告读者只需要知道"转场降级了几条"，逐条明细在 warnings。
            "flicker_transition": len(trans_downgraded),
@@ -1637,6 +2443,8 @@ def report(film, *, cues_json=None, shots_json=None, expect_duration=None,
            # sync_info：同步门禁到底查了多少（render.py:1172 一直在读 deep["sync_info"]["judged"]，
            # 缺了这个键 QC 报告的 G9 就永远显示"同步未判"）。
            "sync_info": dict(sync_info)}
+    # 2026-12 新增字段（加法）：旧消费者忽略即可；G19/G20 读它们决定是否升级。
+    rep.update(motion_rep)
     if out_json:
         _write_json(rep, out_json)
     if out_png:
@@ -1919,6 +2727,25 @@ def _print_summary(rep, film, out_json=None, out_png=None):
              ("  / 高分异常待复核 %d" % n_sup) if n_sup else ""))
     print("   亮度采样 %d 点 / 响度采样 %d 点"
           % (len(rep.get("luma") or []), len(rep.get("loudness") or [])))
+    _mh = rep.get("motion_health") or {}
+    if _mh.get("judged"):
+        _fz = rep.get("freeze_audio") or {}
+        _fc = rep.get("flash_colors") or {}
+        _ff = rep.get("first_frame") or {}
+        _hk = rep.get("hook") or {}
+        print("   运动健康 均值 %.3f / 前5s峰 %.2f / 最长静止 %.2fs / 死时间 %.2fs（%.0f%%）/ 硬切 %d（%.1f/min）%s"
+              % (float(_mh.get("mean_activity") or 0),
+                 float(_mh.get("first_5s_peak") or 0),
+                 float(_mh.get("max_static_s") or 0),
+                 float(_mh.get("dead_time_s") or 0),
+                 float(_mh.get("dead_ratio") or 0) * 100.0,
+                 int(_mh.get("hard_cut_count") or 0),
+                 float(_mh.get("hard_cut_density_per_min") or 0),
+                 "  [flatFilm 风险]" if _mh.get("flat_film") else ""))
+        print("   首帧 %s / 钩子 %s / 纯色闪 %d（未解释 %d）/ 冻结 %d 段（有声强信号 %d）"
+              % (_ff.get("status"), _hk.get("status"),
+                 int(_fc.get("count") or 0), int(_fc.get("unexplained") or 0),
+                 len(_fz.get("runs") or []), len(_fz.get("strong") or [])))
     align = rep.get("frame_alignment") or {}
     if align:
         print("   帧观测 %s/%s（%s）" % (
@@ -1980,7 +2807,7 @@ def _make_test_audio(path, duration=8.0):
 
 
 def _motion_frames(duration, fps, w, h, *, intro_black=0.0, black_win=None,
-                   flash_at=None, drift_at=None, drift_win=None):
+                   flash_at=None, drift_at=None, drift_win=None, flash_color_at=None):
     """合成测试画面：平滑运动的条纹/渐变（正常运动，闪烁分数应远低于阈值）。
 
     intro_black：片头多少秒纯黑（验证片头不误报）；
@@ -2007,6 +2834,11 @@ def _motion_frames(duration, fps, w, h, *, intro_black=0.0, black_win=None,
             fr = (0.22 + 0.24 * bars * grad).astype(np.float32)
         if flash_at is not None and abs(t - float(flash_at)) < 0.5 / float(fps):
             fr = np.ones((int(h), int(w)), dtype=np.float32)
+        # 纯色闪（非黑）：整帧压成一个中间灰（约 200/255），用于纯色闪判据自检；
+        # 必须放在冻结分支之前——否则闪帧会被冻结逻辑覆盖成上一帧。
+        if flash_color_at is not None and abs(t - float(flash_color_at)) < 0.5 / float(fps):
+            out[i] = np.full((int(h), int(w)), 200, dtype=np.uint8)
+            continue
         if drift_at is not None and drift_win is not None:
             if float(drift_at) <= t < float(drift_at) + float(drift_win):
                 if frozen is None:
@@ -2253,6 +3085,16 @@ def selftest() -> int:
                 return False, "require_sync 没把'没查'升级成 error：%s" % (rep_rs_bad["errors"],)
             if any("没有 events 字段" in w for w in rep_rs_bad["warnings"]):
                 return False, "升级为 error 后 warning 没有去重：%s" % (rep_rs_bad["warnings"],)
+            # 没有 cues.json 的契约：judged 保持 0（数值口径，依赖它的消费方/测试不变），
+            # 但 blockers 必须非空——render.py 的 G9 改为 `bool(blockers) or ...` 才能判未判，
+            # 只靠 `judged is None` 会在缺整个 cues.json 时漏掉（cues=0 → 旧的 n_cues>0 也不成立）。
+            _c_none, _e_none, _w_none, _i_none = _load_cues(None)
+            if _i_none.get("judged") != 0 or not _i_none.get("blockers"):
+                return False, "缺 cues.json 的 judged/blockers 口径不对：%r" % (_i_none,)
+            if not any("没有提供 cues.json" in w for w in _w_none):
+                return False, "缺 cues.json 没有 warning：%r" % (_w_none,)
+            if not bool(_i_none.get("blockers")):
+                return False, "缺 cues.json 时 bool(blockers) 应 True（render G9 判未判）"
             # 同 kind 窗外 + 异 kind 近命中：near 只是佐证，不能把 judged 冲抵成 1（require_sync 必须报未判）。
             near_only = {"cues": [{"t": 0.5, "type": "impact"}],
                          "events": [{"t": 100.0, "type": "impact", "src": "pil"},
@@ -2567,6 +3409,183 @@ def selftest() -> int:
                 return False, "import 有打印：%r" % (p.stdout[:200],)
             return True, "干净退出，无打印"
 
+        def c_motion_pure():
+            """纯函数：运动健康 / 钩子 / 首帧 / 纯色闪 / 冻结联判（不依赖 ffmpeg）。"""
+            fps = 30.0
+            n = 300                                  # 10 s
+                    # 正常运动：step 恒 1.0 -> 非 flat、前 5s 峰值 1.0、无死区、硬切密度 0
+            steps = np.full(n, 1.0); steps[0] = np.nan
+            drift = np.full(n, 10.0); drift[:15] = np.nan
+            mh = motion_health(steps, drift, np.full(n, 0.3), fps)
+            if mh["flat_film"] or mh["hard_cut_count"] != 0:
+                return False, "正常运动被误判：%r" % mh
+            if abs(mh["first_5s_peak"] - 1.0) > 1e-6 or mh["dead_time_s"] != 0.0:
+                return False, "正常运动指标不对：%r" % mh
+            # 全静止：step 全 0 -> flatFilm、钩子 weak、死时间≈全片
+            s0 = np.zeros(n); s0[0] = np.nan
+            mh0 = motion_health(s0, np.zeros(n), np.full(n, 0.3), fps)
+            if not mh0["flat_film"] or mh0["dead_time_s"] < 9.0 or mh0["first_5s_peak"] != 0.0:
+                return False, "全静止片指标不对：%r" % mh0
+            hk0 = hook_check(mh0)
+            if hk0["status"] != "weak" or not hk0["judged"]:
+                return False, "全静止片钩子应为 weak：%r" % hk0
+            hk1 = hook_check(mh)
+            if hk1["status"] != "ok":
+                return False, "运动片钩子应为 ok：%r" % hk1
+            # 死区：5–7 s 不动（2 s >= 1.0 s）-> dead_runs 含 5.0–7.0
+            s2 = np.full(n, 1.0); s2[0] = np.nan; s2[150:210] = 0.0
+            mh2 = motion_health(s2, np.full(n, 10.0), np.full(n, 0.3), fps)
+            if not mh2["dead_runs"] or abs(mh2["dead_runs"][0]["t0"] - 5.0) > 0.05:
+                return False, "死区未按 5.0–7.0s 报出：%r" % mh2["dead_runs"]
+            # 与黑窗重叠的死区不计（空窗已是 error，不重复报）
+            mh2b = motion_health(s2, np.full(n, 10.0), np.full(n, 0.3), fps,
+                                 blacks=[{"t0": 4.5, "t1": 7.5}])
+            if mh2b["dead_runs"]:
+                return False, "与黑窗重叠的死区仍被计入：%r" % mh2b["dead_runs"]
+            # 硬切：t=4.0s（帧 120）step 跳高后回落，backs 大 -> 检出；冻结起点（backs 小）不报
+            s3 = np.full(n, 1.0); s3[0] = np.nan; s3[120] = 30.0; s3[121:] = 1.0
+            bk = np.full(n, 2.0); bk[120] = 60.0
+            cuts = _hard_cuts_from_steps(s3, fps, backs=bk)
+            if len(cuts) != 1 or abs(cuts[0]["t"] - 4.0) > 0.05:
+                return False, "硬切未在 4.0s 检出：%r" % cuts
+            s4 = np.full(n, 0.7); s4[0] = np.nan; s4[120:] = 0.0
+            cuts4 = _hard_cuts_from_steps(s4, fps, backs=np.full(n, 1.5))
+            if cuts4:
+                return False, "冻结起点被误判成硬切：%r" % cuts4
+            # 首帧分档
+            f_bright = first_frame_check(np.full(60, 0.3), fps)
+            f_fade = first_frame_check(np.array([0.0] * 9 + [0.3] * 51), fps)      # 0.3 s 暗
+            f_dark = first_frame_check(np.array([0.0] * 24 + [0.3] * 36), fps)     # 0.8 s 暗
+            f_empty = first_frame_check(np.array([0.0] * 40 + [0.3] * 20), fps)    # 1.33 s 暗
+            if f_bright["status"] != "pass" or f_fade["status"] != "fade_in":
+                return False, "首帧 pass/fade_in 分档错：%r / %r" % (f_bright, f_fade)
+            if f_dark["status"] != "dark_open" or f_empty["status"] != "empty" \
+                    or not f_empty["empty"]:
+                return False, "首帧 dark_open/empty 分档错：%r / %r" % (f_dark, f_empty)
+            # 纯色闪纯函数：单帧纯色回原位 -> 检出；硬切（backs 大）-> 不误报
+            sN = int(90); mN = np.full(sN, 0.3); mN[30] = 0.78; sdN = np.full(sN, 40.0); sdN[30] = 0.0
+            bsN = np.full(sN, 2.0); bsN[30] = 120.0; bsN[31] = 120.0
+            bkN = np.full(sN, 3.0); bkN[30] = 5.0
+            fc = _flash_from_series(mN, sdN, bsN, bkN, fps, explained=[1.0])
+            if len(fc) != 1 or not fc[0]["expected"] or abs(fc[0]["t"] - 1.0) > 0.02:
+                return False, "纯色闪纯函数未按 1.0s 检出：%r" % fc
+            bk_cut = np.full(sN, 3.0); bk_cut[30] = 120.0
+            fc2 = _flash_from_series(mN, sdN, bsN, bk_cut, fps)
+            if fc2:
+                return False, "硬切被误判成纯色闪：%r" % fc2
+            # 冻结 × 有声联合分类
+            runs = [{"t0": 2.0, "t1": 4.0, "dur": 2.0}]
+            active = [{"t": 2.05 + i * 0.1, "lufs": -20.0} for i in range(19)]
+            silent = [{"t": 2.05 + i * 0.1, "lufs": -80.0} for i in range(19)]
+            cf_a = classify_freeze(runs, active)
+            cf_s = classify_freeze(runs, silent)
+            cf_u = classify_freeze(runs, [])
+            if len(cf_a["strong"]) != 1 or cf_a["runs"][0]["severity"] != "error":
+                return False, "有声冻结应为 error/strong：%r" % cf_a
+            if cf_s["runs"][0]["severity"] != "warning" or cf_s["runs"][0]["audio"] != "silent":
+                return False, "无声冻结应为 warning/silent：%r" % cf_s
+            if cf_u["runs"][0]["audio"] != "unknown" or cf_u["strong"]:
+                return False, "无响度曲线应记 unknown 且不升级：%r" % cf_u
+            # 背景周期扫光/呼吸：注入 5 s 周期正弦 -> warn；平缓无周期片 -> ok；短片 -> skipped
+            tt = np.arange(n) / fps
+            m_bg = 0.35 + 0.06 * np.sin(2.0 * math.pi * tt / 5.0)
+            bg = bg_cycle_check(m_bg, fps)
+            if bg.get("status") != "warn" or abs(float(bg.get("period_s") or 0) - 5.0) > 0.4:
+                return False, "5 s 周期背景扫光未命中：%r" % (bg,)
+            m_ok = 0.35 + 0.05 * np.linspace(0.0, 1.0, n)
+            if bg_cycle_check(m_ok, fps).get("status") != "ok":
+                return False, "无周期线性漂移被误判成扫光：%r" % (bg_cycle_check(m_ok, fps),)
+            if bg_cycle_check(m_bg[:30], fps).get("status") != "skipped":
+                return False, "短片没有 skipped：%r" % (bg_cycle_check(m_bg[:30], fps),)
+            return True, ("正常/静止/死区/硬切/冻结起点区分；首帧 4 档；纯色闪 1 处、硬切不误报；"
+                          "冻结有声=error、无声=warning、未知=unknown；背景 5s 扫光命中/线性不误报/短片 skipped")
+
+        def c_motion_probe():
+            """pre_freeze_probe 纯函数：移动镜不报、静止镜报候选、缺 draw_frame -> skipped。"""
+            from PIL import Image as _Img
+
+            class _Sc:
+                def draw_frame(self, scene, t_local, dur, t_global, script, frame):
+                    im = _Img.new("RGB", (320, 180), (20, 24, 32))
+                    if scene.get("id") == "moving":
+                        x = int(20 + (float(t_local) / max(dur, 1e-6)) * 240)
+                        from PIL import ImageDraw as _Dr
+                        _Dr.Draw(im).rectangle([x, 40, x + 60, 140], fill=(240, 200, 80))
+                    return im
+
+            tl = {"fps": 30, "scenes": [
+                {"id": "moving", "start": 0.0, "dur": 4.0, "scene_type": "hero"},
+                {"id": "static", "start": 4.0, "dur": 4.0, "scene_type": "statement"},
+            ]}
+            rp = pre_freeze_probe(tl, _Sc(), {}, gap_s=0.8)
+            ids = [c["id"] for c in rp["static_candidates"]]
+            if not rp["judged"] or ids != ["static"]:
+                return False, "静止候选应只有 static，实际 %r（points=%r）" % (ids, rp.get("points"))
+            if rp["points"] != 6:
+                return False, "采样点应 2 镜 × 3 点 = 6，实际 %r" % rp.get("points")
+            if not any("静止候选" in w for w in rp["warnings"]):
+                return False, "缺少静止候选 warning：%r" % rp["warnings"]
+            rp2 = pre_freeze_probe(tl, None, {})
+            if rp2["judged"] or "draw_frame" not in str(rp2.get("skipped")):
+                return False, "缺 scenes 应 skipped 并写原因：%r" % rp2
+            rp3 = pre_freeze_probe({"fps": 30, "scenes": []}, _Sc(), {})
+            if rp3["judged"] or "scenes" not in str(rp3.get("skipped")):
+                return False, "空 timeline 应 skipped：%r" % rp3
+            return True, "moving 不报 / static 报候选（6 点）；缺 scenes 与空 timeline 均 skipped"
+
+        def c_motion_e2e():
+            """端到端：冻结+有声 -> strong（仍不进 errors）；全静止片 flatFilm/weak；纯色闪进 warning。"""
+            fa = os.path.join(tmp, "frozen_audio.mp4")
+            wav12 = os.path.join(tmp, "tone12.wav")
+            _make_test_audio(wav12, duration=12.0)
+            _encode_rawvideo(fa, _motion_frames(12.0, 30, 320, 180,
+                                                drift_at=3.0, drift_win=3.0),
+                             30, audio_path=wav12)
+            rep = report(fa)
+            fz = rep.get("freeze_audio") or {}
+            if len(fz.get("strong") or []) != 1:
+                return False, "冻结+有声应报 1 段 strong：%r" % fz
+            if rep.get("errors"):
+                return False, "新增判据不应产生 error（advisory）：%r" % rep["errors"]
+            if not any("冻结×有声" in w for w in rep["warnings"]):
+                return False, "warnings 缺冻结×有声：%r" % rep["warnings"][-3:]
+            mh = rep.get("motion_health") or {}
+            if not mh.get("judged") or "flat_film" not in mh or "dead_runs" not in mh:
+                return False, "motion_health 字段缺失：%r" % mh
+            if rep.get("hook", {}).get("status") not in ("ok", "weak", "skipped"):
+                return False, "hook 字段缺失：%r" % rep.get("hook")
+            # 全静止片：flatFilm + weak 钩子 + 未解释纯色闪 0 + errors 仍空
+            st = os.path.join(tmp, "static.mp4")
+            fr = _motion_frames(8.0, 30, 320, 180)
+            fr[:] = fr[60]
+            _encode_rawvideo(st, fr, 30)
+            rep_st = report(st)
+            if not (rep_st.get("motion_health") or {}).get("flat_film"):
+                return False, "全静止片未判 flatFilm：%r" % rep_st.get("motion_health")
+            if (rep_st.get("hook") or {}).get("status") != "weak":
+                return False, "全静止片钩子应为 weak：%r" % rep_st.get("hook")
+            if any("冻结×有声" in w for w in rep_st["warnings"]):
+                return False, "静音冻结不应报有声强信号：%r" % rep_st["warnings"][-3:]
+            # 纯色闪：2.5 s 注入中间灰单帧 -> flash_colors 报 1 条且 warning 有"纯色闪"
+            ff = os.path.join(tmp, "flash_color.mp4")
+            _encode_rawvideo(ff, _motion_frames(8.0, 30, 320, 180,
+                                                flash_color_at=2.5), 30)
+            rep_ff = report(ff)
+            fc = rep_ff.get("flash_colors") or {}
+            if int(fc.get("unexplained") or 0) != 1:
+                return False, "注入的纯色闪未报 1 条未解释：%r" % fc
+            if not any("纯色闪" in w for w in rep_ff["warnings"]):
+                return False, "缺少纯色闪 warning：%r" % rep_ff["warnings"][-3:]
+            # 既有 flicker 判据对"整屏同向单帧突变"本来就会报 error（旧语义，不得改动）；
+            # 纯色闪是**并行的分类补充**：给出"这是纯色闪"的可执行归因，不豁免、不降级旧 error。
+            if not any("单帧闪烁" in e for e in rep_ff["errors"]):
+                return False, "既有 flicker error 丢了（旧语义被改动）：%r" % rep_ff["errors"]
+            # motion_scan=False：字段记 skipped，旧字段不变
+            rep_off = report(st, motion_scan=False)
+            if (rep_off.get("motion_health") or {}).get("status") != "skipped":
+                return False, "motion_scan=False 未记 skipped：%r" % rep_off.get("motion_health")
+            return True, "冻结+有声 strong 不进 errors；全静止 flatFilm+weak；纯色闪 1 条进 warning；关闭开关 skipped"
+
         check("ffmpeg 可执行", c_ffmpeg)
         check("sample_frames 形状/类型/范围", c_sample)
         check("sample_frames from_s/to_s 时间窗", c_window)
@@ -2590,6 +3609,9 @@ def selftest() -> int:
         check("帧观测契约（数量/缺帧号）", c_frame_contract)
         check("批量帧分析前后断言", c_frame_batch)
         check("report 帧对齐 + 丢帧 fail", c_report_frame_align)
+        check("运动健康/首帧/纯色闪/冻结联判（纯函数）", c_motion_pure)
+        check("母版前静止探针 pre_freeze_probe", c_motion_probe)
+        check("运动/首帧/冻结×有声/纯色闪 端到端", c_motion_e2e)
         check("CLI 端到端", c_cli)
         check("import 无副作用", c_import)
     finally:
@@ -2676,10 +3698,21 @@ def main(argv=None) -> int:
     ap.add_argument("--require-sync", action="store_true", default=None,
                     help="音画同步门禁未能执行时记 error（默认只记 warning；"
                          "也可用环境变量 QA_REQUIRE_SYNC=1 全局开启，render.py 的深检会自动继承）")
+    ap.add_argument("--no-motion", action="store_true",
+                    help="跳过新增的运动健康/首帧/钩子/纯色闪/冻结联判（旧行为；报告对应字段记 skipped）")
+    ap.add_argument("--pre-freeze", action="store_true",
+                    help="母版前静止探针：不看成片，按 timeline 逐镜渲染 25/50/75%% 两帧提示静止候选"
+                         "（需 --timeline 与 --scenes；advisory，不阻断）")
+    ap.add_argument("--timeline", default=None, help="--pre-freeze 用：work/timeline.json")
+    ap.add_argument("--scenes", default=None,
+                    help="--pre-freeze 用：scenes.py（缺省读技能内置 assets/scenes.py）")
+    ap.add_argument("--script", default=None, help="--pre-freeze 用：film.json（与渲染同源，可选）")
     ap.add_argument("--selftest", action="store_true", help="跑内置自检（不联网，≤60 s）")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
+    if a.pre_freeze:
+        return _pre_freeze_cli(a, ap)
     if not a.film:
         ap.error("需要成片路径（或用 --selftest）")
     if np is None or Image is None:
@@ -2692,12 +3725,78 @@ def main(argv=None) -> int:
     try:
         rep = report(a.film, cues_json=a.cues, shots_json=a.shots,
                      expect_duration=a.expect_duration,
-                     out_json=a.out, out_png=a.png, require_sync=a.require_sync)
+                     out_json=a.out, out_png=a.png, require_sync=a.require_sync,
+                     motion_scan=(not a.no_motion))
     except Exception as e:              # noqa: BLE001
         print("[FAIL] 深度质检失败：%s" % e, file=sys.stderr)
         return 1
     _print_summary(rep, a.film, a.out, a.png)
     return 1 if rep.get("errors") else 0
+
+
+def _load_scenes_for_probe(path):
+    """按独立模块名加载 scenes.py（预探针用；不污染主进程里的同名模块）。"""
+    import importlib.util
+    path = os.path.abspath(str(path))
+    if not os.path.exists(path):
+        raise ValueError("scenes 不存在：%s" % path)
+    spec = importlib.util.spec_from_file_location("qa_frames_probe_scenes", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("scenes 无法加载：%s" % path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pre_freeze_cli(a, ap):
+    """--pre-freeze 入口：读 timeline + scenes，跑 pre_freeze_probe，打印/落盘候选。
+
+    advisory：退出码恒 0（预探针只是"提前看见静止候选"，不阻断渲染）；
+    真正没查成（缺 timeline/scenes/参数）用 ap.error 返回 2，不冒充"没有静止段"。
+    """
+    if not a.timeline:
+        ap.error("--pre-freeze 需要 --timeline work/timeline.json")
+    try:
+        with open(a.timeline, encoding="utf-8") as fh:
+            tl = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        print("[FAIL] timeline 读不了：%s" % e, file=sys.stderr)
+        return 2
+    sp = a.scenes or os.path.join(HERE, "..", "assets", "scenes.py")
+    try:
+        mod = _load_scenes_for_probe(sp)
+    except Exception as e:              # noqa: BLE001
+        print("[FAIL] scenes 加载失败：%s" % e, file=sys.stderr)
+        return 2
+    script = {}
+    if a.script:
+        try:
+            with open(a.script, encoding="utf-8") as fh:
+                script = json.load(fh)
+        except (OSError, json.JSONDecodeError) as e:
+            print("[FAIL] script 读不了：%s" % e, file=sys.stderr)
+            return 2
+    rep = pre_freeze_probe(tl, mod, script)
+    if a.out:
+        _write_json(rep, a.out)
+    print("== qa_frames 母版前静止探针（advisory，不阻断）")
+    if rep.get("skipped"):
+        print("   [SKIP] %s（没查 != 没有静止段）" % rep["skipped"])
+    else:
+        print("   %d 镜 / %d 个采样点；静止候选 %d 段（阈值 8x8 块差 ≤ %.2f / %.1fs）"
+              % (rep.get("shots"), rep.get("points"), len(rep.get("static_candidates") or []),
+                 float(rep.get("eps") or PRE_FREEZE_EPS), float(rep.get("gap_s") or PRE_FREEZE_GAP_S)))
+        for c in rep.get("static_candidates") or []:
+            print("   [WARN] %s（%s）%.2f–%.2fs 静止候选：3 点最大块差 %.2f"
+                  % (c.get("id"), c.get("scene_type") or "?", float(c.get("start") or 0),
+                     float(c.get("start") or 0) + float(c.get("dur") or 0),
+                     float(c.get("diff") or 0)))
+        for w in rep.get("warnings") or []:
+            if "预渲染失败" in str(w):
+                print("   [WARN] %s" % w)
+    if a.out:
+        print("   报告 JSON:", os.path.abspath(str(a.out)))
+    return 0
 
 
 if __name__ == "__main__":

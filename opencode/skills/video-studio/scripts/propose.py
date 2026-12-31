@@ -695,9 +695,45 @@ def _fill_diversity(rows, designkit):
                                 "min_n": min([v["n"] for v in vs]) if vs else 0}
 
 
+def _script_judge_precheck(work, script_path, script, enabled, llm_record="", strict=False):
+    """生成前剧本四维评审（可选；默认关闭）。开启时把规则评审写进 work/script-judge.json，并挂到提案 payload。
+    advisory 语义：只出结论与改写建议、不改稿、不参与 designHash/scriptHash；--script-judge-strict 才在 high 级发现时阻断。"""
+    if not enabled and not llm_record:
+        return None
+    import scriptjudge as SJ  # noqa: PLC0415
+    os.makedirs(str(work), exist_ok=True)
+    out_p = os.path.join(str(work), "script-judge.json")
+    try:
+        if script_path and os.path.isfile(str(script_path)):
+            res = SJ.judge_file(str(script_path), out_path=out_p, llm_record_path=llm_record or "")
+        else:
+            # --script 不在/不在 cwd：用已加载的 script dict 评审（不写 out，避免伪路径）
+            res = SJ.judge(script if isinstance(script, dict) else {}, script_path=str(script_path or ""), llm_record=None)
+            if llm_record:
+                res["llmIgnored"] = "给了 --script-judge-llm-record 但剧本文件不存在：未并入 LLM 记录"
+    except SJ.JudgeInputError as exc:
+        raise SystemExit("[proposal] 剧本评审输入不合法（%s）：%s" % (exc.code, exc.message)) from None
+    res["advisory"] = True
+    res["applied"] = False
+    res["sourcePath"] = out_p if os.path.isfile(out_p) else ""
+    if strict and (res.get("summary") or {}).get("verdict") == "fail":
+        s = res.get("summary") or {}
+        raise SystemExit("[proposal] --script-judge-strict：剧本评审未通过（verdict=fail，high %s 条；详见 %s）。"
+                         "改写剧本或去掉 --script-judge-strict 后再提案（评审只建议不改稿）" % (s.get("high"), out_p))
+    return res
+
+
 def make_proposal(brief_text, script, work, n=3, seed=None, n_frames=4, json_out=False,
-                  with_audio=False, no_ledger=False, no_intake=False, critic=False):
+                  with_audio=False, no_ledger=False, no_intake=False, critic=False,
+                  script_judge=False, script_judge_llm_record="", script_judge_strict=False,
+                  script_path=""):
     """生成一版提案（rev = 已有最大 rev + 1），落盘并打印人读摘要。"""
+    # 生成前剧本预检（P1-6）：默认关闭；--script-judge 开启（advisory，不改稿）；--script-judge-strict 才阻断
+    judge_res = _script_judge_precheck(work, script_path, script, script_judge,
+                                       llm_record=script_judge_llm_record, strict=script_judge_strict)
+    if judge_res is not None and not json_out:
+        import scriptjudge as SJ  # noqa: PLC0415
+        print(SJ.format_text(judge_res))
     designkit = _designkit()
     previewkit = _previewkit()
     prev = _load_json(proposal_path(work), default=None) or {}
@@ -837,6 +873,9 @@ def make_proposal(brief_text, script, work, n=3, seed=None, n_frames=4, json_out
                    "min_gap": ledger_gap, "want_gap": LEDGER_MIN_GAP},
         "candidates": rows,
     }
+    if judge_res is not None:
+        # advisory 字段：不进 scriptHash/designHash；只是把生成前评审结论随提案留痕
+        payload["scriptJudge"] = judge_res
     path = proposal_path(work)
     _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=1))
     # 每版留一份快照（rev 不覆盖）
@@ -1092,7 +1131,8 @@ def confirm(work, candidate, by="user", note="", json_out=False,
     return prev
 
 def revise(work, feedback, script_path, n=3, seed=None, n_frames=4, json_out=False,
-           with_audio=False, no_ledger=False, no_intake=False, critic=False):
+           with_audio=False, no_ledger=False, no_intake=False, critic=False,
+           script_judge=False, script_judge_llm_record="", script_judge_strict=False):
     """不满意就重出：新 rev 不覆盖旧 rev，feedback 原文留存（这就是"迭代"的审计）。"""
     if not str(feedback or "").strip():
         raise SystemExit("[proposal] --revise 需要一段要求（例如：更冷一点、女声、节奏快些）")
@@ -1103,7 +1143,9 @@ def revise(work, feedback, script_path, n=3, seed=None, n_frames=4, json_out=Fal
     return make_proposal(str(feedback), script, work, n=n, seed=seed,
                          n_frames=n_frames, json_out=json_out,
                          with_audio=with_audio, no_ledger=no_ledger,
-                         no_intake=no_intake, critic=critic)
+                         no_intake=no_intake, critic=critic,
+                         script_judge=script_judge, script_judge_llm_record=script_judge_llm_record,
+                         script_judge_strict=script_judge_strict, script_path=script_path)
 
 
 def diff(work, rev_a, rev_b, json_out=False):
@@ -1244,6 +1286,12 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=3, help="候选数（默认 3，最少 2）")
     ap.add_argument("--critic", action="store_true",
                     help="附带审美打分（离线启发式 0-100，只用于排序候选，不写 proposal.json）")
+    ap.add_argument("--script-judge", action="store_true", dest="script_judge",
+                    help="生成前剧本四维评审（节奏/口语/新鲜度/结构；advisory：只出结论与改写建议，不改稿、不阻断；写 work/script-judge.json 并随提案留痕）")
+    ap.add_argument("--script-judge-strict", action="store_true", dest="script_judge_strict",
+                    help="剧本评审有 high 级发现（套话/寒暄等）时阻断提案（默认只建议不阻断）")
+    ap.add_argument("--script-judge-llm-record", default="", dest="script_judge_llm_record",
+                    help="可选：离线 LLM 评审记录 JSON（schema/model/at/findings；仅并入参考，不作门禁、不联网）")
     ap.add_argument("--seed", default=None,
                     help="采样种子：给了就逐字节可复现（调试/回归用）；"
                          "不给则每次都不同（默认，满足『每条视频都不一样』）")
@@ -1321,14 +1369,18 @@ def main(argv=None):
             revise(a.work, a.revise, a.script, n=a.n, seed=a.seed,
                    n_frames=a.n_frames, json_out=a.json,
                    with_audio=a.with_audio, no_ledger=a.no_ledger,
-                   no_intake=a.no_intake, critic=a.critic)
+                   no_intake=a.no_intake, critic=a.critic,
+                   script_judge=a.script_judge, script_judge_llm_record=a.script_judge_llm_record,
+                   script_judge_strict=a.script_judge_strict)
             return 0
         if a.brief or os.path.exists(a.script):
             script = _load_script(a.script)
             make_proposal(a.brief, script, a.work, n=a.n, seed=a.seed,
                           n_frames=a.n_frames, json_out=a.json,
                           with_audio=a.with_audio, no_ledger=a.no_ledger,
-                          no_intake=a.no_intake, critic=a.critic)
+                          no_intake=a.no_intake, critic=a.critic,
+                          script_judge=a.script_judge, script_judge_llm_record=a.script_judge_llm_record,
+                          script_judge_strict=a.script_judge_strict, script_path=a.script)
             return 0
         ap.print_help()
         return 0

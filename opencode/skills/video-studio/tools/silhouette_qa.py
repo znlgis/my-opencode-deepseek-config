@@ -651,6 +651,7 @@ def compare_pair(render, design_a, design_b, scene_types):
                      "passed_metrics": [], "metrics": {}, "skip_reason": ""}
         n = min(len(rows_a), len(rows_b))
         errors = []
+        missing_metrics = []
         for m in METRIC_ORDER:
             deltas, missing = [], False
             for i in range(n):
@@ -674,7 +675,10 @@ def compare_pair(render, design_a, design_b, scene_types):
             min_delta = min(deltas) if all_frames else None
             passed = bool(all_frames and min_delta + 1e-9 >= THRESHOLDS[m])
             scene_row["metrics"][m] = {"deltas": deltas, "min": min_delta,
-                                       "need": THRESHOLDS[m], "passed": passed}
+                                       "need": THRESHOLDS[m], "passed": passed,
+                                       "missing": bool(missing)}
+            if missing:
+                missing_metrics.append(m)
             if passed:
                 scene_row["passed_metrics"].append(m)
             elif min_delta is not None:
@@ -690,10 +694,17 @@ def compare_pair(render, design_a, design_b, scene_types):
         if scene_row["passed_metrics"]:
             scene_row["status"] = "pass"
         elif errors:
-            # 有帧渲不出来 / 指标缺值 -> 这一场景没有证据，记 skip 而不是 fail：
+            # 有帧渲不出来 -> 这一场景没有证据，记 skip 而不是 fail：
             # "没量到"不能当成"结构相同"，也不能冤枉改动。
             scene_row["status"] = "skip"
             scene_row["skip_reason"] = "；".join(sorted(set(errors))[:3])
+        elif missing_metrics:
+            # 没有渲染错误但指标缺值（典型：空帧/无前景 → Cx/Cy=None，或 P 长度不一致）。
+            # 文档承诺“指标缺值=skip”，旧实现只从 rec.error 收 errors，缺值场景落到 fail，
+            # 把“没量到”报成“结构不可区分”（--strict 退出码也从 2 变 1）。
+            scene_row["status"] = "skip"
+            scene_row["skip_reason"] = (
+                "指标缺值（%d 帧可判）：%s" % (n, "、".join(missing_metrics)))
         pair["scenes"].append(scene_row)
     passed_rows = [r for r in pair["scenes"] if r["status"] == "pass"]
     if passed_rows:
@@ -1132,6 +1143,22 @@ def selftest(scripts_dir=SCRIPTS, scenes_py=DEFAULT_SCENES_PY):
                        "detail": ("FAIL（符合预期：Δ 全为 0）"
                                   if pair_aa["status"] == "fail" else
                                   "PASS（不符合预期：门禁把同一设计判成可区分，判据有 bug）")})
+        # 4) 指标缺值（空帧无前景→Cx/Cy=None，无 rec.error）必须记 skip 而非 fail。
+        blank = {"metrics": {"F": 0.0, "Cx": None, "Cy": None, "B": 0.0,
+                              "S": 1.0, "P": [0.0] * 9}, "error": None, "frac": 0.5}
+        render_blank = {"A": {"scenes": {"hero": [blank, blank, blank]}},
+                        "B": {"scenes": {"hero": [blank, blank, blank]}}}
+        pair_blank = compare_pair(render_blank, "A", "B", ["hero"])
+        row_blank = pair_blank["scenes"][0]
+        mis_ok = (pair_blank["status"] == "skip" and row_blank["status"] == "skip"
+                  and "Cx" in row_blank.get("skip_reason", "")
+                  and "Cy" in row_blank.get("skip_reason", ""))
+        checks.append({"name": "指标缺值（无 errors）记 skip 且写明原因",
+                       "ok": bool(mis_ok),
+                       "detail": ("skip：%s" % row_blank.get("skip_reason", "")
+                                  if mis_ok else
+                                  "status=%r reason=%r" % (pair_blank["status"],
+                                                              row_blank.get("skip_reason")))})
     except Exception as e:                                  # noqa: BLE001
         checks.append({"name": "自检执行", "ok": False,
                        "detail": "%s: %s" % (type(e).__name__, e)})

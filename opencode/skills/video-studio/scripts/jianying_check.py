@@ -32,6 +32,14 @@ import sys
 
 REQUIRED_TOP = ("canvas_config", "duration", "materials", "tracks", "version")
 BODY_FILES = ("draft_content.json", "draft_meta_info.json", "draft_body.json")
+# 三份 body 的职责不同：剪映真实草稿里 duration/canvas_config 只在 content/body 上，元信息
+# 文件只有 draft_id（无 duration/canvas_config）。所以按文件分别要求关键字段，而不是对每份
+# 统一要求三项；否则拿真实草稿去校验会被误报"缺 duration"。
+_REQUIRED_BODY_KEYS = {
+    "draft_content.json": ("duration", "canvas_config"),
+    "draft_meta_info.json": ("draft_id",),
+    "draft_body.json": ("duration", "canvas_config"),
+}
 
 
 def _setup_stdio():
@@ -99,7 +107,7 @@ def check_draft(doc, *, base_dir="", check_media_paths=True):
         mid = seg.get("material_id")
         if mid is None:
             errors.append("第 %d 个 segment 缺 material_id" % i)
-        elif ids and str(mid) not in ids:
+        elif str(mid) not in ids:
             errors.append("第 %d 个 segment 的 material_id=%r 在 materials 里不存在（剪映会打不开）"
                           % (i, mid))
         tr = seg.get("target_timerange") or {}
@@ -162,19 +170,36 @@ def check_bodies(base_dir):
                 docs[name] = json.load(fh)
         except (OSError, json.JSONDecodeError) as e:
             return dict(ok=False, errors=["%s 读不了：%s" % (name, e)], warns=[], found=found)
-    if len(found) < 2:
-        return dict(ok=True, errors=[],
-                    warns=["只找到 %d 份 body（%s）：一致性没法比（没比 != 通过）"
-                           % (len(found), " / ".join(found) or "无")], found=found)
     errors = []
-    ref = docs[found[0]]
-    for name in found[1:]:
-        d = docs[name]
-        for key in ("duration", "canvas_config"):
-            if key in ref and key in d and ref[key] != d[key]:
-                errors.append("%s 的 %r 与 %s 不一致（%r != %r）"
-                              % (name, key, found[0], d[key], ref[key]))
-    return dict(ok=not errors, errors=errors, warns=[], found=found)
+    for name in found:
+        doc = docs[name]
+        if not isinstance(doc, dict):
+            errors.append("%s 顶层不是对象，无法做一致性校验" % name)
+            continue
+        for key in _REQUIRED_BODY_KEYS.get(name, ()):
+            if key not in doc or doc.get(key) is None:
+                errors.append("%s 缺关键字段 %r（该文件不能参与/通过一致性校验）" % (name, key))
+    if len(found) < 2:
+        warn = ["只找到 %d 份 body（%s）：一致性没法比（没比 != 通过）"
+                % (len(found), " / ".join(found) or "无")]
+        return dict(ok=not errors, errors=errors, warns=warn, found=found)
+    # 只比较双方都有的字段；缺失已在上面按文件类型报过（元信息文件本来就没有 duration/canvas_config）。
+    # draft_id 是"同一草稿"的身份：所有带 draft_id 的 body 都必须一致（旧实现漏了这个 key）。
+    # 不在 draft_content 里强制 draft_id（真实剪映草稿的 content 可以没有），但只要 meta 带了，
+    # 其余带 draft_id 的文件就必须与它相同。
+    warns = []
+    for key in ("draft_id", "duration", "canvas_config"):
+        have = [(name, docs[name][key]) for name in found
+                if isinstance(docs[name], dict) and key in docs[name]]
+        if len(have) >= 2:
+            first_name, first_val = have[0]
+            for name, val in have[1:]:
+                if val != first_val:
+                    errors.append("%s 的 %r 与 %s 不一致（%r != %r）"
+                                  % (name, key, first_name, val, first_val))
+    if not any(isinstance(docs[name], dict) and "draft_id" in docs[name] for name in found):
+        warns.append("所有 body 都没有 draft_id：无法核对是否同一草稿（没比 != 通过）")
+    return dict(ok=not errors, errors=errors, warns=warns, found=found)
 
 
 def _selftest():
@@ -266,6 +291,33 @@ def _selftest():
             r = check_bodies(d)
             assert r["ok"] and r["warns"], "只有一份 body 时必须说没比（没比 != 通过）：%r" % r
 
+    def t_empty_materials_dangling():
+        # materials 为空时 ids 为空集，旧实现 `elif ids and ...` 跳过 -> 悬空引用被放行。
+        d = good()
+        d["materials"] = {}
+        d["tracks"][0]["segments"][0]["material_id"] = "NOPE"
+        r = check_draft(d)
+        assert not r["ok"] and any("不存在" in e for e in r["errors"]), r["errors"]
+
+    def t_bodies_draft_id_mismatch():
+        with tempfile.TemporaryDirectory() as d:
+            meta = {"draft_id": "D-1", "draft_name": "x", "tm_duration": 3_000_000}
+            body = good()
+            body["draft_id"] = "D-2"
+            open(os.path.join(d, "draft_meta_info.json"), "w", encoding="utf-8").write(json.dumps(meta))
+            open(os.path.join(d, "draft_body.json"), "w", encoding="utf-8").write(json.dumps(body))
+            r = check_bodies(d)
+            assert not r["ok"] and any("draft_id" in e for e in r["errors"]), r
+
+    def t_bodies_required_key_missing():
+        with tempfile.TemporaryDirectory() as d:
+            body = good()
+            del body["duration"]
+            open(os.path.join(d, "draft_content.json"), "w", encoding="utf-8").write(json.dumps(body))
+            open(os.path.join(d, "draft_body.json"), "w", encoding="utf-8").write(json.dumps(good()))
+            r = check_bodies(d)
+            assert not r["ok"] and any("缺关键字段" in e for e in r["errors"]), r
+
     for name, fn in [
         ("合法草稿通过", t_good),
         ("浮点 duration 被抓", t_float_duration),
@@ -276,6 +328,9 @@ def _selftest():
         ("materials 路径缺失被抓", t_materials_path_missing),
         ("三份 body 不一致被抓", t_bodies_inconsistent),
         ("body 不足时明说没比", t_bodies_insufficient),
+        ("空 materials 的悬空 material_id 被抓", t_empty_materials_dangling),
+        ("body 间 draft_id 不一致被抓", t_bodies_draft_id_mismatch),
+        ("body 缺关键字段被抓", t_bodies_required_key_missing),
     ]:
         check(name, fn)
     print("-" * 60)

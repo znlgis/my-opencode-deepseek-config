@@ -46,3 +46,8 @@ python <SKILL_DIR>/scripts/changekit.py discard --project . --id <exp-id> --json
 - `previewkit.py` 使用离线合成时间轴与内置 1080p 画布/场景；竖屏或自定义 `scenes.py` 的实际成片效果可能与之不同。`COMPARE.json` 中预览失败/缺失不会冒充通过，且 `prechecks/filmcheck` 只覆盖静态预检和剧本契约。
 - `run` 的候选检查通过 ≠ 成片门禁通过；应用后仍须按正常流程重新渲染受影响部分并验证指纹、签核与审片状态。
 - 实验不改写评审包、台账或签核；正式内容变化后旧签核/回执自动失效的规则继续由既有流程负责。
+
+## 合集（系列）工程里的边界
+
+- 合集工程的单集 `work/design.json` 由 `series.py plan` 从系列锚点派生，**不要用本实验或手改去改它**：偏离必须写 `episodes/<id>/series-overrides.json`（按 strict/balanced/loose 白名单）后重跑 `plan`，否则 S1 风格身份门禁判 fail。详见 [series.md](series.md)。
+- 受控修改实验只覆盖 `film.json` / `work/design.json` 的 JSON 补丁，不处理 `series.json`、`series/style.json`、模板或 `series-overrides.json`；合集级变更请走 `propose`→`confirm`→`plan` 流程。

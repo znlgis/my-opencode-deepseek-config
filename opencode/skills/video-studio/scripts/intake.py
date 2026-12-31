@@ -49,6 +49,12 @@ recommend_mode() 从题材里认"要真实影像"还是"要信息图"，auto 档
 
     # 4) 什么都没答也要能干活（明确 --defaults 才会用推荐项补齐，绝不静默）
     python intake.py --work work --defaults
+
+    # 5) 参考片分支（P0-1，不新增第 9 题）：--ref 或题材里带视频路径 ->
+    #    在 --questions / --finalize / --show 里给出 refbreak.py 拆片命令
+    #    （产出 work/ref/REFERENCE.md；8 题答案与外观 brief 不受影响）
+    python intake.py --work work --questions --json --ref ref.mp4
+    python intake.py --work work --ref ref.mp4 --show
 """
 
 from __future__ import annotations
@@ -56,6 +62,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -510,6 +517,11 @@ def _norm_value(q, raw):
 
 
 def _apply(data, qid, raw):
+    if qid == "reference":
+        # 参考片不是第 9 题：它不参与 8 题必答/外观 brief，只是"先拆片再定路线"的输入。
+        # 允许 --set reference:<path> 与 --ref 两条路都落到同一字段。
+        data["reference"] = str(raw or "").strip()
+        return data["reference"]
     q = _BY_ID.get(qid)
     if q is None:
         raise SystemExit("[intake] 没有这个问题：%r；只有 %s"
@@ -517,6 +529,95 @@ def _apply(data, qid, raw):
     val = _norm_value(q, raw)
     data.setdefault("answers", {})[qid] = val
     return val
+
+
+# ---------------------------------------------------------------- 参考片分支（P0-1）
+# 为什么挂在 intake 而不是新增第 9 题：8 题固定是硬约束（多一题多一轮往返），
+# 参考片通常是一句话里带的路径（"照这条片子的节奏做" + 路径）或 --ref 显式给。
+# 它不参与外观 brief / 必答校验，只负责把用户路由到 refbreak.py 先拆片。
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".ts")
+_REF_TOKEN_RE = re.compile(
+    r"""(?:[A-Za-z]:[\\/][^\s"'，。；、]+|[^\s"'，。；、]+?\.(?:mp4|mov|mkv|webm|avi|m4v|flv|ts))""",
+    re.IGNORECASE)
+
+
+def _clean_ref_token(text):
+    s = str(text or "").strip().strip('"').strip("'").strip("“”‘’")
+    s = s.rstrip("，。；、,;.")
+    return s.strip()
+
+
+def _ref_exists(token, work="."):
+    """参考片路径是否存在：原样 / 相对 cwd / 相对 work 父目录。返回解析后的绝对路径或 ""。"""
+    t = str(token or "").strip()
+    if not t:
+        return ""
+    cands = []
+    if os.path.isabs(t):
+        cands.append(t)
+    else:
+        cands.append(os.path.abspath(t))
+        try:
+            cands.append(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(str(work))), t)))
+        except Exception:                                   # noqa: BLE001
+            pass
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return ""
+
+
+def find_references(data=None, work=".", explicit=""):
+    """找出参考片：--ref / intake.json 的 reference / 题材与补充里带视频扩展名的路径。
+
+    返回 [{"raw", "path", "exists"}]；不修改任何数据。
+    """
+    data = data if isinstance(data, dict) else {}
+    answers = data.get("answers") or {}
+    cands = []
+    if explicit:
+        cands.append(str(explicit).strip())
+    if data.get("reference"):
+        cands.append(str(data["reference"]).strip())
+    blob = " ".join(str(answers.get(k) or "") for k in ("topic", "note"))
+    for m in _REF_TOKEN_RE.finditer(blob):
+        cands.append(_clean_ref_token(m.group(0)))
+    out, seen = [], set()
+    for raw in cands:
+        raw = _clean_ref_token(raw)
+        if not raw or raw.lower() in seen:
+            continue
+        seen.add(raw.lower())
+        path = _ref_exists(raw, work)
+        out.append({"raw": raw, "path": path, "exists": bool(path)})
+    return out
+
+
+def reference_command(ref_path, work):
+    """refbreak 的下一步命令（供 questions/finalize/show 共用，避免多处抄写）。"""
+    p = str(ref_path or "").strip() or "ref.mp4"
+    return ("python <SKILL_DIR>/scripts/refbreak.py --video \"%s\" --work %s"
+            % (p.replace('"', '\\"'), work))
+
+
+def reference_block(data, work, explicit=""):
+    """参考片引导段落（--finalize / --show 打印）；没有参考片返回 []。"""
+    refs = find_references(data, work=work, explicit=explicit)
+    if not refs:
+        return []
+    out = ["参考片（先拆片，再按路线复刻）："]
+    for r in refs[:3]:
+        if r["exists"]:
+            out.append("  [参考片] %s" % r["path"])
+            out.append("    " + reference_command(r["path"], work))
+            out.append("    -> 产出 <work>/ref/REFERENCE.md（L0 卡片 -> L1 概览 -> L2 时间线 -> L3 逐镜；"
+                       "~ 为启发式推断）与 timeline.json；先读 L0/L1，按路线选产线，"
+                       "需要你提供的素材见 user_assets")
+        else:
+            out.append("  [WARN] 参考片路径不存在（先确认文件）：%s" % r["raw"])
+            out.append("    " + reference_command(r["raw"], work))
+    out.append("  参考片不改变 8 题答案；拆片后再定产线与设计（参考 references/reference-remake.md）")
+    return out
 
 
 def duration_answer_text(text, default_mode="at_least"):
@@ -666,7 +767,9 @@ def platform_brief(data):
     """把平台规格翻成一句人话（含安全区与时长上限），给 --finalize 打印与交付前对照。"""
     pid = (data or {}).get("platform") or platform_route(data)
     if not pid:
-        return "投放平台：未识别（按通用规格出片；要按平台规格出片，在 note 里写「发抖音」这类字样）"
+        return ("投放平台：未识别（按通用规格出片，G17 会记 skipped；要按平台规格出片并产出对应发布物料，"
+                "在 note 里写「发B站」「发抖音」这类字样，或出片时传 --platform bilibili。"
+                "B 站发布封面/简介默认在 --stage all 末尾生成，与是否声明平台无关）")
     try:
         import platforms as P
         s = P.spec_for(pid)
@@ -741,6 +844,10 @@ def main(argv=None):
     ap.add_argument("--recommend", nargs="?", const="", default=None, metavar="TEXT",
                     help="按题材推荐制作方式（自己画 / 网上素材剪辑 / 两者结合）；"
                          "不给 TEXT 就用问诊单里已写的题材")
+    ap.add_argument("--ref", default="", metavar="VIDEO",
+                    help="参考片路径（不新增第 9 题）：记录到 intake.json 的 reference，"
+                         "并在 --questions/--finalize/--show 里给出 refbreak.py 拆片命令"
+                         "（产出 work/ref/REFERENCE.md）")
     a = ap.parse_args(argv)
     try:
         _saved = _load(intake_path(a.work)) or {}
@@ -776,6 +883,16 @@ def main(argv=None):
         if a.questions:
             topic = _topic_of(a.work, a.topic)
             rows = question_payload(topic)
+            # 参考片分支（P0-1）：不新增题目，只把"先拆片"的下一步挂到题目包上。
+            _refs = find_references(_saved, work=a.work, explicit=a.ref)
+            ref_info = None
+            if _refs:
+                _r0 = _refs[0]
+                _rp = _r0["path"] or _r0["raw"]
+                ref_info = {"ref": _rp, "exists": _r0["exists"],
+                            "next": reference_command(_rp, a.work),
+                            "dir": os.path.join(a.work, "ref"),
+                            "note": "先跑 refbreak 拆片（work/ref/REFERENCE.md）；参考片不改变 8 题答案"}
             payload = {"schema": SCHEMA, "work": os.path.abspath(a.work),
                        "topic": topic,
                        "instructions": ("把 questions 里的每一题都用 question 一次问完；"
@@ -783,6 +900,8 @@ def main(argv=None):
                                         "把推荐值与理由说给用户听，但用户可以不同意。"
                                         "答完用 --set 写回，再 --finalize。"),
                        "questions": rows}
+            if ref_info:
+                payload["reference"] = ref_info
             if a.json:
                 print(json.dumps(payload, ensure_ascii=False, indent=1))
             else:
@@ -804,6 +923,19 @@ def main(argv=None):
 
         data = _load(intake_path(a.work)) or {"schema": SCHEMA, "work": os.path.abspath(a.work),
                                               "answers": {}, "status": "draft"}
+        # 参考片（P0-1）：--ref 显式给就记进 reference；--set reference:... 走同一字段。
+        if a.ref:
+            data["reference"] = str(a.ref).strip()
+        _refs = find_references(data, work=a.work, explicit=a.ref)
+        if _refs:
+            _r0 = _refs[0]
+            _rp = _r0["path"] or _r0["raw"]
+            data["refRoute"] = {"ref": _rp, "exists": _r0["exists"],
+                                "command": reference_command(_rp, a.work),
+                                "dir": os.path.join(a.work, "ref"),
+                                "next": "refbreak -> work/ref/REFERENCE.md（L0 卡片/L1 概览/L2 时间线/L3 逐镜）"}
+        else:
+            data.pop("refRoute", None)
         old_schema = int(data.get("schema") or 0)
         if (old_schema and old_schema < SCHEMA
                 and not str((data.get("answers") or {}).get("mode") or "").strip()):
@@ -864,6 +996,8 @@ def main(argv=None):
         # 于是"只读检查"会创建并改写 intake.json，连 mode/status 一起覆盖。
         # 只有用户显式带了 --set / --defaults（本次确实要写盘）才落盘；否则 check 模式零写入。
         if not a.check or a.set or a.defaults:
+            # --check 永远只读（连 --ref 也不写盘）；只有显式写答/补齐时才落盘。
+            # 参考片本身在无 --check 的路径（--ref / --set / --show / --finalize）照常随 save 落盘。
             save(a.work, data)
 
         if a.check:
@@ -902,6 +1036,11 @@ def main(argv=None):
                 if resolved == MODE_HYBRID:
                     print("  形态: %s" % (HYBRID_FORM_LABEL(3) if form == 3
                                             else HYBRID_FORM_LABEL(1)))
+                _ref_block = reference_block(data, a.work, explicit=a.ref)
+                if _ref_block:
+                    for ln in _ref_block:
+                        print("  " + ln if ln.startswith("  ") else "  " + ln)
+                    print("  产线下一步（拆片后再按路线执行）：")
                 for ln in _next_steps(resolved, txt, a.work, form=form):
                     print("    " + ln)
             return 0
@@ -909,8 +1048,12 @@ def main(argv=None):
             print(json.dumps(data, ensure_ascii=False, indent=1))
         elif a.show or a.set or a.defaults:
             _human(data, a.work)
+            for ln in reference_block(data, a.work, explicit=a.ref):
+                print("  " + ln if ln.startswith("  ") else "  " + ln)
         else:
             _human(data, a.work)
+            for ln in reference_block(data, a.work, explicit=a.ref):
+                print("  " + ln if ln.startswith("  ") else "  " + ln)
         return 0
     except SystemExit:
         raise

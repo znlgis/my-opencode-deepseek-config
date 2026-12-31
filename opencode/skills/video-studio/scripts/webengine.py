@@ -1695,6 +1695,97 @@ def _nondet_hits(text: str) -> list:
     return hits
 
 
+# ---------------------------------------------------------------- 字体就绪 / CJK 检查（P1-7）
+# 为什么要有它：web 路线最常见的"画面不对"不是逻辑错，而是字体还没加载完 / 系统缺中文字体
+# 导致首帧或整片都是 fallback 或方块。这里在页面里等 document.fonts.ready（带超时），
+# 列出 @font-face 的加载状态，并用 canvas 对"中"与私用区字符做宽度对比给一个 CJK 缺字
+# 启发式提示（不是鉴定；最终仍以实际截图/字节级校验为准）。
+_FONT_READY_JS = r"""
+async (timeoutMs) => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let ready = false;
+  try {
+    if (document.fonts && document.fonts.ready) {
+      await Promise.race([document.fonts.ready.then(() => { ready = true; }),
+                          wait(timeoutMs || 5000)]);
+      if (document.fonts.status === 'loaded') ready = true;
+    }
+  } catch (e) { ready = false; }
+  const faces = [];
+  try {
+    if (document.fonts) {
+      document.fonts.forEach((f) => faces.push({family: f.family, status: f.status,
+                                                 weight: f.weight, style: f.style}));
+    }
+  } catch (e) {}
+  const bodyFont = getComputedStyle(document.body || document.documentElement)
+    .fontFamily || '';
+  let cjk = {ok: null, detail: '未检查', widths: {}};
+  try {
+    const c = document.createElement('canvas');
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.font = '32px ' + (bodyFont || 'sans-serif');
+      const wCjk = ctx.measureText('中').width;
+      const wTofu = ctx.measureText('\uE000').width;
+      cjk = {ok: Math.abs(wCjk - wTofu) > 0.5,
+             detail: (Math.abs(wCjk - wTofu) > 0.5)
+               ? '中文字形宽度与缺字占位不同（疑似有 CJK 字形；仍以截图为准确认）'
+               : '中文字形宽度与缺字占位相同（疑似缺 CJK 字形，检查系统/页面字体）',
+             widths: {cjk: Math.round(wCjk * 100) / 100, pua: Math.round(wTofu * 100) / 100},
+             fontStack: bodyFont};
+    }
+  } catch (e) { cjk = {ok: null, detail: String(e)}; }
+  return {ready, fontsStatus: (document.fonts && document.fonts.status) || '',
+          faces, bodyFont, cjk};
+}
+"""
+
+
+async def _font_ready_async(html_path, *, style=None, width=W, height=H, fps=None,
+                            timeout_ms=5000):
+    url = _to_url(html_path)
+    async with _playwright()() as pw:
+        browser, page, _cdp = await open_page(pw, url, width, height, deterministic=True,
+                                             style=style, fps=fps)
+        try:
+            data = await page.evaluate(_FONT_READY_JS, int(timeout_ms))
+        finally:
+            try:
+                await browser.close()
+            except Exception:                               # noqa: BLE001
+                pass
+    return data
+
+
+def font_ready_report(html_path, *, style=None, width=W, height=H, fps=None,
+                      timeout_ms=5000):
+    """可选：检查 web 页面字体是否就绪、@font-face 加载状态与 CJK 缺字启发式。
+
+    返回 {"ok": bool, "skipped": bool, "ready": bool, "fontsStatus": str,
+          "faces": [...], "bodyFont": str, "cjk": {...}, "reason": str}；
+    playwright 未安装 / 浏览器不可用时 **不抛异常**，返回 skipped=True + reason
+    （门禁三态：没执行 ≠ 通过；需要硬失败的调用方自行检查 skipped）。
+    """
+    _setup_stdout()
+    try:
+        data = asyncio.run(_font_ready_async(html_path, style=style, width=width,
+                                             height=height, fps=fps,
+                                             timeout_ms=timeout_ms))
+    except Exception as exc:                                # noqa: BLE001
+        return {"ok": False, "skipped": True, "ready": False, "fontsStatus": "",
+                "faces": [], "bodyFont": "", "cjk": {"ok": None, "detail": "未检查"},
+                "reason": "%s: %s" % (type(exc).__name__, exc)}
+    data = data if isinstance(data, dict) else {}
+    body_font = str(data.get("bodyFont") or "")
+    return {"ok": bool(data.get("ready")), "skipped": False,
+            "ready": bool(data.get("ready")),
+            "fontsStatus": str(data.get("fontsStatus") or ""),
+            "faces": data.get("faces") or [], "bodyFont": body_font,
+            "cjk": data.get("cjk") or {"ok": None, "detail": "未检查"},
+            "reason": "" if data.get("ready") else "document.fonts.ready 未在超时内完成或页面未就绪"}
+
+
 async def _capture_frames(html_path, frames, deterministic=None):
     """开一个浏览器会话，连续截指定帧，返回 [(帧号, PNG bytes)]。"""
     url = _to_url(html_path)
@@ -2498,6 +2589,13 @@ def _build_parser() -> argparse.ArgumentParser:
     q.add_argument("--deterministic", action="store_const", const=True, default=None)
     _add_style_args(q)
 
+    fc = sub.add_parser("fontcheck", help="字体就绪 / @font-face 状态 / CJK 缺字启发式检查（可选，需 playwright）")
+    fc.add_argument("html", nargs="?", default=str(DEFAULT_HTML))
+    fc.add_argument("--timeout-ms", type=int, default=5000, help="等待 document.fonts.ready 的超时毫秒（默认 5000）")
+    fc.add_argument("--out", default="", help="把结果 JSON 写到这个文件")
+    fc.add_argument("--deterministic", action="store_const", const=True, default=None)
+    _add_style_args(fc, fps=False)
+
     sub.add_parser("selftest", help="跑自检（等价于 --selftest）")
     return ap
 
@@ -2623,6 +2721,21 @@ def main(argv=None) -> int:
             return 2
         print("[done] %s" % out, flush=True)
         return 0
+
+    if args.cmd == "fontcheck":
+        try:
+            result = font_ready_report(args.html, style=style_spec, width=args.width,
+                                       height=args.height, timeout_ms=args.timeout_ms)
+        except (ValueError, TypeError) as exc:
+            print("[错误] %s" % exc, flush=True)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=1), flush=True)
+        if args.out:
+            print("[fontcheck] 详情 → %s" % _json_dump(result, args.out), flush=True)
+        if result.get("skipped"):
+            print("[fontcheck] 未执行（skipped != 通过）：%s" % result.get("reason"), flush=True)
+            return 2
+        return 0 if result.get("ok") else 1
 
     if args.cmd == "textqa":
         try:

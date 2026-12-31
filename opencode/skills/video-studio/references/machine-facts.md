@@ -27,6 +27,7 @@
 | 硬件编码 | h264_amf 127 fps —— **不比 x264 快，体积大 2.5 倍，不用** |
 | 端到端 | 17.47 s 成片（524 帧 + 3 句旁白）编码 4.99 s = **3.5× 实时** |
 | 实测渲染 | PIL 中等复杂度场景 **40–54 fps**（1080p30）；自带示例片 **68–82 fps**（多次实测区间） |
+| 背景静态化收益 | 自写渲染器把逐帧扫光改为按相位时间平均的**静态预烘焙光场**后：55,274 帧 ×8 jobs 墙钟 **520s → 282s**；成片码率 **2.94 → 0.61 Mbps**（静态暗底熵低，VMAF 仍 97+）；另省每帧三组 exp+resize+ImageChops.add（配方见 scene-authoring.md §12） |
 | 磁盘 | 当时约 C 300 GB / D 520 GB（会持续变动，别当基准） |
 
 ### 各模块实测（同机）
@@ -74,7 +75,7 @@ Pillow 路线：  墙钟秒数 ≈ 帧数 / 40 / 并行度 + 30%  余量
 
 ```bash
 cd <SKILL_DIR>/scripts
-python selfcheck.py                  # 141 条断言；FAIL 就照提示修环境
+python selfcheck.py                  # 150 条断言；FAIL 就照提示修环境
 python sfxkit.py --selftest          # 音效库（可选模块，装了才跑）
 python musicgen.py --selftest        # 配乐编排器（参数化）
 python scorekit.py --selftest        # 配乐合成原语（不是配乐引擎）
@@ -88,7 +89,7 @@ selfcheck 自己造测试信号、现场调 ffmpeg 编码，**不联网、不依
 报错信息直接写该改哪里。可选模块缺失时 selfcheck 标 `SKIP` 而不是 FAIL——
 **别把"没装可选件"和"坏了"混为一谈**。
 
-> **可用性判据只有 selfcheck**：本收编版没有上游的 `tools/ci_check.py`（仓库发包体检）；
+> **可用性判据只有 selfcheck**：本收编版没有上游的 `tools/ci_check.py`（仓库分发体检）；
 > `film.json` / `footage.json` 的契约校验
 > 直接用 `scripts/filmcheck.py` 与 `footagekit.load_footage`，规则只有一份真源
-> ——素材剪辑线的契约同样只有一份真源（见 [references/footage.md](footage.md)）。
+>——素材剪辑线的契约同样只有一份真源（见 [references/footage.md](footage.md)）。

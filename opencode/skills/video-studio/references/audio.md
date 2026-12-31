@@ -482,8 +482,8 @@ D 组构造"有人声段 + 间隙"，量人声段旁白/背景响度差。任何
 ### 13.4 改音频代码后的自检清单
 
 1. `python <SKILL_DIR>/tools/audio_similarity.py --strict` —— A/B/C/D 四组达标。
-2. `python <SKILL_DIR>/scripts/selfcheck.py` —— **141 条**全 PASS（第 33 条盯内容派生 seed、第 35–38 条盯旁白优先，第 39 条盯音频边界）。
-3. `python musicgen.py --selftest` / `python sfxkit.py --selftest` —— 各自全 PASS（musicgen 的 26 项覆盖编排与确定性）。
+2. `python <SKILL_DIR>/scripts/selfcheck.py` —— **150 条**全 PASS（第 33 条盯内容派生 seed、第 35–38 条盯旁白优先，第 39 条盯音频边界）。
+3. `python musicgen.py --selftest` / `python sfxkit.py --selftest` —— 各自全 PASS（musicgen 的 27 项覆盖编排与确定性）。
 4. 改 `assets/scenes.py` 的 `cues()` 后，跑一次 `--stage cues` 看类型分布是否覆盖 hook/body/quote/outro。
 
 ## 附：SKILL.md 正文迁入（原 5.1-5.4 三层声音 / 提示点 / 配乐 / 音效）
@@ -627,3 +627,218 @@ python -c "import sfxkit; print(sfxkit.render('whoosh', dur=1.2).shape)"
   代码里**没有压缩器**（想加请自行在 `mix_film` 之后接），所以也不存在"压太狠"的问题；
   要让重击前后有能量差，靠的是配乐分段 energy 与 `suck()`，不是压缩。
 - 成片音轨必须 48 kHz（`mux` 已显式 `-ar 48000`，selfcheck 第 12 条守着）。
+
+## 读音词典与自定义 TTS 后端（schema 4.1+ 扩展）
+
+- `tts.pronunciations`（对象 `{显示词: 合成词}`，也支持 from/to 列表）：只改合成语音，不改字幕/屏幕显示文本。例如 `{"伟景行":"伟景航"}`；修改词典会使对应句子缓存失效。
+- `tts.backend_module`：本地 `.py` 模块路径（默认不加载，仅显式配置才启用）。模块可导出 `tts(text, out_mp3, *, voice, rate, pitch, volume, trim, trim_db, words)`，或实现 `register()` 调用 `filmkit.register_tts_backend()`；配合 `tts.backend` 选择名称。
+- `tts.voice` 覆盖 design/顶层声线（design.audio.voice < tts.voice < lines[].voice）；有冻结 design 时顶层 `voice` 单值会被 filmcheck 以 `removed_voice_string` 提前拦截。
+- 缓存键已含 backend 名与读音后的语音文本；普通 `render --stage tts` 不会把上一版不同词典/后端的音频误当缓存。
+
+## 外部调用纪律：请求指纹 / 写前 claim / 未知阻塞 / 回执（P0-7）
+
+> 模块：`scripts/callledger.py`（纯标准库）。接线：`filmkit.tts()/tts_batch()`（默认自动生效）、
+> `llmroute.py --record`（回执随成本账本落盘）。理念参考 Orkas-VideoStudio（MIT）与 VideoLingo（Apache-2.0）公开文档，
+> 本项目净室重写。
+
+### 为什么
+
+外部调用（edge-tts / 本地 TTS / LLM）只有两种结果：**确定成功**或**确定失败**之外，还有第三种——
+**请求已经发出，但结果未知**（超时、断流、进程崩溃）。把它当失败自动重试，可能重复扣费/重复计费；
+并发时两个线程同时发现缓存缺失，也会各发一次。所以需要：规范化请求指纹 + 派发前 claim +
+结果未知阻塞不自动重放 + 回执随产出。
+
+### 账本长什么样（默认 `work/callclaims/`）
+
+    work/callclaims/
+      claims/<sha256>.json       进行中的调用（O_CREAT|O_EXCL 原子创建；并发只有一个成功）
+      receipts/<sha256>.json     成功回执：key / kind / target / request（规范化 JSON）/ at / atText /
+                                 outputs[{path,name,bytes,sha256,exists}] / outputSha256 / extra（含 dur 等）
+      unknown/<sha256>.json      结果未知标记：error、request、output、at；存在即阻塞该请求
+      resolved/<sha256>.json     人工解除审计：note、clearedUnknown、clearedClaim
+      known_failures.jsonl       确定性失败流水（仅审计，不阻塞）
+
+- **请求键** = sha256(规范化 JSON)：`callledger.normalize_request(kind, params, target)` +
+  `canonical_json()`（键排序、紧凑分隔符、浮点 6 位、整数等价浮点归一、密钥类字段脱敏）→ `request_key()` 64 位十六进制。
+  TTS 的 params：`text/spoken_text, voice, rate, pitch, volume, trim, trim_db, backend`（另加 `backend_module` 基名、
+  本地后端 `local_config` 配置指纹）；`target` = 输出文件名（如 `l01.mp3`）——两句相同台词落在不同行各用各的
+  claim，不会互相阻塞；同一行重复调用才是"同一请求"。时间/重试次数/线程数不进键。
+- `filmkit.tts()` 在**现有缓存命中判断之后**才 claim：缓存命中直接返回旧音频（不碰账本，不重新联网）；
+  缓存未命中才 `claim()` → 派发 → 成功后 `finish()` 写回执并释放 claim。账本不可写时退化为旧行为（打 WARN），
+  但 `CallBlocked`（unknown/已有 claim）**原样抛出**，不会被吞掉。
+- 边界映射（filmkit 的异常分流）：
+
+| 情形 | 处理 | 后续 |
+| --- | --- | --- |
+| 未注册后端 / 已知配置错误（`KnownCallError`：缺可执行文件、缺配置等） | `fail_known()` 释放 claim，不写 unknown | 修好环境可直接重试 |
+| edge 在 import 阶段失败（没装 edge_tts） | 记 `known_failures`，不写 unknown | 装好依赖可直接重试 |
+| 已派发但重试耗尽仍失败（网络/服务端异常） | `mark_unknown()` 写 unknown + 释放 claim，抛 RuntimeError（含解除命令） | 同请求自动重放被阻塞，必须人工 `--resolve` |
+| 音频已缓存、仅词级时间戳拿不到（words 降级） | 释放 claim（不写 unknown），返回旧音频 + `words_ok=False` | 下次补词级时再派发 |
+| 合成成功但后处理（decode/trim/meta）失败 | 释放 claim（不写 unknown），报错可重跑 | 音频已在，重跑会重新合成（free 端点无重复扣费） |
+| 后端返回缺 path/dur | 按结果未知处理（unknown） | 人工确认后 `--resolve` |
+
+### 怎么解除 unknown（避免"卡死无出路"）
+
+错误信息里会带可直接照抄的命令（`<root>` 是账本目录，`<key>` 是 64 位哈希，可只给前 8+ 位唯一前缀）：
+
+    python <SKILL_DIR>/scripts/callledger.py --root work/callclaims --list
+    python <SKILL_DIR>/scripts/callledger.py --root work/callclaims --resolve <key> --note "确认上次未扣费，可重试"
+    python <SKILL_DIR>/scripts/callledger.py --root work/callclaims --clear-claim <key>   # 只清残留 claim
+    python <SKILL_DIR>/scripts/callledger.py --root work/callclaims --status '<request JSON 或文件>'
+    python <SKILL_DIR>/scripts/callledger.py --root work/callclaims --verify '<request JSON 或文件>' [--output path]
+
+- `--resolve`：人工确认可重试后清除 unknown+claim 并写 `resolved/` 审计；之后同请求可再次 claim。
+- `--clear-claim`：只清残留 claim（进程崩溃后），不解除 unknown。
+- `--list` 非 JSON 输出在有 unknown 时退出 1（方便脚本发现阻塞）；`--resolve` 没找到标记退出 1。
+- Python API：`callledger.claim/finish/fail_known/mark_unknown/resolve/clear_claim/status/list_ledger/
+  receipt_valid/is_reusable`；`CallBlocked`（`RuntimeError` 子类）带 `.key/.state/.root`；
+  `KnownCallError` 供自定义后端声明"确定性失败，可直接重试"。
+- 复用判据 `is_reusable(root, request, output_path)`：请求严格相同 + 回执里每个输出文件存在且 sha256 一致
+  （请求变了、输出被改/被删都判不可复用）。当前 TTS 缓存仍以原有 `tts_key_v2` + meta 为准（不破坏旧缓存）；
+  `receipt_valid/is_reusable` 供需要"精确请求复用"的调用方使用。
+- `llmroute.py --record`：原有成本账本字段不变，新增 `requestHash` 与 `callReceipt`（相对 work 的
+  `callclaims/receipts/<key>.json`）；回执含 `kind:"llm"`、请求参数（stage/tier/impl/provider/contentHash/
+  inputTokens/outputTokens/files[sha1]）、输出文件 sha256（若有 `--output-file`）、`extra.recordSha256`。
+  `--dry-run` 仍零写盘（不写成本账本也不写回执）。注意：llmroute 记的是调用**之后**的成本账，不经过
+  claim；需要派发前 claim/unknown 阻塞的调用方请直接用 callledger。
+
+### 外部音乐/音效的来源与许可字段（供 gates 接线；schema 提案）
+
+现有 `tools/asset_license.py` 认 `film.json` 的 `assets.audio[]`：
+
+    "assets": {"audio": [{
+        "path": "bgm/theme.mp3",          // 相对 film.json 所在目录或绝对路径（示例）
+        "title": "Theme", "author": "…",
+        "source": "https://… 或 自有/委托说明",
+        "license": "CC-BY-4.0",           // SPDX 风格；自定义写 other:<说明> 并显式写 commercial
+        "commercial": true,               // 仅 other: 必须；布尔值，不接受字符串
+        "credit_required": false          // 可选覆盖
+    }]}
+
+本次新增的校验入口（不改 gates.py，由 lead 接线）：
+
+- `callledger.media_license_report(film, base_dir="")` / 别名 `media_license_gate(film, base_dir="")`：
+  返回三态 `{status: "pass"|"fail"|"skipped", ok, detail, errors, warnings, entries, needs_credit,
+  declared, engine}`。优先复用 `tools/asset_license.py`（`check_entry/needs_credit`，`engine="asset_license"`）；
+  技能目录被单独拷走、缺该工具时退回内嵌最小校验（`engine="embedded-minimal"`，字段/SPDX 表同口径）。
+  - `assets.audio` 为空且没有声明外部配乐：`skipped`（**没登记 ≠ 通过**；全程序化合成则本就无需授权；
+    用了外部素材必须登记）。
+  - 有登记且全部通过：`pass`（`needs_credit` 列出需署名条目）。
+  - 缺字段 / 授权不可商用却写 `commercial=true` / 不认识的授权：`fail`（errors 逐条）。
+  - **外部配乐声明**：`music.mode` 为 `file/external/provided` 或显式写 `music.file`（或
+    `design.audio.music.file`）时，`assets.audio` 里必须有对应登记（按文件名/stem 匹配或任一条目）；
+    否则 `fail`——"用了外部音乐却没出处"不能静默放过。
+  - 登记了但文件不存在：warning（交付前必须补齐）。
+- CLI：`python callledger.py --check-media-license film.json [--base-dir DIR] [--json]`；
+  `status=fail` 退出 1；`skipped` 退出 0（调用方按自己的严格度决定是否把 skipped 视为未通过）。
+- 建议门禁接线（lead）：在 G 系列里新增 advisory 门禁或在 `gates.py` 里读取
+  `callledger.media_license_gate(script, base_dir=...)`；`status=="fail"` 可作阻断（授权缺项与 F5 同口径），
+  `skipped` 按三态语义记录，不要静默当 pass。若在 filmcheck 的 `SCRIPT_SPEC` 增加
+  `assets.audio[]` 的 schema 描述，字段与上表一致即可（`path/title/author/source/license/commercial/credit_required`）。
+  可选：`music.source`/`music.license` 作为简写——但**单一真源**仍是 `assets.audio[]`，避免两处漂移。
+
+## 可选本地 TTS 后端（P1-5）
+
+> 模块：`scripts/tts_local.py`（仅标准库 + 可选 numpy 用于 WAV trim；不引入任何 TTS Python 库）。
+> **默认仍是 edge**；本地后端只在 `film.json` 显式写 `tts.backend` 为 `"local"` / `"local:piper"` /
+> `"local:kokoro"` 时才启用。本机没装 piper/kokoro 也没配命令时报清晰错误（`KnownCallError`，只释放 claim、
+> 不写 unknown），绝不静默降级或联网。
+
+### 配置方式（按优先级）
+
+1. 环境变量命令模板 `VS_TTS_LOCAL_CMD`（或其引擎专属版本 `VS_PIPER_CMD` / `VS_KOKORO_CMD`）：
+   列表形式用 JSON 数组字符串（推荐，路径含空格也稳）：`["C:\\tools\\piper.exe","--model","C:\\models\\zh_CN-huayan-medium.onnx","--output_file","{out}"]`；
+   或普通字符串模板（按词法拆 argv，**不经过 shell**；Windows 支持引号包路径）。
+2. 每项目配置 `<work>/tts_local.json`（随项目走，不污染环境变量）：
+
+       {"cmd": ["piper", "--model", "models/zh_CN-huayan-medium.onnx", "--output_file", "{out}"],
+        "engine": "piper", "timeout": 300, "voices": {"zh_CN-huayan-medium": "models/zh_CN-huayan-medium.onnx"}}
+
+3. 自动探测（尽力而为）：`--` 环境变量均未给、无 `cmd` 时，`local` 依次试 piper → kokoro；
+   `local:piper` / `local:kokoro` 只试对应引擎。
+   - **piper**：PATH 里有 `piper` 且能解析到模型（`VS_PIPER_MODEL` / `work/tts_local.json` 的
+     `piper.model` 或 `voices[voice]` / voice 本身是 `.onnx` 路径）→ `piper --model <model> --output_file {out}`。
+     找到 piper 但没有模型 → 明确报缺模型并给配置指引。
+   - **kokoro**：PATH 里有 `kokoro` / `kokoro-tts` → 默认模板 `kokoro --voice {voice} --output {out}`。
+     不同版本 kokoro CLI 参数可能不同：探测不适用时请显式配 `VS_KOKORO_CMD` / `VS_TTS_LOCAL_CMD`。
+   - 优先级：显式 `env` 命令 > `work/tts_local.json` 的 `cmd`（engine 需与 backend hint 匹配或为 generic）> 自动探测。
+
+### 命令模板占位符
+
+| 占位符 | 含义 |
+| --- | --- |
+| `{out}` / `{wav}` | 输出 WAV 路径（`<out_mp3 去扩展名>.local.wav`）；命令把音频写到这里 |
+| `{text}` | 朗读文本（含空格/引号时用 JSON 列表模板，或在模板里**不写** `{text}` 让文本走 stdin） |
+| `{voice}` `{rate}` `{pitch}` `{volume}` | 声线 id 与原始参数串（`+0%` / `+0Hz` / `+0%`） |
+
+- 模板里没有 `{text}` 时，文本以 UTF-8 写入子进程 stdin（你的脚本请用 `sys.stdin.buffer.read().decode("utf-8")`）。
+- 命令退出码非 0 / 超时 / 没有产出有效音频 → `KnownCallError`（带 stderr 摘要），filmkit 只释放 claim，
+  不写 unknown；修好后可直接重试。超时默认 300s（`work/tts_local.json` 的 `timeout` 或 `VS_TTS_LOCAL_TIMEOUT`）。
+- 输出容器：**WAV 最稳**（标准库直接测时长/裁剪，不依赖 ffmpeg）；非 WAV（mp3 等）回退到 filmkit 解码测时长，
+  无 ffmpeg 时报清晰错误。
+- 裁剪：`trim=true` 时对 WAV 做首尾静音裁剪（`trim_db` 默认 -42 dB，保留 80ms），输出
+  `<stem>.trim.wav` 并返回 `trimmed=true`；`trim=false` 返回原 WAV。
+- **词级时间戳**：本地引擎不提供词级事件 → 始终返回 `words=[]`、`words_ok=False`，meta 记
+  `local_engine/local_cmd_source`；词级门禁据 `words_ok` 记 skipped（诚实标注，不伪造）。若需要词级字幕，
+  仍用 edge 或后续 forced-aligner。
+- 回执/请求键：本地后端的规范化请求带 `local_config`（命令模板/引擎/voices 配置的 sha256 前 16 位，
+  `tts_local.config_fingerprint()`）。**注意**：现有音频缓存键 `tts_key_v2` 不含本地配置指纹（为兼容旧缓存），
+  换了本地命令后若想强制重合成，请改 `tts.backend` 名（如 `local:piper` ↔ `local:kokoro`）或
+  `render --stage tts --force-tts` 清缓存。
+
+### 声线与本地后端（voicekit）
+
+- 默认（edge）仍严格校验 edge voice id（形如 `zh-CN-YunxiNeural`），错误信息与行为不变。
+- 当 `film.json` 的 `tts.backend` 显式是本地后端（`local` / `local:*`）时，`voicekit.voice_plan()` 放宽为
+  **本地声线 id**：非空、无空白/控制字符、长度 ≤128、字符集 `[A-Za-z0-9._-:@/+]`（如 `zh_CN-huayan-medium`）。
+  `design.audio.voice`（`mode:"local"` + `id`/`map`）、`tts.voice`、`lines[].voice` 均可写本地 id；
+  edge id 在 local 后端下也放行（方便混用/迁移）。计划里会标 `local_backend` 与 `unmeasured_voice`：
+  本地声线不在 `VOICE_LOUDNESS` 表里，响度补偿按 0 dB（不猜），换声线后请按成片实测（`qa_metrics`/听感）再调
+  `gain_db`/混音。`voicekit.calibrate_voice()` 只测 edge，本地声线返回 `measured=False`（不联网、不伪造）。
+- 相关 API：`voicekit.is_local_backend(backend)`、`voicekit.is_local_voice(name, backend="local")`、
+  `voicekit.is_valid_voice(name, backend)`；旧 `is_edge_voice` 语义不变。
+
+### 配音时长适配：`tts_local.fit_tts_to_slot()`（纯函数，为未来配音线准备）
+
+一句 TTS 实测时长 `actual_s` vs 字幕/镜头/配音窗口目标 `target_s`：
+
+    ratio        = target_s / actual_s          # 目标/实际；时间轴缩放因子
+    speed_factor = actual_s / target_s          # 播放速度因子（= 1/ratio）
+    rate_pct     = (speed_factor - 1) * 100     # 给 TTS 的语速建议（近似线性）
+    word_time_scale = ratio                      # 变速后词级时间戳同乘
+
+决策（`fit_tts_to_slot(actual_s, target_s, tolerance_s=0.08, ratio_tolerance=1.02,
+min_stretch=0.80, max_stretch=1.25, max_step_pct=25, rate_min_pct=-30, rate_max_pct=50, max_regens=3)`）：
+
+1. `|actual - target| <= tolerance_s` 或 `1/ratio_tolerance <= ratio <= ratio_tolerance` → `action="accept"`；
+2. `min_stretch <= ratio <= max_stretch`（且不在容差内）→ `action="stretch"`：时间轴与词级时间戳按
+   `stretch_ratio=ratio` 缩放（不重新合成）；`word_time_scale=ratio`；
+3. 否则 → `action="regen"`：给 TTS 的 `regen_rate_pct` = `rate_pct` 夹到 `[rate_min_pct, rate_max_pct]`，
+   按 `max_step_pct` 拆成最多 `max_regens` 步的累计目标 `rate_steps`（如 `+40%` → `[25.0, 40.0]`），
+   每步重合成后用实测时长再调一次；`word_time_scale=0`。
+
+返回值含 `actual_s/target_s/diff_s/ratio/speed_factor/rate_pct/within_tolerance/action/reason/stretch_ratio/
+regen_target_s/regen_rate_pct/rate_steps/word_time_scale/formula`；传 `words=[{text,start,dur,end}]` 时另附
+`scaled_words`（accept/stretch 下按 ratio 缩放，不改入参）。`actual_s/target_s` 非正或非有限 → `ValueError`。
+
+示例：实测 5.0s，槽位 5.5s → `ratio=1.1`，在 `[0.80, 1.25]` 内 → `stretch`，`stretch_ratio=1.1`，
+`word_time_scale=1.1`；若槽位只有 3.2s → `ratio=0.64` 超下限 → `regen`，`rate_pct≈+56.25%` 夹到
+`+50%`，`rate_steps=[25.0, 50.0]`。
+注意：这只是**计划/建议**（当前渲染链路未自动变速或二次合成）；真要落地配音线时，变速后的实测时长仍是
+唯一权威，需重新跑时间轴与门禁；`stretch` 对语速/音高的听感影响需在真实片单标定。
+
+### 接线与测试（给维护者）
+
+- **render.py 无需改动**：`st_tts` 已把 `tts.backend` 传给 `tts_batch`；filmkit 在选中 `local*` 时懒加载
+  `tts_local` 并 `ensure_registered(filmkit)`，注册 `local/local:piper/local:kokoro` 三个后端（edge 仍为默认，
+  `tts_backend_names()` 首位不变）。`tts.local_cmd` 若想直接写进 film.json，需 lead 在 render.st_tts 把
+  `tts.local_cmd` 写入 `work/tts_local.json`（或设置 `VS_TTS_LOCAL_CMD`）；在此之前推荐用环境变量/工作区配置文件。
+  另需 lead 在 filmcheck 的 `SCRIPT_SPEC.tts.props` 补 `local_cmd`（以及可选 `local_engine`/`local_timeout`）
+  以避免未知键警告（当前未知键仅 WARN，不会硬失败）。
+- **收编版说明**：`scripts/tts_local.py`、`scripts/callledger.py`、`references/reference-remake.md`、
+  `references/sourcelint.md` 已随本收编版分发并在 SKILL.md 点名；上游仓库级的 `tools/*_selftest.py`
+  与 `ci_check` 登记项不随本收编版分发。
+- **测试**：`python <SKILL_DIR>/scripts/filmkit.py --selftest`、`voicekit.py --selftest`、
+  `llmroute.py --selftest` 仍须通过；`callledger` / `tts_local` 的契约由 `selfcheck` 与出片链路覆盖。
+- **已知限制**：本地后端无词级时间戳；`fit_tts_to_slot` 仅提供计划不自动改片；`tts_key_v2` 不含本地配置指纹；
+  `llmroute --record` 只有事后回执、无派发前 claim；`media_license_gate` 尚未接进 `gates.py`（由 lead 接线）。

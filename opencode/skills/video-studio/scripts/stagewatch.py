@@ -120,6 +120,121 @@ RERUN_HINT = {
     "review":  "python render.py --stage review",
 }
 
+# P1-2：最小重做集（按 STAGE_ORDER 排序；比 RERUN_HINT 的启发式更精确，供 stale_reasons 用）。
+# RERUN_HINT 保持原样（selfcheck 断言 editlist 在 cues/layout/tts/style/qa 的重跑串里）；
+# 这里按依赖闭包给出真正需要重跑的 stage，不靠字符串拼接。
+MINIMAL_STAGES = {
+    "style":   ["style", "tts", "layout", "cues", "score", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+    "tts":     ["tts", "layout", "cues", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+    "layout":  ["layout", "cues", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+    "cues":    ["cues", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+    "score":   ["score", "beats", "audio", "mux", "qa"],
+    "beats":   ["beats", "cues", "sfx", "audio", "frames", "mux", "qa"],
+    "sfx":     ["sfx", "audio", "mux", "qa"],
+    "audio":   ["audio", "mux", "qa"],
+    "frames":  ["frames", "mux", "qa"],
+    "mux":     ["mux", "qa"],
+    "qa":      ["qa", "editlist"],
+    "editlist": ["editlist"],
+    "jianying": ["jianying"],
+    "stills":  ["stills"],
+    "review":  ["review"],
+    # 源头名别名（stale_reasons 按源文件解释时可直接查）：
+    "design":  ["style", "tts", "layout", "cues", "score", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+    "scenes":  ["frames", "mux", "qa"],
+    "script":  ["style", "tts", "layout", "cues", "score", "sfx", "audio", "frames", "mux", "qa", "editlist"],
+}
+
+# P1-2：依赖级失鲜解释。key = source/input 名或 "src:<stage>"；value = (改了什么, 失效资产)。
+# 写的是人话，但背后对应 STAGE_IO 的真实依赖（改哪一类输入 -> 哪些资产/阶段作废）。
+REASON_TABLE = {
+    "script":   ("剧本 film.json 改了（台词/停留/声线/画面字段）", "TTS 与时间轴、字幕、配乐分段、音效、混音、画面、成片、QA"),
+    "scenes":   ("画面代码 scenes.py / scenes 改了", "全部画面帧与成片、QA 参考帧（音轨可复用）"),
+    "design":   ("设计 design.json（或人工覆盖层 overrides.json）改了", "style/声线/配乐/画面/QA（通常是整链）"),
+    "style":    ("style.json（声线/主题/配乐参数解析结果）变了", "TTS、时间轴、配乐、音效、混音、画面、成片、QA"),
+    "tts.json": ("逐句配音（文本/实测时长）变了", "时间轴、字幕、音效落位、混音、画面、成片、QA"),
+    "voice_plan.json": ("声线计划变了", "TTS 分句与音色、时间轴、混音、QA"),
+    "timeline.json": ("时间轴（每段时长/帧号/字幕窗口）变了", "音效落位、配乐卡点、画面帧、成片、QA"),
+    "cues.json": ("音效/提示点表变了", "sfx.wav、混音、成片、QA、editlist（剪辑表音效列）"),
+    "music.wav": ("配乐变了", "节拍网格、混音、成片、QA"),
+    "sfx.wav":  ("音效轨变了", "混音、成片、QA"),
+    "audio.wav": ("混音/母带变了", "成片、QA（画面不需重渲）"),
+    "silent.mp4": ("无声底片变了", "成片、QA"),
+    "gates.json": ("门禁结论变了", "QC-REPORT 与评审包（review 回执会因门禁摘要变化而过期）"),
+    "design.json": ("work/design.json 变了", "style/声线/配乐/画面/QA"),
+    "overrides.json": ("人工覆盖层 work/overrides.json 变了", "渲染参数/内容指纹（改覆盖 = 内容变，旧签核/回执失效）"),
+}
+
+
+def invalidation_closure(stage):
+    """从 STAGE_IO 依赖图求 stage 失效后的传递闭包（最小重做集，按 STAGE_ORDER 排序）。"""
+    stage = str(stage)
+    if stage not in STAGE_IO:
+        return []
+    changed = {stage}
+    loop = True
+    while loop:
+        loop = False
+        for st, io in STAGE_IO.items():
+            if st in changed:
+                continue
+            produced = set()
+            for other in changed:
+                produced |= set((STAGE_IO.get(other) or {}).get("outputs") or [])
+            if produced & set(io.get("inputs") or []):
+                changed.add(st)
+                loop = True
+    return [s for s in STAGE_ORDER if s in changed]
+
+
+def minimal_rerun(stage):
+    """stage 过时后的最小重跑列表（优先 MINIMAL_STAGES；否则按依赖闭包）。"""
+    st = str(stage)
+    if st in MINIMAL_STAGES:
+        return list(MINIMAL_STAGES[st])
+    return invalidation_closure(st) or ([st] if st in STAGE_IO else [])
+
+
+def _explain_issue(stage, issue):
+    """把一条 check 问题翻成人类可读的失鲜原因 + 最小重做集（不改变 issue 本身）。"""
+    kind = str(issue.get("kind") or "")
+    file = str(issue.get("file") or "")
+    label, invalidates = REASON_TABLE.get(file, ("", ""))
+    if not label:
+        if kind == "output-missing":
+            label, invalidates = "本阶段产物不见了（被删/被挪/磁盘满）", "本阶段与其下游"
+        elif kind == "no-manifest":
+            label, invalidates = "本阶段有产物但没有 manifest 记录（旧版/手改/复制来的 work）", "无法证明产物对应本版输入"
+        elif kind == "manifest-broken":
+            label, invalidates = "manifest.json 损坏", "新鲜度检查没执行（不能当一切新鲜）"
+        else:
+            label, invalidates = "上游输入变了", "本阶段与其下游"
+    stages = minimal_rerun(stage)
+    cmd = "python render.py --stage " + " ".join(stages) if stages else (issue.get("rerun") or "")
+    out = {"stage": str(stage), "kind": kind, "file": file or None, "changed": label,
+           "invalidates": invalidates, "minimalStages": stages, "minimalRerun": cmd,
+           "soft": bool(issue.get("soft")), "reason": issue.get("reason") or ""}
+    # 分段续渲提示：只有 frames/audio 这类有分块的阶段才提
+    if "frames" in stages and str(stage) in ("frames", "design", "scenes", "script", "style", "timeline", "layout"):
+        out["segmentsHint"] = ("改的是全片输入（design/scenes/剧本/时间轴）→ 需整片重渲；"
+                               "改单句台词/单段时 --resume 会按段指纹只重渲失效段，"
+                               "已证明过时的段用 --jobs N --only-stale 只补坏段")
+    return out
+
+
+def stale_reasons(work, stages=None, sources=None, self_built=False, pending=()):
+    """P1-2：人类可读的失鲜原因 + 最小重做集（含精确最小重跑命令）。
+
+    返回 [{stage, kind, file, changed, invalidates, minimalStages, minimalRerun, soft, reason, ...}]。
+    与 explain() 的 issues 一一对应；空列表 = 按 manifest 没有失鲜。
+    """
+    rows = explain(work, stages=stages, sources=sources, self_built=self_built, pending=pending)
+    out = []
+    for r in rows:
+        for it in r.get("issues") or []:
+            out.append(_explain_issue(r["stage"], it))
+    return out
+
 
 def _fp(path, work):
     """文件指纹：缺失 -> 'missing'；>8MB 用 size+mtime（快），否则 sha1（准）。"""
@@ -381,9 +496,11 @@ def explain(work, stages=None, sources=None, self_built=False, pending=()):
             continue
         rec = (d.get("stages") or {}).get(st)
         issues = check(work, st, sources, self_built=self_built, pending=pending)
+        # P1-2：每条 issue 附带人类可读失鲜原因 + 最小重做集（只增字段，不改 issues 原结构）
+        reasons = [_explain_issue(st, it) for it in issues]
         rows.append(dict(stage=st, recorded=bool(rec),
                          at=(rec or {}).get("atText", ""),
-                         issues=issues))
+                         issues=issues, stale_reasons=reasons))
     return rows
 
 
@@ -484,6 +601,12 @@ if __name__ == "__main__":
             print("     -", it["reason"])
             if it.get("rerun"):
                 print("       最小重跑:", it["rerun"])
+        for sr in r.get("stale_reasons") or []:
+            print("       失鲜原因: %s -> 失效: %s" % (sr.get("changed"), sr.get("invalidates")))
+            if sr.get("minimalRerun") and sr["minimalRerun"] != (r.get("issues") or [{}])[0].get("rerun"):
+                print("       最小重做集:", sr["minimalRerun"])
+            if sr.get("segmentsHint"):
+                print("       分段提示:", sr["segmentsHint"])
     print()
     if bad:
         print("%d 个阶段过时。只想看某个：--stage <名字>；打印机读：--json" % bad)

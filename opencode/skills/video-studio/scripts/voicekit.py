@@ -33,9 +33,12 @@ VOICE_LOUDNESS（没有任何身份含义）。
 声线从哪来（高到低）
 --------------------
   lines[].voice（显式 edge id）
-  > script.voice.map / design.audio.voice.map 的 kind 映射
-  > style_plan["voice"]["map"][kind]（风格包 / designkit.design_to_plan）
-  > script.voice.id / design.audio.voice.id / style_plan["voice"]["default"]（主声线）
+  > tts.voice：一旦给出（id 或 map 任一），整体接管声线层 —— map 按 kind 覆盖，
+    id/default 作主声线；design/style/旧 script.voice 的 map 不再兜底（避免“配了
+    tts.voice 却仍混进 design 的 map”）。tts.voice 缺主声线时回落到 design/style 主声线。
+  > script.voice.map（旧兼容 dict） > design.audio.voice.map > style_plan["voice"]["map"]：
+    无 tts.voice 时按 style → design → script.voice 依次铺设、后者覆盖同 kind。
+  > 主声线：tts.voice.id > script.voice.id > design.audio.voice.id > style_plan["voice"]["default"]。
 没有任何来源就报错（并给出迁移路径）——设计必须明确「谁在说话」。
 
 声线一旦确定就**不再治理**：map 怎么写就怎么念，没有中间层在段边界偷偷换人、
@@ -238,6 +241,34 @@ def is_edge_voice(name):
     return ("-" in n) and n.endswith("Neural")
 
 
+def is_local_backend(backend):
+    """是否是本地 TTS 后端名（"local" / "local:piper" / "local:kokoro" / 以 local 开头）。"""
+    b = str(backend or "").strip().lower()
+    return b == "local" or b.startswith("local:") or b.startswith("local_")
+
+
+def is_local_voice(name, backend="local"):
+    """本地 TTS 声线 id：非空、无空白/控制字符、长度 <= 128（如 zh_CN-huayan-medium、模型名）。
+
+    为什么不要求 edge 的 Neural 后缀：本地引擎的声线是模型/说话人名（piper 的
+    zh_CN-huayan-medium、kokoro 的 voice 名）。只在 tts.backend 显式写本地后端时放行，
+    edge 后端仍严格校验 edge voice id——避免写错声线时静默换人。
+    """
+    if not is_local_backend(backend):
+        return False
+    n = str(name or "").strip()
+    if not n or len(n) > 128:
+        return False
+    return all((ch.isalnum() or ch in "._-:@/+") for ch in n)
+
+
+def is_valid_voice(name, backend="edge"):
+    """按后端校验声线：edge 要求 edge voice id；本地后端接受本地声线 id。"""
+    if is_local_backend(backend):
+        return is_local_voice(name, backend)
+    return is_edge_voice(name)
+
+
 def _as_bool(v, default=False):
     if v is None:
         return default
@@ -394,6 +425,20 @@ def _script_voice(script):
     return vid, vmap
 
 
+def _tts_voice(script):
+    """tts.voice：覆盖顶层/设计声线的现代写法；字符串或 {id|default, map} 对象。"""
+    tsec = script.get("tts") if isinstance(script.get("tts"), dict) else {}
+    vo = tsec.get("voice")
+    if isinstance(vo, str):
+        return vo.strip() or None, {}
+    if not isinstance(vo, dict):
+        return None, {}
+    vid = str(vo.get("id") or vo.get("default") or "").strip() or None
+    raw = vo.get("map") if isinstance(vo.get("map"), dict) else {}
+    vmap = {str(k): str(v).strip() for k, v in raw.items() if v not in (None, "")}
+    return vid, vmap
+
+
 def _style_voice(sp):
     """style_plan["voice"]：返回 ({kind: id}, 主声线)。"""
     vsec = sp.get("voice") if isinstance(sp.get("voice"), dict) else {}
@@ -414,7 +459,13 @@ _MIGRATE = (
 )
 
 
-def _bad_voice(field, value):
+def _bad_voice(field, value, backend="edge"):
+    if is_local_backend(backend):
+        return ValueError("%s = %r 不是合法的本地 TTS 声线 id（要求：非空、无空白/控制字符、"
+                          "长度 <= 128，例如 zh_CN-huayan-medium；本地后端由 film.json 的 "
+                          "tts.backend=%r 显式选择）。\n"
+                          "  本地后端未启用时默认仍要求 edge voice id（形如 zh-CN-YunxiNeural）。"
+                          % (field, value, str(backend)))
     return ValueError("%s = %r 不是 edge voice id，而 voicekit 从 D3 起已删掉 persona 身份表。\n%s"
                       % (field, value, _MIGRATE))
 
@@ -431,10 +482,10 @@ def _old_structure(script, sp, scalar=None):
         % ("；".join(bits) or "没有 design.audio.voice，也没有 lines[].voice / voice.map", _MIGRATE))
 
 
-def _validate_voice_map(field, vmap):
+def _validate_voice_map(field, vmap, backend="edge"):
     for kind, vid in vmap.items():
-        if not is_edge_voice(vid):
-            raise _bad_voice("%s[%r]" % (field, kind), vid)
+        if not is_valid_voice(vid, backend):
+            raise _bad_voice("%s[%r]" % (field, kind), vid, backend)
 
 
 def _fmt_num(v):
@@ -483,26 +534,39 @@ def voice_plan(script, style_plan=None):
     policy = vsec.get("policy") if isinstance(vsec.get("policy"), dict) else {}
     pace = sp.get("pacing") if isinstance(sp.get("pacing"), dict) else {}
 
-    # ---- 声线来源：显式覆盖 > 设计 > 风格包（合并时后者先铺、前者覆盖）----
+    # ---- 声线来源：lines[].voice > tts.voice（整体接管）> script.voice（旧 dict）> design > 风格包 ----
     s_vid, s_map = _script_voice(script)
     d_vid, d_map, d_pol = _design_voice(script)
+    t_vid, t_map = _tts_voice(script)
     p_map, p_default = _style_voice(sp)
-    vmap = {}
-    vmap.update(p_map)
-    vmap.update(d_map)
-    vmap.update(s_map)
-    default = s_vid or d_vid or p_default
-    for field, m in (("script.voice.map", s_map), ("design.audio.voice.map", d_map),
-                     ("style_plan.voice.map", p_map)):
-        _validate_voice_map(field, m)
-    for field, vid in (("script.voice.id", s_vid), ("design.audio.voice.id", d_vid),
-                       ("style_plan.voice.default", p_default)):
-        if vid and not is_edge_voice(vid):
-            raise _bad_voice(field, vid)
+    if t_vid or t_map:
+        # tts.voice 是现代整体覆盖：它一旦给出（标量 id 或 map 任一），design/style/旧
+        # script.voice 的 map 全部退居其后，只沿用 tts.voice.map 与 tts.voice.id；否则
+        # design 的 map 会按 kind 抢在 tts 标量前面（#142：tts.voice 覆盖 design）。
+        vmap = dict(t_map)
+        default = t_vid or d_vid or p_default
+    else:
+        # 无 tts.voice：style 铺底 → design → 旧 script.voice dict 覆盖同 kind。
+        vmap = {}
+        vmap.update(p_map)
+        vmap.update(d_map)
+        vmap.update(s_map)
+        default = s_vid or d_vid or p_default
+    # 本地后端（P1-5）：tts.backend 显式写 "local" / "local:piper" / "local:kokoro" 时，
+    # 声线 id 放宽为本地引擎的声线/模型名（不再要求 Neural 后缀）；edge 后端校验不变。
+    _tts_sec = script.get("tts") if isinstance(script.get("tts"), dict) else {}
+    _backend = str(_tts_sec.get("backend") or "edge")
+    for field, m in (("script.voice.map", s_map), ("tts.voice.map", t_map),
+                     ("design.audio.voice.map", d_map), ("style_plan.voice.map", p_map)):
+        _validate_voice_map(field, m, _backend)
+    for field, vid in (("script.voice.id", s_vid), ("tts.voice.id", t_vid),
+                       ("design.audio.voice.id", d_vid), ("style_plan.voice.default", p_default)):
+        if vid and not is_valid_voice(vid, _backend):
+            raise _bad_voice(field, vid, _backend)
 
     scalar = script.get("voice")
     has_line_voice = any(isinstance(ln, dict) and ln.get("voice") for ln in lines)
-    if isinstance(scalar, str) and scalar.strip():
+    if isinstance(scalar, str) and scalar.strip() and not (t_vid or t_map):
         # 顶层单值 voice。声线事实来源只有 design.audio.voice（或逐句 voice），
         # 再读它会和 design 打架，而「谁生效」取决于调用顺序 —— 最难查的一类。
         raise _old_structure(script, sp, scalar.strip())
@@ -544,8 +608,8 @@ def voice_plan(script, style_plan=None):
         raw_v = ln.get("voice")
         if raw_v not in (None, ""):
             voice = str(raw_v).strip()
-            if not is_edge_voice(voice):
-                raise _bad_voice("lines[%d].voice" % i, raw_v)
+            if not is_valid_voice(voice, _backend):
+                raise _bad_voice("lines[%d].voice" % i, raw_v, _backend)
             reasons.append("explicit:voice")
         else:
             mapped = vmap.get(kind, vmap.get("*"))
@@ -568,6 +632,8 @@ def voice_plan(script, style_plan=None):
         gain = float(VOICE_LOUDNESS.get(voice, 0.0)) + float(tone["gain_db"])
         if voice not in VOICE_LOUDNESS:
             reasons.append("unmeasured_voice")
+        if is_local_backend(_backend):
+            reasons.append("local_backend")
 
         rate_v = tone["rate_delta"] + rules["rate"]
         pitch_v = tone["pitch_delta"]
@@ -942,6 +1008,139 @@ def calibrate(voices=None, log=None):
 # ============================================================================
 # 九、CLI
 # ============================================================================
+def selftest():
+    """声线来源优先级回归（离线，不合成音频）。"""
+    rows = []
+
+    def check(name, fn):
+        try:
+            detail = fn()
+            ok = True
+        except Exception as exc:                  # noqa: BLE001
+            ok = False
+            detail = "%s: %s" % (type(exc).__name__, exc)
+        rows.append(ok)
+        print("  %s %s%s" % ("PASS" if ok else "FAIL", name,
+                              ("  -> " + str(detail)) if detail else ""))
+
+    def mk(design_map=None, design_id="zh-CN-YunxiNeural", kin="body", text="正文正文正文。"):
+        vo = {"mode": "edge_id", "id": design_id}
+        if design_map is not None:
+            vo["map"] = dict(design_map)
+        return {"title": "t", "design": {"audio": {"voice": vo}},
+                "lines": [{"id": "l1", "kind": kin, "text": text}]}
+
+    def c1():
+        s = mk(design_map={"hook": "zh-CN-XiaoxiaoNeural",
+                           "body": "zh-CN-XiaoyiNeural"})
+        s["tts"] = {"voice": "zh-CN-YunyangNeural"}
+        body = voice_plan(s)[0]
+        s2 = mk(kin="hook")
+        s2["design"]["audio"]["voice"]["map"] = {"hook": "zh-CN-XiaoxiaoNeural"}
+        s2["tts"] = {"voice": "zh-CN-YunyangNeural"}
+        hook = voice_plan(s2)[0]
+        s3 = mk(kin="outro")
+        s3["tts"] = {"voice": "zh-CN-YunyangNeural"}
+        outro = voice_plan(s3)[0]
+        assert body["voice"] == "zh-CN-YunyangNeural", body["voice"]
+        assert hook["voice"] == "zh-CN-YunyangNeural", hook["voice"]
+        assert outro["voice"] == "zh-CN-YunyangNeural", outro["voice"]
+        return "tts 标量整体接管，design map 不再抢声线"
+
+    def c2():
+        s = mk(design_map={"hook": "zh-CN-XiaoxiaoNeural",
+                           "body": "zh-CN-XiaoxiaoNeural"})
+        s["tts"] = {"voice": {"id": "zh-CN-YunjianNeural",
+                                "map": {"body": "zh-CN-XiaoyiNeural"}}}
+        body = voice_plan(s)[0]
+        assert body["voice"] == "zh-CN-XiaoyiNeural", body["voice"]
+        s2 = mk(kin="hook", design_map={"hook": "zh-CN-XiaoxiaoNeural"})
+        s2["tts"] = {"voice": {"id": "zh-CN-YunjianNeural",
+                                "map": {"body": "zh-CN-XiaoyiNeural"}}}
+        hook = voice_plan(s2)[0]
+        assert hook["voice"] == "zh-CN-YunjianNeural", hook["voice"]
+        # tts 只给 map 时：未映射 kind 回落到 design 主声线（不再捡 design map）
+        s3 = mk(kin="hook", design_map={"hook": "zh-CN-XiaoxiaoNeural"},
+                design_id="zh-CN-YunxiNeural")
+        s3["tts"] = {"voice": {"map": {"body": "zh-CN-XiaoyiNeural"}}}
+        hook3 = voice_plan(s3)[0]
+        assert hook3["voice"] == "zh-CN-YunxiNeural", hook3["voice"]
+        return "tts.map 覆盖同 kind，其余回落 tts.id / design 主声线；default 取 tts.id"
+
+    def c3():
+        s = mk(design_map={"body": "zh-CN-XiaoxiaoNeural"})
+        s["voice"] = {"id": "zh-CN-YunxiNeural",
+                      "map": {"body": "zh-CN-XiaoyiNeural",
+                              "hook": "zh-CN-XiaoxiaoNeural"}}
+        # 仅 tts 标量：旧 dict 的 id/map 都不压 tts.voice（body 也是 tts 标量）
+        s["tts"] = {"voice": "zh-CN-YunyangNeural"}
+        body = voice_plan(s)[0]
+        assert body["voice"] == "zh-CN-YunyangNeural", body["voice"]
+        # tts.map 同 kind 覆盖旧 script.voice.map
+        s2 = mk(kin="body", design_map={})
+        s2["voice"] = {"id": "zh-CN-YunxiNeural",
+                       "map": {"body": "zh-CN-XiaoyiNeural"}}
+        s2["tts"] = {"voice": {"map": {"body": "zh-CN-XiaoxiaoNeural"}}}
+        assert voice_plan(s2)[0]["voice"] == "zh-CN-XiaoxiaoNeural"
+        # 没有 tts.voice 时旧 dict 仍兼容：覆盖 design 同 kind 映射
+        s3 = mk(kin="body", design_map={"body": "zh-CN-XiaoxiaoNeural"})
+        s3["voice"] = {"id": "zh-CN-YunxiNeural",
+                       "map": {"body": "zh-CN-XiaoyiNeural"}}
+        assert voice_plan(s3)[0]["voice"] == "zh-CN-XiaoyiNeural"
+        return "script.voice 旧 dict 不压 tts.voice；无 tts 时仍按旧兼容生效"
+
+    def c4():
+        s = mk(design_map={"body": "zh-CN-XiaoxiaoNeural"})
+        s["tts"] = {"voice": {"id": "zh-CN-YunjianNeural",
+                                "map": {"body": "zh-CN-XiaoyiNeural"}}}
+        s["lines"][0]["voice"] = "zh-CN-YunyangNeural"
+        assert voice_plan(s)[0]["voice"] == "zh-CN-YunyangNeural"
+        s2 = mk(design_map={"hook": "zh-CN-XiaoxiaoNeural"})
+        s2["lines"][0]["kind"] = "hook"
+        s2["lines"][0]["voice"] = "zh-CN-YunyangNeural"
+        assert voice_plan(s2)[0]["voice"] == "zh-CN-YunyangNeural"
+        return "lines[].voice 仍是最高优先级"
+
+    def c5():
+        s = mk(design_map={"body": "zh-CN-XiaoxiaoNeural"})
+        s["lines"][0]["kind"] = "calm"
+        s["tts"] = {"voice": {"id": "zh-CN-YunjianNeural"}}
+        assert voice_plan(s)[0]["voice"] == "zh-CN-YunjianNeural"
+        s2 = mk()
+        s2["voice"] = "zh-CN-YunyangNeural"
+        try:
+            voice_plan(s2)
+        except ValueError as exc:
+            assert "老结构" in str(exc), str(exc)
+            return "tts 覆盖 design 默认；无 tts 时旧顶层单值仍被拒绝"
+        raise AssertionError("无 tts.voice 的旧顶层单值未被拒绝")
+
+    def c6():
+        s = mk()
+        s["voice"] = "zh-CN-YunyangNeural"
+        s["tts"] = {"voice": {"id": "zh-CN-XiaoxiaoNeural"}}
+        assert voice_plan(s)[0]["voice"] == "zh-CN-XiaoxiaoNeural"
+        s2 = mk()
+        s2["tts"] = {"voice": "narrator_male"}
+        try:
+            voice_plan(s2)
+        except ValueError as exc:
+            assert "不是 edge voice id" in str(exc), str(exc)
+            return "tts.voice 压过旧顶层单值；非法 tts.voice 报错"
+        raise AssertionError("非法 tts.voice 未被拒绝")
+
+    print("voicekit 自检（声线优先级，%s）" % CALIBRATED_ON)
+    check("1 tts 标量整体接管声线层（不混 design map）", c1)
+    check("2 tts.map 控 kind，未映射回落 tts.id / design 默认", c2)
+    check("3 script.voice 旧 dict 不压 tts.voice", c3)
+    check("4 lines[].voice 最高", c4)
+    check("5 无 tts 旧顶层单值仍拒绝；tts 覆盖 design 默认", c5)
+    check("6 tts 压过旧顶层单值且非法声线报错", c6)
+    failed = len(rows) - sum(1 for x in rows if x)
+    print("结果：%d/%d PASS" % (sum(1 for x in rows if x), len(rows)))
+    return 0 if failed == 0 else 1
+
+
 def _setup_stdio():
     """输出被重定向时切 UTF-8（唯一实现在 stdio_setup，见该模块头注释）。"""
     from stdio_setup import setup_stdio
@@ -1022,6 +1221,7 @@ def main(argv=None):
     _setup_stdio()
     ap = argparse.ArgumentParser(
         prog="voicekit.py", description="v1.0 旁白声线/语气计划（不合成，只出计划）")
+    ap.add_argument("--selftest", action="store_true", help="跑声线来源优先级离线回归")
     ap.add_argument("--list", action="store_true", help="列出音色响度表与语气档")
     ap.add_argument("--plan", metavar="FILM_JSON", help="打印某份 film.json 的声线计划")
     ap.add_argument("--calibrate", action="store_true",
@@ -1029,6 +1229,8 @@ def main(argv=None):
     ap.add_argument("--only", metavar="VOICE_ID",
                     help="--calibrate 时只测这些 edge voice id（逗号分隔）")
     a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
     if a.list:
         return _cli_list()
     if a.calibrate:

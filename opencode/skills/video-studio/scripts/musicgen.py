@@ -29,6 +29,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 import wave
 from pathlib import Path
 
@@ -1902,13 +1903,14 @@ def main(argv=None) -> int:
         return 0
 
     samples, rep = render(args.duration, **params)
+    # 进度/落盘提示走 stderr：--json 时 stdout 必须只有一份可解析的 report JSON。
     if args.out:
-        print("  已写 WAV：%s" % save(args.out, samples))
+        print("  已写 WAV：%s" % save(args.out, samples), file=sys.stderr)
     if args.report:
         p = Path(args.report)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
-        print("  已写报告：%s" % p)
+        print("  已写报告：%s" % p, file=sys.stderr)
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
@@ -2046,6 +2048,26 @@ def selftest() -> int:
                     "seed": 3})
     ck("describe 返回可读预览", isinstance(txt, str) and "100" in txt and "Am" in txt
        and "和弦进行" in txt, "%d 字符" % len(txt))
+
+    # --json 的 stdout 必须是纯 JSON（--out/--report 的提示走 stderr，不能污染机读输出）
+    import contextlib
+    import io as _io
+    _out_wav = str(Path(tempfile.mkdtemp(prefix="musicgen-json-")) / "p.wav")
+    _out_rep = _out_wav + ".json"
+    _buf = _io.StringIO()
+    _err = _io.StringIO()
+    try:
+        with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_err):
+            _rc = main(["--duration", "0.25", "--out", _out_wav, "--report", _out_rep,
+                        "--json"])
+        _parsed = json.loads(_buf.getvalue())
+        _ok = (_rc == 0 and isinstance(_parsed, dict) and _parsed.get("generator") == "musicgen"
+               and Path(_out_wav).is_file() and Path(_out_rep).is_file()
+               and "已写 WAV" in _err.getvalue())
+        ck("--json 且写 wav/report 时 stdout 是纯 JSON", _ok, "keys=%s" % sorted(_parsed)[:3])
+    except Exception as _exc:                       # noqa: BLE001
+        ck("--json 且写 wav/report 时 stdout 是纯 JSON", False,
+           "%s: %s" % (type(_exc).__name__, str(_exc)[:100]))
 
     print("")
     if failures:

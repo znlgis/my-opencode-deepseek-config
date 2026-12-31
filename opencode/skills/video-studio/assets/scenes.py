@@ -171,7 +171,7 @@ def _legacy_cover(img, t, dur, kicker, big, sub, progress, title):
         for j, ln in enumerate(K.wrap_cn_cached(sub, 38, 1400, "light")):
             d.text((150, y + 26 + j * 56), ln, font=K.font(38, "light"),
                    fill=THEME["muted"] + (int(242 * p2),))
-    return _legacy_hud(img, "01 · 开场", progress, title)
+    return _legacy_hud(img, kicker or "", progress, title)
 
 
 def _legacy_scene_hook(scene, t, dur, tg, script, frame):
@@ -187,7 +187,7 @@ def _legacy_scene_hook(scene, t, dur, tg, script, frame):
         if K.hash2(i, 9) > 0.45:
             img = _soft_dot(img, x2, y2, 3 + 5 * K.hash2(i, 5), THEME["accent2"], 0.55 * p)
     img = _soft_dot(img, cx, cy, 26 + 6 * math.sin(t * 2.2), THEME["accent"], 0.9 * rng(t, 0.1, 0.7))
-    return _legacy_cover(img, t, dur, "00 · 开场", script.get("title", ""),
+    return _legacy_cover(img, t, dur, str(scene.get("chapter") or ""), script.get("title", ""),
                          scene.get("lead") or "零素材，全代码生成", tg / max(0.1, script.get("_total", 1.0)),
                          script.get("title", ""))
 
@@ -1540,7 +1540,8 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
         lines = _wrap(big, size, max_w, "bold", th)
     lh = int(size * gap)
     ksize = int(th["scale"]["kicker"][0])
-    kicker = scene.get("kicker") or "00 · 开场"
+    # 不再硬编码章节名；有 chapter 时用章节，否则省略 kicker（由调用处判断空串不绘制）。
+    kicker = str(scene.get("kicker") or scene.get("chapter") or "")
     y = float(lay["title_y"]) + bdy
 
     # kicker 的纵向位置必须**跟着标题字号走**，不能直接用布局表里的固定 y。
@@ -1559,9 +1560,10 @@ def _draw_hero(scene, t, dur, tg, script, frame, plan, th):
         y = max(y, float(SAFE[1]) + 200.0)
         _ky = y - size * 1.05 - ksize * 0.35
     p0 = ease(rng(t, 0.05, 0.85))
-    _draw_text(img, th, v, kicker, ax + _entrance_x(th, p0, align),
-               _ky + _entrance_y(th, p0), ksize, "bold",
-               th["accent"], align, p0, trk * 0.5)
+    if kicker.strip():
+        _draw_text(img, th, v, kicker, ax + _entrance_x(th, p0, align),
+                   _ky + _entrance_y(th, p0), ksize, "bold",
+                   th["accent"], align, p0, trk * 0.5)
 
     for i, ln in enumerate(lines):
         p = ease(rng(t, 0.12 + 0.13 * i, 0.88 + 0.13 * i))
@@ -1645,11 +1647,32 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
 
     big = str(scene.get("big") or scene.get("text") or "")[:STATEMENT_MAX_CHARS]
     size = int(th["scale"]["display"][0] * 1.10)
-    max_w = 1400.0 if var != 1 else 1180.0
+    # 竖屏：1400/1180 是横屏安全区宽度（1856-64=1792）内的值；1080 宽的安全区只有 950px，
+    # 沿用会让一句 14 字拉到 ~1295px 越出 SAFE 并触发逐字重排压盖（2026-12-28 竖屏真实渲染 G13 暴露）。
+    if H > W:
+        # 折行宽度用 _text_w（不含 tracking），绘制时按每字 +trk 排；竖屏安全区 950px 下
+        # 7 字行 970px 会越界 20px。预留字距余量，避免折行结果刚好越过 SAFE 右界。
+        max_w = float(SAFE[2] - SAFE[0]) - max(0.0, trk) * 14.0
+    else:
+        max_w = 1400.0 if var != 1 else 1180.0
     lines = _wrap(big, size, max_w, "bold", th)
     while len(lines) > 2 and size > 52:
         size = int(size * 0.90)
         lines = _wrap(big, size, max_w, "bold", th)
+    if H > W:
+        # wrap_cn 按单字宽折行、且行末标点会“回悬”到上一行，折出的行加 tracking 后仍可能
+        # 超出 SAFE（实测 9 字行 970px > 950px，G13 判越界）。按实际绘制宽度（含字距）
+        # 把字号收到 SAFE 以内，而不是继续猜 max_w 要预留多少。
+        safe_w = float(SAFE[2] - SAFE[0])
+        for _ in range(12):
+            worst = max((_text_w(ln, size, "bold", th) + trk * max(0, len(ln) - 1)) for ln in lines) if lines else 0.0
+            if worst <= safe_w or size <= 40:
+                break
+            size = int(max(40, size * min(0.97, safe_w / max(worst, 1.0))))
+            lines = _wrap(big, size, max_w, "bold", th)
+            while len(lines) > 2 and size > 40:
+                size = int(size * 0.90)
+                lines = _wrap(big, size, max_w, "bold", th)
     lh = int(size * gap)
     if H > W:
         # 竖屏：正文可视区是 SAFE[1]..SUB_BAND[1]（120..1450），把大字块放到它的垂直中线。
@@ -1724,7 +1747,8 @@ def _draw_statement(scene, t, dur, tg, script, frame, plan, th):
     if sub and var != 2:
         ssize = int(th["scale"]["sub"][0])
         p2 = ease(rng(t, 0.55, 1.55))
-        for j, ln in enumerate(_wrap(sub, ssize, 1100, "light", th)[:2]):
+        sub_w = float(SAFE[2] - SAFE[0]) if H > W else 1100.0
+        for j, ln in enumerate(_wrap(sub, ssize, sub_w, "light", th)[:2]):
             _draw_text(img, th, v, ln, W * 0.5,
                        top + len(lines) * lh + int(size * 0.55) + j * int(ssize * gap),
                        ssize, "light", th["muted"], "center", p2)
@@ -1756,10 +1780,22 @@ def _draw_list(scene, t, dur, tg, script, frame, plan, th):
     full = (var == 1) or lay.get("center")
     bdx, bdy, bins = _bias(lang)
     if full:
-        ax, align = 150.0 + bdx + bins, "left"
-        title_w = 1620.0
-        panel_x, panel_w = 150.0 + bdx + bins, 1620.0
-        panel_y = 400.0 + bdy
+        if H > W:
+            # 竖屏：全宽条目不能再沿用横屏 1620px 常量。1080 宽下安全区只有 950px，
+            # 1620 的换行宽度会画出 ~1295px 的整句，直接越出 SAFE（2026-12-28 真实
+            # 竖屏渲染 G13 10 处冲突暴露）。改用竖屏 profile 的 title_w / panel_w。
+            title_w = float(lay.get("title_w") or (SAFE[2] - SAFE[0]))
+            panel_w = float(lay.get("panel_w") or title_w)
+            ax = max(float(SAFE[0]), min(float(lay.get("title_x") or SAFE[0]) + bdx + bins,
+                                        float(SAFE[2]) - title_w))
+            align = "left"
+            panel_x = max(float(SAFE[0]), min(_panel_x(lay) + bdx, float(SAFE[2]) - panel_w))
+            panel_y = max(float(lay.get("panel_y") or 0.0) + bdy, 210.0)
+        else:
+            ax, align = 150.0 + bdx + bins, "left"
+            title_w = 1620.0
+            panel_x, panel_w = 150.0 + bdx + bins, 1620.0
+            panel_y = 400.0 + bdy
     else:
         ax, align = _title_anchor(lay)
         ax += bdx + (bins if align == "left" else 0.0)
@@ -1906,6 +1942,9 @@ def _draw_stat(scene, t, dur, tg, script, frame, plan, th):
     except (TypeError, ValueError):
         target = None
     p = ease(clamp(t / max(0.5, min(1.2, dur * 0.42))))
+    # outBack 等过冲缓动会短暂超过 1，未钳制的 count-up 会显示超过目标值的数字
+    #（例如 178 变成 190/196，字幕仍写 178）——数值显示必须钳制；颜色 alpha 也只取 0..1。
+    p = clamp(p, 0.0, 1.0)
     if target is None:
         shown_txt = raw
     elif "." in raw:
@@ -2679,6 +2718,7 @@ def _draw_stat_portrait(scene, t, dur, tg, script, frame, plan, th, stats):
     except (TypeError, ValueError):
         target = None
     p = ease(clamp(t / max(0.5, min(1.2, dur * 0.42))))
+    p = clamp(p, 0.0, 1.0)          # 同横屏：count-up 不显示超过目标的数字（outBack 过冲）
     if target is None:
         shown_txt = raw
     elif "." in raw:
@@ -2931,7 +2971,8 @@ def _draw_outro(scene, t, dur, tg, script, frame, plan, th):
     if sub:
         ssize = int(th["scale"]["sub"][0])
         p2 = ease(rng(t, 0.55, 1.55))
-        for j, ln in enumerate(_wrap(sub, ssize, 1400, "light", th)[:2]):
+        out_sub_w = float(SAFE[2] - SAFE[0]) if H > W else 1400.0
+        for j, ln in enumerate(_wrap(sub, ssize, out_sub_w, "light", th)[:2]):
             _draw_text(img, th, v, ln, W * 0.5,
                        bottom + int(size * 0.22) + j * int(ssize * gap),
                        ssize, "light", th["muted"], "center", p2)
@@ -2940,7 +2981,13 @@ def _draw_outro(scene, t, dur, tg, script, frame, plan, th):
     grow = ease(rng(t, 0.45, 1.45))
     bre = 0.82 + 0.18 * math.sin(0.9 * t + ph)
     line_w = int(340 * grow * bre)
-    ly = min(bottom + int(size * 0.30), 840)
+    if H > W:
+        # 竖屏：outro 块是居中的，横屏的 840 上限会落在文字中部（2026-12-28 serif 竖屏真实
+        # 渲染评审实测横线穿过“收摊之前/合集完结”）。竖屏不用 840 上限，改用自身 bottom，
+        # 并钳在正文下边界内。
+        ly = max(float(SAFE[1]), min(bottom + int(size * 0.30), float(_BODY_LIMIT)))
+    else:
+        ly = min(bottom + int(size * 0.30), 840)
     ImageDraw.Draw(img, "RGBA").line(
         [v.x(W * 0.5 - line_w * 0.5), v.y(ly), v.x(W * 0.5 + line_w * 0.5), v.y(ly)],
         fill=_rgba(th["accent"], 200), width=_lw(3, lang))

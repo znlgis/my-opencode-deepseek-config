@@ -36,11 +36,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 
 try:
     import numpy as np
@@ -51,6 +54,25 @@ except Exception as e:                                          # noqa: BLE001
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROPOSALS = "proposals"
+
+# P0-6：评审纪律版本与阈值（只增字段，不改变既有启发式打分口径）。
+RULE_VERSION = "critic-rules/2026-12"
+EVALUATOR_VERSION = "critic@1.2.0"
+VLM_ATTEMPTS = 2            # VLM 输出不合格时重试 1 次，再不合格记 invalid（不猜、不伪造）
+DURATION_TOLERANCE_S = 3.0  # VLM 报的时长与 ffprobe/timeline 偏差上限（秒）
+FAIL_SCORE = 60.0           # 离线启发式低于该分数 -> 视作 FAIL，自动把图收进 _failframes 强制人看
+VLM_SCORE_FIELDS = ("margin", "hierarchy", "contrast", "crowding")
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for blk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(blk)
+    except OSError:
+        return None
+    return h.hexdigest()
 
   # 打分口径：100 分制，逐项扣分。阈值来自"1080p 竖排海报"的经验值，
   # 不是学术标准——它是用来排序候选的，不是用来宣判美丑的。
@@ -181,6 +203,90 @@ def _safe_rect(h, w):
         return (sx0 * k, sy0 * k, sx1 * k, sy1 * k)
     except Exception:                                          # noqa: BLE001
         return (0.033 * w, 0.054 * h, 0.967 * w, 0.902 * h)
+
+
+def _expect_duration(work, explicit=None):
+    """确定\"期望时长\"用于 VLM 时长核验：显式参数 > work/timeline.json.total > work/review/packet.json.duration。"""
+    if explicit is not None:
+        try:
+            v = float(explicit)
+            if v >= 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    for rel, keys in ((os.path.join("timeline.json"), ("total",)),
+                      (os.path.join("review", "packet.json"), ("duration",))):
+        p = os.path.join(str(work), rel)
+        try:
+            with open(p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            for k in keys:
+                try:
+                    v = float(doc.get(k))
+                    if v >= 0:
+                        return v
+                except (TypeError, ValueError):
+                    pass
+    return None
+
+
+def _vlm_fail_labels(vlm):
+    """VLM 判 FAIL 的候选名集合（仅 ok=true 且条目有效时采信）。"""
+    out = set()
+    if isinstance(vlm, dict) and vlm.get("ok"):
+        for it in vlm.get("items") or []:
+            if isinstance(it, dict) and str(it.get("verdict") or "").upper() == "FAIL":
+                out.add(str(it.get("cite") or ""))
+    return out
+
+
+def _failframes_dir(a):
+    if a.failframes_dir:
+        return os.path.abspath(a.failframes_dir)
+    if a.out:
+        return os.path.join(os.path.dirname(os.path.abspath(a.out)), "_failframes")
+    if a.image:
+        return os.path.join(os.path.dirname(os.path.abspath(a.image[0])), "_failframes")
+    return os.path.join(os.path.abspath(a.work), "_failframes")
+
+
+def collect_fail_frames(rows, vlm, outdir, fail_score=FAIL_SCORE):
+    """把 FAIL 候选图收进 _failframes 强制人看（P0-6）：启发式 error / 低于 fail_score / VLM verdict=FAIL。
+
+    返回 [{candidate, source, sha256, dest, reason}]；复制失败也记下来（不静默）。
+    """
+    vlm_fail = _vlm_fail_labels(vlm)
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("candidate") or "")
+        why = []
+        if "error" in r:
+            why.append("read_error")
+        elif isinstance(r.get("score"), (int, float)) and float(r["score"]) < float(fail_score):
+            why.append("score_below_%.0f" % float(fail_score))
+        if name and name in vlm_fail:
+            why.append("vlm_verdict_FAIL")
+        if not why:
+            continue
+        src = str(r.get("path") or "")
+        sha = _sha256_file(src) if src and os.path.isfile(src) else None
+        rec = {"candidate": name, "source": src, "sha256": sha, "dest": None, "reason": why}
+        if src and os.path.isfile(src):
+            try:
+                os.makedirs(outdir, exist_ok=True)
+                safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in name)[:40] or "item"
+                dst = os.path.join(outdir, "%s%s" % (safe, os.path.splitext(src)[1] or ".png"))
+                shutil.copy2(src, dst)
+                rec["dest"] = dst
+            except OSError as exc:
+                rec["error"] = str(exc)[:160]
+        out.append(rec)
+    return out
 
 
 def score_image(path):
@@ -315,36 +421,181 @@ def _sheets(work, rev):
 
 def _vlm_prompt(paths):
     """给 VLM 的结构化提问。要求**只输出 JSON**，便于机器合并。"""
+def _vlm_prompt(paths):
+    """给 VLM 的结构化提问。要求**只输出 JSON**，便于机器合并。"""
     return (
         "你是视频版式评审。下面是同一部片子的候选静帧联系表（每个候选一行）。\n"
         "逐张回答四件事，只输出 JSON 数组，不要解释：\n"
         "  [{cite: 文件名, margin: 0-10, hierarchy: 0-10, contrast: 0-10, "
-        "   crowding: 0-10, worst: 一处最该改的具体问题}]\n"
+        "   crowding: 0-10, worst: 一处最该改的具体问题, "
+        "   verdict: PASS 或 FAIL, framesSeen: [你实际看过的图片文件名], "
+        "   durationS: 你读到的成片时长（秒，可选）, "
+        "   at: 你引用的时间点（秒，可选）}]\n"
         "评分口径：10 = 专业级，5 = 能用但普通，0 = 明显翻车。\n"
+        "规则：cite 必须原样抄下面给出的候选名/文件名；没看图不要编；"
+        "时长读不出就省略 durationS，不要猜。\n"
         "图片：\n" + "\n".join(paths)
     )
 
 
-def _run_vlm(cmd, paths):
-    """把 prompt 交给用户给的命令。stdin 传 prompt，stdout 收 JSON。不联网、不猜 key。"""
+def _vlm_validate(items, targets, expect_duration=None):
+    """按证据锚定 schema 校验 VLM 输出。-> (ok, errors, clean_items)。
+
+    每条必须有：cite（必须对得上候选名/文件名/路径之一 -> 指纹/归属核验）、
+    VLM_SCORE_FIELDS 四个 0-10 数字、worst 非空字符串；verdict 只能 PASS/FAIL；
+    imageSha256 若给出必须等于该图实际 sha256；durationS 若给出必须与期望时长偏差 <= 3s；
+    at/frame 若给出不能越出时长范围；framesSeen 若给出必须只含真实候选名。
+    """
+    errs, clean = [], []
+    if not isinstance(items, list) or not items:
+        return False, ["VLM 输出不是非空数组"], []
+    by_name = {}
+    for name, path in targets:
+        by_name[str(name)] = path
+        by_name[os.path.basename(str(path))] = path
+        by_name[str(path)] = path
+    known_labels = set(by_name)
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            errs.append("items[%d] 不是对象" % i)
+            continue
+        cite = str(it.get("cite") or "").strip()
+        path = by_name.get(cite)
+        if not cite or path is None:
+            errs.append("items[%d].cite=%r 对不上任何候选（指纹/归属核验失败）" % (i, cite))
+            continue
+        row = dict(it)
+        row["cite"] = cite
+        row["imagePath"] = path
+        row["imageSha256"] = _sha256_file(path)
+        if "imageSha256" in it and it.get("imageSha256") not in (None, ""):
+            if str(it.get("imageSha256")).lower() != str(row["imageSha256"] or "").lower():
+                errs.append("items[%d].imageSha256 与 %s 实际内容哈希不一致（旧图/他图）" % (i, cite))
+                continue
+        bad = False
+        for f in VLM_SCORE_FIELDS:
+            v = it.get(f)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= float(v) <= 10):
+                errs.append("items[%d].%s 必须是 0-10 数字，收到 %r" % (i, f, v))
+                bad = True
+        if bad:
+            continue
+        if not str(it.get("worst") or "").strip():
+            errs.append("items[%d].worst 不能为空（必须指出一处最该改的问题）" % i)
+            continue
+        verdict = it.get("verdict")
+        if verdict not in (None, "", "PASS", "FAIL"):
+            errs.append("items[%d].verdict=%r 只能是 PASS/FAIL" % (i, verdict))
+            continue
+        row["verdict"] = verdict or "PASS"
+        seen = it.get("framesSeen")
+        if seen is not None:
+            if not isinstance(seen, list) or any(str(x) not in known_labels for x in seen):
+                errs.append("items[%d].framesSeen=%r 引用了不存在的候选（看帧记录不可信）" % (i, seen))
+                continue
+            row["framesSeen"] = [str(x) for x in seen]
+        else:
+            row["framesSeen"] = []
+        ds = it.get("durationS")
+        if ds is not None and expect_duration is not None:
+            try:
+                dval = float(ds)
+            except (TypeError, ValueError):
+                errs.append("items[%d].durationS=%r 不是数字" % (i, ds))
+                continue
+            if abs(dval - float(expect_duration)) > DURATION_TOLERANCE_S:
+                errs.append("items[%d].durationS=%.2f 与期望时长 %.2f 偏差超过 %.1fs（时长核验失败）"
+                            % (i, dval, float(expect_duration), DURATION_TOLERANCE_S))
+                continue
+            row["durationS"] = dval
+        for key in ("at", "frame"):
+            if it.get(key) is None:
+                continue
+            try:
+                val = float(it.get(key))
+            except (TypeError, ValueError):
+                errs.append("items[%d].%s=%r 不是数字" % (i, key, it.get(key)))
+                bad = True
+                break
+            if key == "at" and (val < 0 or (expect_duration is not None and val > float(expect_duration) + DURATION_TOLERANCE_S)):
+                errs.append("items[%d].at=%.2f 越出成片时长范围（时长核验失败）" % (i, val))
+                bad = True
+                break
+        if bad:
+            continue
+        clean.append(row)
+    if not clean:
+        return False, errs or ["VLM 输出没有任何有效条目"], []
+    return len(clean) == len(items), errs, clean
+
+
+def _split_cmd(cmd):
+    """拆命令：POSIX 用 shlex.split；Windows 用 posix=False 并去掉包裹引号（否则反斜杠路径被转义吃光）。"""
+    raw = str(cmd or "")
+    try:
+        if os.name == "nt":
+            parts = shlex.split(raw, posix=False)
+        else:
+            parts = shlex.split(raw)
+    except ValueError:
+        parts = raw.split()
+    out = []
+    for p in parts:
+        if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+            p = p[1:-1]
+        out.append(p)
+    return out
+
+
+def _vlm_once(cmd, paths, targets, expect_duration=None):
+    """跑一次 VLM 命令并按 schema 校验。-> {ok, status, items, errors}。"""
     prompt = _vlm_prompt(paths)
-    argv = shlex.split(cmd)
+    argv = _split_cmd(cmd)
     try:
         p = subprocess.run(argv, input=prompt, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=600)
     except Exception as e:                                        # noqa: BLE001
-        return {"ok": False, "error": "VLM 命令执行失败：%s" % e}
+        return {"ok": False, "status": "error", "items": [], "errors": ["VLM 命令执行失败：%s" % e]}
     if p.returncode != 0:
-        return {"ok": False, "error": "VLM 命令退出码 %d：%s"
-                % (p.returncode, (p.stderr or "")[:300])}
+        return {"ok": False, "status": "error", "items": [],
+                "errors": ["VLM 命令退出码 %d：%s" % (p.returncode, (p.stderr or "")[:300])]}
     raw = (p.stdout or "").strip()
     start, end = raw.find("["), raw.rfind("]")
     if start < 0 or end < start:
-        return {"ok": False, "error": "VLM 输出里没有 JSON 数组：%s" % raw[:200]}
+        return {"ok": False, "status": "invalid", "items": [],
+                "errors": ["VLM 输出里没有 JSON 数组：%s" % raw[:200]]}
     try:
-        return {"ok": True, "items": json.loads(raw[start:end + 1])}
+        items = json.loads(raw[start:end + 1])
     except Exception as e:                                        # noqa: BLE001
-        return {"ok": False, "error": "VLM JSON 解析失败：%s" % e}
+        return {"ok": False, "status": "invalid", "items": [], "errors": ["VLM JSON 解析失败：%s" % e]}
+    ok, errs, clean = _vlm_validate(items, targets, expect_duration=expect_duration)
+    if not ok:
+        return {"ok": False, "status": "invalid", "items": clean, "errors": errs}
+    return {"ok": True, "status": "ok", "items": clean, "errors": []}
+
+
+def _run_vlm(cmd, paths, targets=None, expect_duration=None, attempts=VLM_ATTEMPTS):
+    """把 prompt 交给用户给的命令。stdin 传 prompt，stdout 收 JSON（不联网、不猜 key）。
+
+    P0-6：输出按证据锚定 schema 校验（cite 必须对上候选、分数 0-10、worst 非空、
+    verdict PASS/FAIL、时长偏差 <=3s）；不合格重试 1 次，仍不合格记 status=invalid（ok=false），
+    不把坏输出当有效评审。返回结构仍是 {ok, items, error?} 以兼容旧调用，另加 status/attempts/errors。
+    """
+    targets = targets if targets is not None else [(os.path.basename(str(p)), str(p)) for p in paths]
+    last = None
+    n = max(1, int(attempts or 1))
+    for i in range(1, n + 1):
+        res = _vlm_once(cmd, paths, targets, expect_duration=expect_duration)
+        res["attempts"] = i
+        if res.get("ok"):
+            return res
+        last = res
+    out = dict(last or {})
+    out["ok"] = False
+    out["items"] = (last.get("items") or []) if isinstance(last, dict) else []
+    out["error"] = "；".join((last.get("errors") or [])[:3]) if isinstance(last, dict) else "VLM 无输出"
+    out["attempts"] = n
+    return out
 
 
 def _setup_stdio():
@@ -362,6 +613,15 @@ def main(argv=None):
     ap.add_argument("--vlm-cmd", default="", help="VLM 命令：prompt 走 stdin，stdout 收 JSON")
     ap.add_argument("--json", action="store_true", help="只输出 JSON")
     ap.add_argument("--out", default="", help="额外落盘到该文件（.json）")
+    # P0-6：证据锚定评审——FAIL 自动抽帧到 _failframes、时长核验/看帧记录
+    ap.add_argument("--failframes-dir", default="", dest="failframes_dir",
+                    help="FAIL 候选图收进该目录（默认 <out 同目录>/_failframes 或 work/_failframes）")
+    ap.add_argument("--fail-score", type=float, default=FAIL_SCORE, dest="fail_score",
+                    help="启发式低于该分数视作 FAIL 并收进 _failframes（默认 %.0f）" % FAIL_SCORE)
+    ap.add_argument("--expect-duration", type=float, default=None, dest="expect_duration",
+                    help="期望成片时长（秒）；缺省读 work/timeline.json.total 或 review/packet.json.duration")
+    ap.add_argument("--vlm-attempts", type=int, default=VLM_ATTEMPTS, dest="vlm_attempts",
+                    help="VLM 输出不合格时的尝试次数（默认 2：重试 1 次后记 invalid）")
     a = ap.parse_args(argv)
     _setup_stdio()
 
@@ -395,9 +655,30 @@ def main(argv=None):
                          % (len(rows), rows[0].get("error") or ""))
         return 2
 
-    payload = {"schema": 1, "engine": "offline-heuristic", "items": rows}
+    expect_duration = _expect_duration(a.work, getattr(a, "expect_duration", None))
+    inputs = [{"candidate": name, "path": path, "sha256": _sha256_file(path),
+               "bytes": (os.path.getsize(path) if os.path.isfile(path) else None),
+               "label": name} for name, path in targets]
+    payload = {"schema": 1, "engine": "offline-heuristic", "items": rows,
+               "ruleVersion": RULE_VERSION, "evaluatorVersion": EVALUATOR_VERSION,
+               "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "inputs": inputs,
+               "framesSeen": [os.path.basename(str(p)) for _, p in targets],
+               "expectDuration": expect_duration,
+               "durationToleranceS": DURATION_TOLERANCE_S,
+               "failScore": float(getattr(a, "fail_score", FAIL_SCORE) or FAIL_SCORE),
+               "failFrames": []}
     if a.vlm_cmd:
-        payload["vlm"] = _run_vlm(a.vlm_cmd, [p for _, p in targets])
+        payload["vlm"] = _run_vlm(a.vlm_cmd, [p for _, p in targets], targets=targets,
+                                  expect_duration=expect_duration,
+                                  attempts=getattr(a, "vlm_attempts", VLM_ATTEMPTS))
+    # FAIL 自动收帧：启发式低分/读图失败/VLM 判 FAIL 的图复制进 _failframes 强制看帧
+    try:
+        payload["failFrames"] = collect_fail_frames(rows, payload.get("vlm"),
+                                                    _failframes_dir(a),
+                                                    fail_score=getattr(a, "fail_score", FAIL_SCORE))
+    except Exception as e:                                    # noqa: BLE001
+        payload["failFramesError"] = "%s: %s" % (type(e).__name__, e)
 
     if a.out:
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -424,7 +705,11 @@ def main(argv=None):
                       % (it.get("cite"), it.get("hierarchy"), it.get("margin"),
                          it.get("contrast"), it.get("crowding"), it.get("worst")))
         else:
-            print("  VLM 未拿到结果：%s" % v.get("error"))
+            print("  VLM 未拿到结果[%s]（尝试 %s 次）：%s" % (v.get("status") or "error", v.get("attempts"), v.get("error")))
+    if payload.get("failFrames"):
+        print("-" * 66)
+        for ff in payload["failFrames"]:
+            print("  FAIL 帧 %s -> %s（%s）" % (ff.get("candidate"), ff.get("dest") or "未落盘", ",".join(ff.get("reason") or [])))
     print("-" * 66)
     print("提示：分数低不等于不能交付，但**同一批候选里分差 > 15 分**通常说明该换一个。")
     return 0

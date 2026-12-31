@@ -200,3 +200,63 @@ python render.py ... --stage qa      # 看 QC-REPORT.md 的 G10 行
 一次全片 TTS 的网络成本，换词级能力；不想付就把 `"words": false` 写进 `film.json`，行为退回整句断行。
 
 细则（词级契约、时长权威性、裁剪平移公式、词锚点退化路径）见 [references/word-timeline.md](word-timeline.md)。
+
+
+---
+
+## 7. 字幕逐词高亮（P1-4，2026-12，默认关闭）
+
+基于现有 `words_abs` 词级时间戳的逐词高亮：**只改词的颜色，不改折行与字号**。默认关闭时
+`draw_subtitle` 走旧绘制循环，**逐像素不变**。
+
+### 7.1 设计字段（可选）
+
+`design.json` → `visual.subtitle.highlight`：
+
+```json
+{ "mode": "active", "color": [255, 214, 102] }
+```
+
+- `null`/`false`：关闭（默认）。
+- `true` 或 `"active"`：按当前显示时刻 `t` 高亮 `words[].start <= t <= end` 的当前词。
+- `"all"`：所有词都用高亮色。
+- `{ "mode": "active"|"all", "color": [r,g,b]|"#rrggbb", "enabled": bool }`：自定义颜色。
+- 不写 `color` 时：优先主题 `accent`，否则默认暖黄 `(255,214,102)`。
+- 校验（`designkit.validate_design`）：`mode` 枚举、颜色格式、**高亮色对字幕背板对比度 ≥ 4.5**
+  （背板 = `bg2` 以 `plate_alpha` 叠在 `bg` 上，同 `visual.subtitle.color` 门禁）。
+
+**schema 字段（待 lead/wg-release 写入 schemas/design.schema.json，additionalProperties=false）**：
+`visual.subtitle.properties.highlight = {"oneOf": [{"type":"boolean"}, {"type":"string","enum":["active","all"]}, {"type":"object","additionalProperties":false,"properties":{"mode":{"type":"string","enum":["active","all"],"default":"active"},"color":{"oneOf":[{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3},{"type":"string"}]},"enabled":{"type":"boolean"}}}]}`，默认 `null`。
+
+### 7.2 渲染 API（`filmkit.py`）
+
+```python
+# 关闭（旧调用逐像素不变）
+K.draw_subtitle(frame, text, theme=th, words=words, **K.subtitle_kwargs(plan))
+# 开启：按当前显示时刻 t 逐词高亮
+K.draw_subtitle(frame, text, theme=th, words=words, t=tg,
+                **K.subtitle_kwargs(plan), **K.highlight_kwargs(plan, tg))
+```
+
+- `draw_subtitle(..., highlight=None, t=None, highlight_color=None)`：`highlight=True|"active"|"all"`
+  或 dict；`t` 必须与 `words`（`words_abs`）同一时间基准（全局秒）；`t is None` 时等同关闭。
+- `highlight_kwargs(plan, t=None)`：从设计取参，关闭时返回 `{}`（不污染 `subtitle_kwargs`；后者保持
+  旧行为，避免参考帧/审计因缺 `t` 与成片像素不一致拉低 VMAF）。
+- **render.py / qavmaf.py 接线点**：`_render_range` 的字幕调用与 `qavmaf._draw_ref_frame` 都需同时
+  传 `t=tg`（主渲染）与 `**K.highlight_kwargs(plan, tg)`；参考帧与成片同源，否则高亮开启时 VMAF
+  会掉。未接线时 `subtitle_kwargs` 不含 highlight → 像素与旧版一致（安全降级）。
+
+### 7.3 字幕体检元数据钩子（P0-4）
+
+`filmkit.subtitle_meta_start()` / `subtitle_meta_take()`（默认关、零开销）：打开期间每次
+`draw_subtitle` 记录 `{kind:"subtitle", text, box:[x0,y0,x1,y1], size, lines, color, plate, plate_alpha,
+align, max_lines, role:"subtitle"}`。`qatext.audit_scan` 用它把字幕纳入对比度/字号/遮挡/数字追溯。
+
+### 7.4 切缝丢词（`qaasr.cut_word_loss`，advisory）
+
+`qaasr.report` 新增 `cut_word_loss={judged, seams:[{seam, split_words, expected_words,
+expected_chars, observed_chars, recall}], warnings, reason}`：检查切缝（默认场景 start）是否拦腰
+切断 TTS 词、切缝 ±0.35 s 内 TTS 词与 ASR 文本字符召回是否 <0.6。只作 warning，不改 G12 判定；
+缺 `words_abs`/无切缝/无 ASR 文本时 `judged=False` 并写 `reason`。`report` 另附 `asr_confidence`
+（有段级 `avg_logprob` 时 = exp(均值)，否则 None）。
+

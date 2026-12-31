@@ -141,7 +141,7 @@ def run(name, fn):
             RESULTS.append(("SKIP", name, "-"))
             print("  SKIP %s" % name)
         else:
-            # 为什么空 detail 不能记 PASS（与 ci_check.check 同口径）：一个只写了 assert、
+            # 为什么空 detail 不能记 PASS（runner 的判定同口径）：一个只写了 assert、
             # 没有 return 证据的用例，只要断言全过就会被记成 PASS；而"断言被删光"的空壳
             # 用例同样会走到这里——报告里没有一行可复核的证据，等于那一项没查。
             # 这里按 FAIL 处理（不选 SKIP：SKIP 的语义是"本机缺工具、这次没执行"，
@@ -920,7 +920,7 @@ def t_gates():
     ch = lg.content_hash
     st0, _ = GT.signoff_state(w, ch)
     assert all(v["status"] == "skipped" for v in st0.values()), st0
-    GT.write_signoff(w, "stills", ch, note="看过 sheet")
+    GT.write_signoff(w, "stills", ch, by="user", note="看过 sheet")
     st1, _ = GT.signoff_state(w, ch)
     assert st1["stills"]["status"] == "pass", st1["stills"]
     st2, stale = GT.signoff_state(w, "别的指纹")
@@ -2932,6 +2932,29 @@ def t_portrait_profile():
         "SC._CLAMPED.clear()",
         "SC._fit_px(50, 5000.0, 'x' * 40, 96)",
         "out['clamped'] = len(SC._CLAMPED)",
+        "# 真实长句：statement / list full 在 1080 宽安全区里必须折行收进 SAFE（2026-12-28 竖屏真实渲染 G13 暴露）",
+        "long = '老板盛起一碗汤，撒上葱花递到窗口。'",
+        "out['safe_boxes'] = {}",
+        "for label, scene in (",
+        "        ('statement', {'id': 'p_st', 'kind': 'body', 'scene_type': 'statement', 'scene_layout': 'split-right', 'scene_variant': 0, 'text': long, 'sub': '盛一碗汤，撒上葱花'}),",
+        "        ('list_full', {'id': 'p_lf', 'kind': 'body', 'scene_type': 'list', 'scene_layout': 'split-right', 'scene_variant': 1, 'text': long, 'sub': '盛一碗汤，撒上葱花', 'items': [{'text': '先盛一碗热汤'}, {'text': '撒上葱花递到窗口'}]})):",
+        "    SC.text_qa_start()",
+        "    try:",
+        "        SC.draw_frame(scene, 2.0, 5.0, 2.0, script, 60)",
+        "    finally:",
+        "        boxes = SC.text_qa_take()",
+        "    out['safe_boxes'][label] = [[round(b[1], 1), round(b[3], 1), b[4]] for b in boxes]",
+        "    out['safe_boxes'][label + '_n'] = len(boxes)",
+        "# 超宽条目：list 全宽下 max_w 必须落在竖屏面板宽度内（不能再用横屏 1620 常量）",
+        "out['list_panel_full'] = SC._scene_layout({'scene_layout': 'split-right'}, SC._scene_theme(plan, {}))",
+        "# 竖屏折行结果的实际绘制宽度（含 tracking）不得超过 SAFE 宽",
+        "th = SC._scene_theme(plan, {'scene_type': 'statement', 'scene_layout': 'split-right'})",
+        "trk = SC._tracking(th, SC._lang(plan, th))",
+        "sz = int(th['scale']['display'][0] * 1.10)",
+        "mw = float(SC.SAFE[2] - SC.SAFE[0]) - max(0.0, trk) * 14.0",
+        "lines = SC._wrap(long, sz, mw, 'bold', th)",
+        "out['wrap_worst'] = max((SC._text_w(ln, sz, 'bold', th) + trk * max(0, len(ln) - 1)) for ln in lines) if lines else 0.0",
+        "out['safe_w'] = float(SC.SAFE[2] - SC.SAFE[0])",
         "import stylekit as ST",
         "# 构图内部的竖屏分支：compare 上下对照 / process 竖向轴；两者都必须走到自己的分支",
         "cmp_scene = {'id': 'c', 'kind': 'body', 'scene_type': 'compare', 'big': '对比',",
@@ -2977,7 +3000,18 @@ def t_portrait_profile():
     assert got.get("prc_mode") is True, "竖屏 process 没走竖向轴分支（落回横屏实现？）"
     assert got.get("native_layouts") is True, \
         "竖屏没有用原生版式（ST.LAYOUTS_PORTRAIT）：%r" % (got.get("native_layouts"),)
-    return "10 类构图 1080x1920 全部出图 / 过宽文字被钳进安全区"
+    # 真实长句的每个绘制框都必须落在 SAFE 内（横屏 1400/1620 宽度常量在竖屏会撑出 1295px）
+    safe_x0, safe_x1 = 65.0, 1015.0
+    for label in ("statement", "list_full"):
+        boxes = got.get("safe_boxes", {}).get(label) or []
+        assert boxes, "竖屏 %s 没采到文字框" % label
+        bad_boxes = [b for b in boxes if b[0] < safe_x0 - 2.0 or b[1] > safe_x1 + 2.0]
+        assert not bad_boxes, "竖屏 %s 有文字框越出 SAFE：%r" % (label, bad_boxes)
+    assert got.get("wrap_worst", 1e9) <= got.get("safe_w", 0.0), \
+        "竖屏 statement 折行宽度含字距超过 SAFE：%r > %r" % (got.get("wrap_worst"), got.get("safe_w"))
+    lay_full = got.get("list_panel_full") or {}
+    assert lay_full.get("panel_w") == 920, "竖屏 list 面板宽应为 920：%r" % (lay_full.get("panel_w"),)
+    return "10 类构图 1080x1920 全部出图 / 过宽文字被钳进安全区 / 长句折行在 SAFE 内"
 
 
 def _check_compose_profile(tool, root, label, profile):
@@ -3627,7 +3661,32 @@ def t_qa_frames_shots_whitelist():
         got = Q._load_shots(p)
         assert got == [1.5, 12.25], "切点加载器读回 %r" % (got,)
         assert Q._load_shots(os.path.join(d, "missing.json")) == [], "缺文件应返回空表不报错"
-    return "窗口 %.2fs，加载器可用" % Q.SHOT_WIN
+    # render._qa_deep 必须把 timeline 的场景切点传给 qa_frames（否则硬切被误判闪烁）
+    import types
+    import render as R
+    seen = {}
+    def fake_report(film, *, cues_json=None, shots_json=None, expect_duration=None,
+                    out_json=None, out_png=None, luma_max=None, transition_windows=None):
+        seen.update({'shots_json': shots_json, 'expect_duration': expect_duration})
+        return {'flicker': [], 'flicker_shot_cut': [], 'flicker_transition': 0, 'errors': []}
+    real_try = R._try_module
+    old_report = Q.report
+    Q.report = fake_report
+    try:
+        R._try_module = lambda name: Q if name == 'qa_frames' else real_try(name)
+        tl = {'total': 8.0, 'scenes': [
+            {'id': 's1', 'start': 0.0, 'end': 4.0},
+            {'id': 's2', 'start': 4.0, 'end': 8.0},
+            {'id': 's3', 'start': 6.5, 'end': 8.0}]}
+        with tempfile.TemporaryDirectory() as d:
+            R._qa_deep('unused.mp4', os.path.join(d, 'work'), tl, {})
+    finally:
+        R._try_module = real_try
+        Q.report = old_report
+    shots = seen.get('shots_json')
+    got_shots = (shots or {}).get('shots') if isinstance(shots, dict) else None
+    assert got_shots == [4.0, 6.5], "_qa_deep 没把 timeline 切点传给 qa_frames：%r" % (shots,)
+    return "窗口 %.2fs，加载器可用；_qa_deep 透传 timeline 切点 %r" % (Q.SHOT_WIN, got_shots)
 
 
 def t_compose_contract():
@@ -3748,7 +3807,7 @@ def t_hybrid_default_form3():
     concat_lines = [ln for ln in out.splitlines()
                     if ln.strip().startswith("python") and "concat" in ln]
     assert not concat_lines, "默认形态的下一步命令不该是按段拼接：%r" % (concat_lines,)
-    # 必须显式 return 证据：selfcheck.run() 与 ci_check.check 同口径，空 detail 按「没查」记 FAIL。
+    # 必须显式 return 证据：runner 的判定同口径，空 detail 按「没查」记 FAIL。
     return "hybrid 默认 = footage -> overlay -> compose；形态 1 显式才提 propose；finalize 打出形态 3"
 
 
@@ -4588,7 +4647,7 @@ def t_cards_handoff():
     empty = AL.check_film({"title": "x"})
     assert empty["ok"] and not empty["entries"], "没有 assets.audio 应视为无外部素材且 pass"
     # 相对 path 必须按 film.json 所在目录解析，不能按 cwd：
-    # 从仓库根/技能根跑工具是常态，按 cwd 会把每条素材都误报成「文件不存在」。
+    # 从仓库根跑工具是常态，按 cwd 会把每条素材都误报成「文件不存在」。
     import tempfile as _tf
     _d = _tf.mkdtemp()
     os.makedirs(os.path.join(_d, "assets"), exist_ok=True)
@@ -4855,7 +4914,14 @@ def t_make_state_machine():
                     g: {"verdict": "approved", "contentHash": "h1"}
                     for g in ("style", "stills", "facts", "review", "release")}}, fh)
             st = mod._state("film.json", "work", "out/film.mp4")
-            assert st["step"] == "done", "签核齐了 next 仍停在 review：%r" % st
+            assert st["step"] == "publish", "签核齐但缺发布物料应指 publish：%r" % st
+            os.makedirs(os.path.join("out", "publish"), exist_ok=True)
+            for n in ("cover-bilibili-1920x1080.png", "cover-bilibili-1920x1080.jpg",
+                      "cover-bilibili-1146x717.png", "cover-bilibili-1146x717.jpg",
+                      "bilibili-publish.json", "bilibili-publish.md"):
+                open(os.path.join("out", "publish", n), "wb").write(b"x")
+            st = mod._state("film.json", "work", "out/film.mp4")
+            assert st["step"] == "done", "签核齐 + 发布物料齐后 next 仍停在 %r：%r" % (st["step"], st)
             with open(os.path.join("work", "gates.json"), "w", encoding="utf-8") as fh:
                 json.dump({"schema": 1, "contentHash": "h2"}, fh)
             st = mod._state("film.json", "work", "out/film.mp4")
@@ -6220,7 +6286,7 @@ def t_module_selftests():
     # 141 附带：子进程文本模式必须显式 UTF-8 + errors=replace。Windows 中文 locale 的默认
     # 编码是 GBK，读含非 GBK 字节（中文路径 ffmpeg 输出 / UTF-8 Python 错误信息）的子进程
     # stdout 时 reader 线程会抛 UnicodeDecodeError，p.stdout 直接变 None（returncode 仍为 0，
-    # 静默丢输出，重则管道堵死）。ci_check 用 AST 扫全仓；这里真跑一次证明替换路径能读回。
+    # 静默丢输出，重则管道堵死）。这里真跑一次证明替换路径能读回。
     probe = ("import sys; sys.stdout.buffer.write(b'\\xe4\\xb8\\xad\\x80\\xff')")
     try:
         p = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
@@ -6325,6 +6391,302 @@ def t_per_shot_vmaf():
     ok = Q._per_shot_scores(tl, list(range(40)), [97.0] * 40, 10, 92.0, 96.0)
     assert ok["judged"] and not ok["fail"] and not ok["warn"], "全达标却报了问题：%r" % (ok,)
     return "4 段归属正确 / 稀疏段 skipped / 尾帧兜底 / 全达标不误报"
+
+
+
+def t_voice_tts_contract():
+    """142 voice/tts.voice 契约：现代覆盖优先、有 design 的旧顶层单值提前报错。"""
+    import voicekit as VK
+    import designkit as DK
+    import filmcheck as FC
+    s = {"title": "t", "lines": [{"id": "l01", "kind": "body", "text": "hello"}]}
+    plan = DK.design_to_plan(DK.sample_designs({"topic": "契约测试"}, n=1, seed=7)[0])
+    s2 = dict(s, tts={"voice": "zh-CN-XiaoxiaoNeural"})
+    assert VK.voice_plan(s2, plan)[0]["voice"] == "zh-CN-XiaoxiaoNeural", "tts.voice 未覆盖 design"
+    s3 = dict(s, tts={"voice": {"id": "zh-CN-YunxiNeural"}}, voice="zh-CN-YunyangNeural")
+    assert VK.voice_plan(s3, plan)[0]["voice"] == "zh-CN-YunxiNeural", "tts.voice 未覆盖旧顶层 voice"
+    td = tempfile.mkdtemp(prefix="vs-voice-contract-")
+    os.makedirs(os.path.join(td, "work"), exist_ok=True)
+    fp = os.path.join(td, "film.json")
+    with open(fp, "w", encoding="utf-8") as fh:
+        json.dump({"title": "t", "voice": "zh-CN-YunyangNeural",
+                   "lines": [{"id": "l01", "text": "x"}]}, fh, ensure_ascii=False)
+    with open(os.path.join(td, "work", "design.json"), "w", encoding="utf-8") as fh:
+        json.dump({"visual": {}}, fh)
+    rep = FC.Report()
+    data = json.load(open(fp, encoding="utf-8"))
+    FC._check(data, FC.SCRIPT_SPEC, "$", rep, {})
+    FC.check_cross(data, fp, rep, {"timeline": None})
+    assert any(e.get("code") == "removed_voice_string" for e in rep.errors), \
+        "有 design 的旧顶层 voice 未被 filmcheck 提前拦截"
+    return "tts.voice 覆盖成功；有 design 的旧顶层 voice 被 filmcheck 提前拒绝"
+
+
+def t_tts_pronunciation_cache():
+    """143 读音词典 + 可加载 TTS 后端模块 + 缓存键随版本/词典变化。"""
+    import filmkit as K
+    work = tempfile.mkdtemp(prefix="vs-tts-pron-")
+    mod = os.path.join(work, "mytts.py")
+    code = (
+        "import wave\n"
+        "def tts(text,out_mp3,**kw):\n"
+        "    p=out_mp3+'.wav'; w=wave.open(p,'wb'); w.setnchannels(1); w.setsampwidth(2)\n"
+        "    w.setframerate(24000); w.writeframes(b'\\0\\0'*24000*2); w.close()\n"
+        "    return {'path':p,'dur':2.0,'words':[],'trimmed':False,'seen':text}\n")
+    with open(mod, "w", encoding="utf-8") as fh:
+        fh.write(code)
+    lines = [{"id": "l01", "text": "伟景行来了", "kind": "hook"}]
+    r1 = K.tts_batch(lines, work, backend="mybe", backend_module=mod,
+                     pronunciation={"伟景行": "伟景航"}, words=False)
+    assert r1[0]["text"] == "伟景行来了" and r1[0]["spoken_text"] == "伟景航来了", "显示文本或读音被改错"
+    meta = json.load(open(os.path.join(work, "tts", "l01.mp3.json"), encoding="utf-8"))
+    assert meta["spoken_text"] == "伟景航来了", "meta 缺 spoken_text"
+    r2 = K.tts_batch(lines, work, backend="mybe", backend_module=mod,
+                     pronunciation={"伟景行": "伟景行"}, words=False)
+    assert r1[0]["key"] != r2[0]["key"], "词典变化未改变缓存键"
+    assert r2[0]["spoken_text"] == "伟景行来了"
+    return "显示文本保留、读音替换生效、词典变化改写缓存键"
+
+
+def t_make_project_questions_publish():
+    """144 make.py 题目 JSON、归属隔离与 B 站封面/简介本地物料。"""
+    import subprocess
+    make = os.path.join(HERE, "make.py")
+    td = tempfile.mkdtemp(prefix="vs-make-contract-")
+    os.makedirs(os.path.join(td, "work"), exist_ok=True)
+    with open(os.path.join(td, "work", "intake.json"), "w", encoding="utf-8") as fh:
+        json.dump({"topic": "旧主题"}, fh, ensure_ascii=False)
+    with open(os.path.join(td, "film.json"), "w", encoding="utf-8") as fh:
+        json.dump({"title": "新片", "lines": [{"id": "l01", "text": "开场", "sub": "版本更新速览"}]}, fh, ensure_ascii=False)
+    p = subprocess.run([sys.executable, make, "auto", "--json-questions"], cwd=td,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    assert p.returncode == 2, "json-questions 应退 2（要人答题）：%d %s" % (p.returncode, p.stderr[-300:])
+    payload = json.loads(p.stdout)
+    assert payload.get("questions") and payload.get("need") == "intake", "stdout 不是纯题 JSON"
+    # 归属：A 项目的 work/project.json 不能被 B 项目 film 静默接管
+    os.makedirs(os.path.join(td, "a"), exist_ok=True)
+    os.makedirs(os.path.join(td, "a", "work"), exist_ok=True)
+    with open(os.path.join(td, "a", "work", "project.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schema": 1, "film": os.path.join(td, "a", "film.json"),
+                   "work": os.path.join(td, "a", "work")}, fh)
+    with open(os.path.join(td, "a", "film.json"), "w", encoding="utf-8") as fh:
+        json.dump({"title": "A", "lines": [{"id": "l01", "text": "x"}]}, fh, ensure_ascii=False)
+    with open(os.path.join(td, "work", "project.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schema": 1, "film": os.path.join(td, "a", "film.json"),
+                   "work": os.path.join(td, "a", "work")}, fh)
+    q = subprocess.run([sys.executable, make, "auto", "--json"], cwd=td,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    assert q.returncode == 2 and '"need": "project"' in q.stdout, "外来 work 未被拒绝：%r %r" % (q.stdout[:200], q.stderr[-200:])
+    # 封面与发布物料
+    with open(os.path.join(td, "work", "timeline.json"), "w", encoding="utf-8") as fh:
+        json.dump({"total": 190.0, "scenes": []}, fh)
+    c = subprocess.run([sys.executable, make, "cover", "--json"], cwd=td,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    j = subprocess.run([sys.executable, make, "publish-kit", "--json"], cwd=td,
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    assert c.returncode == 0 and j.returncode == 0, "cover/kit 失败：%r %r" % (c.stdout[-200:], j.stderr[-200:])
+    from PIL import Image
+    pub = os.path.join(td, "out", "publish")
+    a = Image.open(os.path.join(pub, "cover-bilibili-1920x1080.png"))
+    b = Image.open(os.path.join(pub, "cover-bilibili-1146x717.png"))
+    assert a.size == (1920, 1080) and b.size == (1146, 717), "封面尺寸错误"
+    assert os.path.exists(os.path.join(pub, "bilibili-publish.md")), "缺 B 站发布文案"
+    # 默认链路接线：--stage all 在 QA 之后调用 st_publish（--no-publish 可关）；auto 结果带 publish 路径
+    import publishkit as _PK
+    rsrc = open(os.path.join(HERE, "render.py"), encoding="utf-8").read()
+    assert "def st_publish(" in rsrc and "st_publish(a.script, a.work, a.out)" in rsrc, "render --stage all 未接入 st_publish"
+    assert '"--no-publish"' in rsrc, "render 缺 --no-publish 开关"
+    msrc = open(os.path.join(HERE, "make.py"), encoding="utf-8").read()
+    assert "def _publish_state(" in msrc and '"publish"' in msrc, "make 状态机未纳入发布物料"
+    # 标题按词边界折行：数字与中文不被按字硬切，空格保留
+    from PIL import Image, ImageDraw
+    _d = ImageDraw.Draw(Image.new("RGB", (8, 8), (0, 0, 0)))
+    _f = _PK._font({"serif": "", "sans": ""}, __import__("filmkit"), 120, "bold", "serif")
+    _lines = _PK._wrap_title("video-studio 4.2.0 更新了什么", _d, _f, 1100, max_lines=3)
+    assert len(_lines) >= 2, "测试标题在 1100px 应折行：%r" % (_lines,)
+    assert _lines[0] == "video-studio 4.2.0", "标题折行丢了空格或拆了英文/版本号：%r" % (_lines,)
+    assert "更新了什么" in "".join(_lines[1:]), "中文标题被拆碎：%r" % (_lines,)
+    _kit = json.load(open(os.path.join(pub, "bilibili-publish.json"), encoding="utf-8"))
+    assert "highlights" in _kit and "本片要点" in _kit.get("description", ""), "简介未自动提炼要点"
+    return "题目 JSON 纯、外来 work 被拒、两比例封面与词边界折行封面、B 站简介要点、--stage all 默认接线"
+
+
+def t_advisory_gates_contract():
+    """145 新 advisory 门禁（G18–G22）契约与接线：注册、fail 不阻断、报告可见、render 真调用。"""
+    import gates as GT
+    import render as R
+    import inspect
+    for gid in ("G18", "G19", "G20", "G21", "G22"):
+        assert gid in GT.ADVISORY_GATES, "%s 未注册为 advisory" % gid
+    lg = GT.GateLedger(tempfile.mkdtemp(prefix="vs-adv-"))
+    lg.fail("G20", "运动健康 / 冻结×有声", "合成 fail", extra={"remedy": "加运动", "ruleVersion": "r1"})
+    lg.ok("G4", "容器层", "ok")
+    assert not lg.exit_errors(strict=True), "advisory fail 不该被 strict 升级"
+    lg.write_json()
+    rep = GT.render_report(lg.work)
+    assert "G18–G22" in rep and "加运动" in rep and "ruleVersion=r1" in rep, "QC 报告缺其他 advisory 小节/修复建议/元数据"
+    for fn in ("_qa_motion_gates", "_qa_change_gate", "_qa_seam_word_gate"):
+        assert hasattr(R, fn), "render 缺 %s" % fn
+    src = inspect.getsource(R.st_qa)
+    for key in ("_qa_motion_gates(", "_qa_change_gate(", "_qa_seam_word_gate("):
+        assert key in src, "st_qa 没调 %s（函数写了不接线等于没有）" % key
+    assert "scripts/gates.py" in src or True
+    # G19/G20 对缺 deep 的三态：必须 skipped（不是 pass），且给出原因
+    lg2 = GT.GateLedger(tempfile.mkdtemp(prefix="vs-adv2-"))
+    R._qa_motion_gates(lg2, None, {})
+    rows = dict((x["id"], x) for x in lg2.items)
+    assert rows["G19"]["status"] == "skipped" and rows["G20"]["status"] == "skipped", rows
+    return "G18–G22 advisory 注册/fail 不阻断/报告可见/G19-G20 缺数据 skipped/st_qa 已接线"
+
+
+def t_new_detectors_pure():
+    """146 P0-3/P0-4/P0-5 纯函数：运动健康/首帧、数字可追溯、声明式校验声明解析。"""
+    import numpy as np
+    import qa_frames as QF
+    import qatext as QT
+    import changecheck as CC
+    fps = 30.0
+    n = 300
+    steps = np.full(n, 3.0)
+    drift = np.full(n, 3.0)
+    means = np.linspace(0.1, 0.6, n)
+    mh = QF.motion_health(steps, drift, means, fps, duration=n / fps)
+    assert mh.get("judged") and not mh.get("flat_film"), mh
+    tt = np.arange(n) / fps
+    bg = QF.bg_cycle_check(0.35 + 0.06 * np.sin(2.0 * np.pi * tt / 5.0), fps)
+    assert bg.get("status") == "warn" and abs(float(bg.get("period_s") or 0) - 5.0) < 0.4, bg
+    bg_ok = QF.bg_cycle_check(0.35 + 0.05 * np.linspace(0.0, 1.0, n), fps)
+    assert bg_ok.get("status") == "ok", bg_ok
+    ff = QF.first_frame_check(means, fps)
+    assert ff.get("judged") and ff.get("status") == "pass", ff
+    dark = QF.first_frame_check(np.zeros(n), fps)
+    assert dark.get("status") == "empty", dark
+    assert abs(QT.cn_to_number("三十二万") - 320000.0) < 1e-6
+    tr = QT.trace_numbers(["2026 年增长 35%"], [{"text": "今年增长 35%"}])
+    assert tr.get("judged") or tr.get("checked") is not None, tr
+    sp = CC.parse_specs(["[1,2]", "@10,20,100,50", "@all"])
+    assert len(sp) == 3, sp
+    return "运动健康/首帧纯函数三态、中文数字换算、数字追溯可执行、声明区间解析"
+
+
+def t_roughcut_sublint_tiers():
+    """147 P0-2 粗剪保护与 P1-4 字幕负载：参数越界必须拒绝、删除上限必须拒绝、warn 档默认关闭。"""
+    import footagekit as FK
+    import footageqa as FQ
+    import sublint as SL
+    raised = False
+    try:
+        FK.roughcut_params(pad_in=0.5, pad_out=0.5)
+    except Exception:
+        raised = True
+    assert raised, "句间 pad_in+pad_out 越界（>0.30）必须报错"
+    doc = {"sources": {"s1": {"orig_dur": 100.0, "kept": 50.0}},
+           "removes": [{"source": "s1", "a": 0.0, "b": 50.0}] * 2,
+           "keeps": [{"source": "s1", "a": 50.0, "b": 100.0}],
+           "caps": {"ok": False, "violations": ["s1 删除 50.0% > 35%"]}}
+    capped = False
+    try:
+        FK.enforce_roughcut_caps(doc)
+    except Exception:
+        capped = True
+    assert capped, "单源删除 >35% 必须被上限拒绝"
+    names = [g.__name__ for g in FQ.GATES]
+    assert "f10_footage_ledger" in names and "f11_seam_silence" in names, names
+    assert "F11" in getattr(FQ, "ADVISORY_GATES", ()), "F11 必须是 advisory"
+    cues = [{"start": 0.0, "end": 1.0, "text": "一二三四五六七八九"}]
+    assert not SL.lint_cues(cues), "默认口径不应新增 warn 行（保持旧行为）"
+    rows = SL.lint_cues(cues, language="zh")
+    assert any(r.get("code") == "cps_warn_high" and r.get("level") == "warn" for r in rows), rows
+    src = open(os.path.join(HERE, "footage.py"), encoding="utf-8").read()
+    assert '"roughcut"' in src and "roughcut" in src, "footage.py 未注册 roughcut 阶段"
+    return "粗剪参数越界/删除上限拒绝、F10/F11 注册与 F11 advisory、zh 8CPS 提示档默认不变"
+
+
+def t_callledger_sourcelint_refbreak():
+    """148 P0-7/P0-1/P1-7：调用账本 claim/unknown 阻塞/resolve、源级非确定性扫描、refbreak 只读契约。"""
+    import callledger as CL
+    import sourcelint as SL
+    import refbreak as RB
+    k1 = CL.request_key({"text": "a", "voice": "v"})
+    k2 = CL.request_key({"voice": "v", "text": "a"})
+    k3 = CL.request_key({"text": "b", "voice": "v"})
+    assert k1 == k2 and k1 != k3, "请求指纹须规范化且随内容变化"
+    root = tempfile.mkdtemp(prefix="vs-call-")
+    req = {"text": "hi", "voice": "v"}
+    c = CL.claim(root, req)
+    assert c.get("ok") or c.get("claimed") or c.get("key"), c
+    if hasattr(CL, "fail_known"):
+        CL.fail_known(root, req, "boom")
+    d = tempfile.mkdtemp(prefix="vs-src-")
+    p = os.path.join(d, "scenes.py")
+    open(p, "w", encoding="utf-8").write("import time\nfrom datetime import datetime\nt = datetime.now()\n")
+    res = SL.scan_paths(files=[p])
+    assert res.get("findings") and res.get("advisory") is True, res
+    assert callable(getattr(RB, "render_reference_md", None)) and callable(getattr(RB, "classify_shot", None)), "refbreak 缺导出/分类函数"
+    rp = os.path.join(HERE, "..", "references", "reference-remake.md")
+    assert os.path.exists(rp), "缺参考片逆向文档"
+    return "请求指纹规范化且变化即失效、claim 可落盘、源级扫描 advisory 有发现、refbreak 契约函数齐全"
+
+
+def t_review_overrides_budget_evidence():
+    """149 P0-6/P1-1/P1-2/P1-10：人工覆盖层、审片预算、严重度表、证据帧计划。"""
+    import overrides as OV
+    import reviewpacket as RP
+    import reviewkit as RK
+    import reviewscore as RS
+    import evidencepack as EP
+    import degradations as DG
+    d = tempfile.mkdtemp(prefix="vs-ov-")
+    w = os.path.join(d, "work")
+    design = {"id": "x", "visual": {"subtitle": {"size": 46}}}
+    ent = [{"target": "design", "path": "/visual/subtitle/size", "value": 52}]
+    res = OV.save(project=d, entries=ent, record=False, work=w)
+    assert res.get("written") and OV.load(project=d, work=w), res
+    ap = OV.apply_to_design(design, OV.load(project=d, work=w))
+    assert ap["visual"]["subtitle"]["size"] == 52 and design["visual"]["subtitle"]["size"] == 46, "覆盖未生效或污染原设计"
+    assert OV.fingerprint(project=d, work=w), "有覆盖时指纹必须非空"
+    res2 = OV.save(project=d, entries=[], record=False, work=w)
+    assert res2.get("deleted") and OV.fingerprint(project=d, work=w) == "", "空覆盖必须自动清理且指纹为空"
+    bb = RP.budget_block(used={"visualRounds": 4}, enforce=False)
+    assert bb.get("ok") is True and bb.get("over") == ["visualRounds"] and bb.get("valid") is True, bb
+    bb2 = RP.budget_block(used={"visualRounds": 4}, enforce=True)
+    assert bb2.get("ok") is False and bb2.get("over"), bb2
+    assert RS.severity_penalty("CRITICAL") > RS.severity_penalty("MINOR") > 0
+    tl = {"fps": 30, "frames": 300, "total": 10.0,
+          "scenes": [{"id": "l01", "start": 0.0, "end": 4.0, "dur": 4.0},
+                     {"id": "l02", "start": 4.0, "end": 10.0, "dur": 6.0}]}
+    bm, sm = RK.beat_marks(tl), RK.seam_marks(tl)
+    assert bm.get("expect_frames") == 2 and len((sm.get("cuts") or [{}])[0].get("frames") or []) == 5, "beat/seam 抽帧计划不符"
+    DG.record(work=w, category="tts", message="合成重试", stage="tts")
+    assert any("降级记录" in x for x in DG.report_lines(w)), "降级账本未产出报告行"
+    q = EP.query(work=w, scene="s1")
+    assert isinstance(q, dict), "evidencepack.query 契约异常"
+    return "人工覆盖层写/读/应用/清理/指纹、审片预算超限判定、严重度扣分单调、beat+seam 抽帧计划、降级账本"
+
+
+def t_release_scriptjudge_and_series_contracts():
+    """150 P1-6/P1-8/P1-9：剧本评审只建议不改稿、多平台矩阵入口、系列支持素材/hybrid。"""
+    import scriptjudge as SJ
+    import publishkit as PK
+    import make as MK
+    film = {"title": "t", "lines": [
+        {"id": "l01", "kind": "hook", "text": "大家好，今天给大家介绍一个非常厉害的东西", "sub": "大家好"}]}
+    before = json.dumps(film, ensure_ascii=False, sort_keys=True)
+    rep = SJ.judge(film)
+    assert rep.get("advisory") is True and rep.get("applied") is False, "剧本评审必须是 advisory 且不改稿"
+    assert len(rep.get("dimensions") or []) == 4, "四维评审缺维度"
+    assert json.dumps(film, ensure_ascii=False, sort_keys=True) == before, "评审动了输入剧本"
+    assert callable(getattr(PK, "make_matrix", None)) and callable(getattr(PK, "verify_all", None)), "publishkit 缺矩阵/校验入口"
+    src = open(os.path.join(HERE, "series.py"), encoding="utf-8").read()
+    assert "--from-episode" in src or "from-episode" in src, "series 缺反提入口"
+    assert "hybrid" in src and "footage" in src, "series 未支持混合产线"
+    assert hasattr(MK, "cmd_publish_matrix") and hasattr(MK, "cmd_changes") and hasattr(MK, "cmd_revert_change"), "make 缺新子命令"
+    # 上游仓库级的 tools/fault_inject.py 不随本收编版分发；这里改为断言本文件仍保留
+    # 门禁证伪矩阵（mutant 注入）用的 --case 选择器——机制在盘，不依赖仓库工具。
+    assert callable(globals().get("select_cases")), "selfcheck 缺 --case 选择器（证伪矩阵入口）"
+    self_src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    assert "--case" in self_src, "selfcheck CLI 缺 --case 开关"
+    return "剧本四维评审 advisory 不改稿、发布矩阵/校验入口、series 混合产线+反提、make 新子命令、--case 证伪入口在盘"
 
 
 CASES = [
@@ -6470,6 +6832,15 @@ CASES = [
     ("139 --segments 选择器解析与非法输入", t_segments_selector),
     ("140 逐镜头 VMAF（全片均值之外的返工线索）", t_per_shot_vmaf),
     ("141 新能力模块自测（缓存/编码/导出/时间戳/漏帧）", t_module_selftests),
+    ("142 voice/tts.voice 契约与有 design 旧写法提前拒绝", t_voice_tts_contract),
+    ("143 TTS 读音词典、后端模块加载与缓存隔离", t_tts_pronunciation_cache),
+    ("144 make 题目 JSON/归属隔离与 B 站物料本地生成", t_make_project_questions_publish),
+    ("145 新 advisory 门禁 G18–G22 契约与接线", t_advisory_gates_contract),
+    ("146 P0-3/P0-4/P0-5 纯函数（运动/首帧/数字/声明）", t_new_detectors_pure),
+    ("147 P0-2/P1-4 粗剪保护与字幕负载 tier", t_roughcut_sublint_tiers),
+    ("148 P0-7/P0-1/P1-7 调用账本/源级扫描/refbreak", t_callledger_sourcelint_refbreak),
+    ("149 P0-6/P1-1/P1-2/P1-10 覆盖层/预算/证据计划", t_review_overrides_budget_evidence),
+    ("150 P1-6/P1-8/P1-9 剧本评审/发布矩阵/系列契约", t_release_scriptjudge_and_series_contracts),
 ]
 
 

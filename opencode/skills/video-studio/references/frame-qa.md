@@ -724,3 +724,74 @@ S.event(0.62, 'ring',   {});           // 纯装饰事件：用通用名，不�
 
 两条都没做时，`deep.json` 里 `sync` 恒为 `[]`，同时会有一条 warning 明说"同步对照跳过"。
 **看到 `sync: []` 先确认是"真的同步"还是"根本没查"**——`warnings` 里有没有那句话就是判据。
+
+
+---
+
+## 7. 2026-12 新增：运动健康 / 首帧 / 纯色闪 / 冻结×有声（P0-3，advisory）
+
+> 开源对标：huashu-motion（MIT，qa.js）、cinecode（MIT，qc.py）、ffmpeg-skill（MIT，contentcheck）、
+> open-edit（Apache-2.0，dead-air/blank-frames）、vidlint（MIT，frozen-with-audio）、video-talkcraft
+> （PolyForm-NC，仅借"母版前静止探针"思路，净室重写）。全部是**加法**：不改既有 `flicker` /
+> `black_windows` / `errors` / 退出码语义，新结果写进报告附加字段并只进 `warnings`。
+
+### 7.1 报告新增字段（`deep.json`）
+
+| 字段 | 含义 | 关键阈值 |
+|---|---|---|
+| `motion_health` | `{judged, duration_s, mean_activity, first_5s_mean, first_5s_peak, max_static_s, longest_static, dead_time_s, dead_ratio, dead_runs, per_second_mean, hard_cut_count, hard_cut_density_per_min, hard_cuts, flat_film}` | 死区 `MOTION_DEAD_EPS=0.25`（160×90 平均帧差·255）、`MOTION_DEAD_MIN_S=1.0`；静止 `FLAT_DRIFT_EPS=1.5`/0.5 s；`flat_film` = 片长≥6 s 且全片均值<0.8 且硬切<3/min；硬切 = 帧差≥6 且下一帧回落到 40% 以下且 `backs≥8` |
+| `hook` | `{judged, status: ok|weak|skipped, activity_2s, detail}` | 前 2 s 平均活动度 < 0.35 → `weak`（只 warning，不阻断） |
+| `first_frame` | `{judged, status: pass|fade_in|dark_open|empty, t0_luma, dark_run_s, near_black, fade_in_likely, empty, detail}` | 近黑 `<0.045`；≤0.7 s 判淡入（项目片头 0.5 s 淡入不误报）；0.7–1.0 s `dark_open`；>1.0 s `empty`（warning） |
+| `flash_colors` | `{judged, candidates: [{t, step, back, std, luma, kind, expected, at_transition}], count, unexplained}` | 单帧近纯色：块峰值差≥20、`backs`≤10（回到原位）、帧内 std≤12、亮度不在近黑/近白。已登记视觉事件/转场窗口内标 `expected`/`at_transition` |
+| `freeze_audio` | `{judged, runs: [{t0,t1,dur,audio: active|silent|unknown,severity: error|warning,active_windows,...,note}], strong, warnings}` | 冻结 = 平均帧差≤0.25 连续≥1.2 s；与响度曲线（0.1 s 窗，> -45 近似 LUFS 算有声）求交：有声 → `severity=error`（warning 文案带 **【强】** 前缀），无声 → warning；无响度曲线 → `unknown`+warning |
+| `bg_cycle` | `{judged, status: ok|warn|skipped, period_s, amplitude, peak_frac, t0, t1, detail}` | 背景扫光/呼吸：160×90 逐帧均值线性去趋势后，周期 0.8–10 s 内最强谱峰占比 ≥0.35 且重构摆幅 ≥0.035（≈9/255）；`warn` 只进 warnings 并被 G20 汇总 |
+
+### 7.2 判据口径与已知边界
+
+- **首帧不按"近黑=空窗"一刀切**：本项目渲染器片头 0.5 s 有淡入，第 0 帧本来就暗；`first_frame_check`
+  按"暗段持续时长"分 4 档，只有 >1.0 s 才报 `empty`。静态/typographic 片的纯色首帧同样走此口径。
+- **纯色闪与既有单帧闪烁的关系**：flicker 的既有判据对"整屏同向单帧突变"本来就会报 error（旧语义
+  不改）；`flash_colors` 是**并行的归因分类**——告诉人"这是纯色闪（非黑）"，不豁免、不降级旧 error。
+- **冻结×有声不进 errors**：新增判据保持 advisory（G20 记账，见 delivery-gates.md）。`freeze_audio.strong`
+  给出 `severity=error` 的强信号；上层要阻断时读它。
+- **冻结/死区与近黑空窗重叠的段不计**：空窗已由 G8/G9 的 error 覆盖，避免重复告警。
+- **背景周期闪动（`bg_cycle`）与单帧闪烁/运动健康的边界**：`flicker` 只抓孤立单帧尖峰，
+  `motion_health` 只量平均活动度——两者都会放过“整屏背景按 2–10 s 周期缓慢明暗起伏”的
+  多层扫光带/点阵/扫描线叠加。`bg_cycle_check()` 对逐帧均值做去趋势 rFFT，命中只写 warning、
+  不产生 error、不改退出码；它是启发式告警（正常内容自身的低频明暗变化也可能命中），
+  人工复核后可按设计接受或改掉全屏扫光层（见 aesthetic-rules.md Q4）。注意 `bg_cycle` 与
+  `motion_health` 是同一现象的两面：全屏扫光既让 `bg_cycle` 命中、又虚高“运动健康”；静态化后
+  以前者为 `ok`、后者转 flatFilm 告警为**预期终态**，以 §12 配方与签核显式接受收口（scene-authoring.md §12）。
+- **`--no-motion`**：跳过全部新增判据（对应字段记 `skipped`）；旧字段/退出码完全不变。
+- **`report(..., motion_scan=False)`**：模块 API 同义开关。
+
+### 7.3 母版前静止探针（编码前，零母版成本）
+
+`qa_frames.pre_freeze_probe(tl, scenes_mod, script, *, fracs=(0.25,0.5,0.75), gap_s=0.8, eps=1.5)`
+按 timeline 逐镜渲染 25/50/75% 两个时刻（相隔 0.8 s）的帧，取最活跃 8×8 块平均灰度差；≤1.5 记
+静止候选。**只提示不阻断**；静态字幕卡/定版页可能是刻意静止。缺 `draw_frame`/空 timeline →
+`judged=False` + `skipped` 原因（没探 != 没有静止）。
+
+CLI（不需要成片）：
+
+```bash
+python qa_frames.py --pre-freeze --timeline work/timeline.json [--scenes assets/scenes.py] \
+    [--script film.json] [--out work/qa/pre_freeze.json]
+# advisory：退出码恒 0；缺 --timeline / 读不了文件返回 2
+```
+
+集成建议（make.py / render.py 的 frames 阶段之前调用，默认关闭或只打 WARN，不阻断）：
+
+```python
+import qa_frames as QF
+rep = QF.pre_freeze_probe(tl, scenes_mod, script)
+for w in rep.get("warnings") or []:
+    print("   [WARN][pre-freeze]", w)
+```
+
+### 7.4 自检
+
+`python qa_frames.py --selftest` 现为 28 项（新增：运动健康/首帧/纯色闪/冻结联判纯函数、母版前静止
+探针、运动/首帧/冻结×有声/纯色闪端到端），含冻结+有声 → strong 且不进 errors、全静止片 flatFilm+weak、
+纯色闪 1 条进去重归因 warning、`motion_scan=False` 记 skipped，以及背景 5 s 周期扫光命中 /
+线性漂移不误报 / 短片 skipped 等断言。

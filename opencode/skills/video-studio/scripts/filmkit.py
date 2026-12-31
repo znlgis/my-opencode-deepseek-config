@@ -70,6 +70,7 @@ CUE_ALIASES = {
 # 会一路跑到滤镜阶段才挂，报错离原因太远。所以每个候选都必须真的跑通
 # "ffmpeg -version" 且 returncode == 0 才算可用（超时/异常一律视为不可用）。
 _FFMPEG_ENV = "FILMKIT_FFMPEG"
+_FFPROBE_ENV = "FILMKIT_FFPROBE"
 _FFMPEG_STRICT_ENV = "FILMKIT_FFMPEG_STRICT"
 _FFMPEG_UP_LEVELS = 5           # 从 cwd 向上最多找 5 层父目录的便携布局
 _FFMPEG_NAMES = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
@@ -240,8 +241,13 @@ def _find_ffprobe(ffmpeg=None) -> str:
     if hit:
         return hit
     cand = ""
+    explicit = (os.environ.get(_FFPROBE_ENV) or "").strip()
+    if len(explicit) >= 2 and explicit[0] == explicit[-1] and explicit[0] in "\"'":
+        explicit = explicit[1:-1].strip()
+    if explicit and os.path.exists(explicit):
+        cand = explicit
     looks_pathy = os.path.isabs(ff) or os.sep in ff or bool(os.altsep and os.altsep in ff)
-    if looks_pathy:
+    if not cand and looks_pathy:
         d = os.path.dirname(os.path.abspath(ff))
         names = ("ffprobe.exe", "ffprobe") if os.name == "nt" else ("ffprobe", "ffprobe.exe")
         for name in names:
@@ -671,6 +677,132 @@ _tw_cache = {}
 # 但绝不静默——超出 max_lines 的字会被丢弃，用户必须知道。
 _sub_trunc_warned = set()
 
+# ---- 字幕元数据采集钩子（P0-4，opt-in：默认关，零开销、零像素变化）----
+# 为什么需要：G13 的 scenes.text_qa_* 只采场景文字，字幕是 render 在 draw_frame 之后
+# 用 draw_subtitle 另画的。qatext 的对比度/字号/遮挡/数字追溯要覆盖字幕，就得拿到
+# 字幕**真实落笔框/字号/颜色**。钩子只在 text_meta_start() 打开期间记录，正常出片
+# 恒关；不改变 draw_subtitle 的任何绘制路径。
+_TEXT_META_ON = False
+_TEXT_META = []
+
+
+def subtitle_meta_start():
+    """打开字幕元数据采集（qatext.audit_scan 用）；返回 True。"""
+    global _TEXT_META_ON
+    _TEXT_META.clear()
+    _TEXT_META_ON = True
+    return True
+
+
+def subtitle_meta_take():
+    """取走并关闭字幕元数据采集；返回 [{kind, text, box, size, color, role, lines}]。"""
+    global _TEXT_META_ON
+    _TEXT_META_ON = False
+    out = list(_TEXT_META)
+    _TEXT_META.clear()
+    return out
+
+
+def _norm_highlight(highlight, t=None, highlight_color=None):
+    """把 highlight 配置（bool/str/dict）归一化成 {mode, color, t} 或 None（关闭）。"""
+    if highlight is None or highlight is False:
+        return None
+    if isinstance(highlight, dict):
+        cfg = dict(highlight)
+        if cfg.get("enabled") is False:
+            return None
+        mode = str(cfg.get("mode") or "active").strip().lower()
+        color = cfg.get("color") if cfg.get("color") is not None else highlight_color
+        tt = cfg.get("t") if cfg.get("t") is not None else t
+    elif isinstance(highlight, str):
+        s = highlight.strip().lower()
+        if s in ("off", "false", "none", "0", ""):
+            return None
+        mode, color, tt = s, highlight_color, t
+    else:
+        mode, color, tt = "active", highlight_color, t
+    if mode in ("1", "true", "on", "yes"):
+        mode = "active"
+    if mode not in ("active", "all"):
+        mode = "active"
+    if tt is not None:
+        try:
+            tt = float(tt)
+        except (TypeError, ValueError):
+            tt = None
+    return {"mode": mode, "color": color, "t": tt}
+
+
+def highlight_kwargs(plan, t=None):
+    """从已解析计划取逐词高亮的 draw_subtitle 参数（默认关闭 -> 返回空 dict）。
+
+    为什么要单独一个函数而不是塞进 subtitle_kwargs：高亮依赖当前显示时刻 t；
+    subtitle_kwargs 的调用方（参考帧 / qatext 审计）不一定传 t，塞进去会让参考帧与
+    成片在不同时刻画出的字幕不一致（VMAF 会掉）。渲染路径按需合并：
+        K.draw_subtitle(frame, text, theme=th, words=words, t=tg,
+                        **K.subtitle_kwargs(plan), **K.highlight_kwargs(plan, tg))
+    qavmaf 的参考帧同理传 t=t，保证同源。design 字段：visual.subtitle.highlight，
+    可为 true / "active" / "all"，或 {"mode":"active","color":[r,g,b]}。
+    """
+    sub = plan.get("subtitle") if isinstance(plan, dict) else None
+    if not isinstance(sub, dict):
+        return {}
+    cfg = _norm_highlight(sub.get("highlight"), t=t)
+    if cfg is None:
+        return {}
+    kw = {"highlight": cfg["mode"]}
+    if cfg.get("t") is not None:
+        kw["t"] = cfg["t"]
+    if cfg.get("color") is not None:
+        kw["highlight_color"] = cfg["color"]
+    return kw
+
+
+def _draw_subtitle_runs(d, ln, x, y, f, ink, runs):
+    """按 runs=[(text, rgba)] 在同一行连续绘制（前缀宽度定位，字距与整行一致）。"""
+    if not runs:
+        return
+    prefix = ""
+    for seg, fill in runs:
+        if not seg:
+            continue
+        px = x + text_w(prefix, f)
+        d.text((px, y), seg, font=f, fill=fill)
+        prefix += seg
+
+
+def _highlight_runs(ln, ink, words, t, mode, hi_ink):
+    """把一行文字按词表切成 [(text, rgba)]：活跃词（或全部）用高亮色。"""
+    toks = [str(w.get("text") or "") for w in (words or []) if str(w.get("text") or "")]
+    if not toks:
+        return [(ln, ink)]
+    out, pos = [], 0
+    for w in words or []:
+        tok = str(w.get("text") or "")
+        if not tok or pos >= len(ln):
+            continue
+        i = ln.find(tok, pos)
+        if i < 0:
+            continue
+        if i > pos:
+            out.append((ln[pos:i], ink))
+        active = (mode == "all") or (t is not None and _word_active(w, t))
+        out.append((tok, hi_ink if active else ink))
+        pos = i + len(tok)
+    if pos < len(ln):
+        out.append((ln[pos:], ink))
+    return out or [(ln, ink)]
+
+
+def _word_active(w, t):
+    try:
+        s, e = float(w.get("start")), float(w.get("end"))
+    except (TypeError, ValueError):
+        return False
+    if e < s:
+        s, e = e, s
+    return s - 1e-6 <= float(t) < e + 1e-6
+
 
 def wrap_cn_cached(s: str, size: int, max_w: float, weight: str = "reg",
                    family: str = "sans"):
@@ -829,7 +961,8 @@ def subtitle_kwargs(plan):
 
 def draw_subtitle(img, text: str, alpha=1.0, size=46, y=None, band_w=None,
                   theme=None, family=None, words=None, align="center",
-                  plate_alpha=None, radius=10, color=None, max_lines=2):
+                  plate_alpha=None, radius=10, color=None, max_lines=2,
+                  highlight=None, t=None, highlight_color=None):
     """烧字幕。theme（stylekit 主题）与 family（字体族）可选：
     theme=None 时用内置墨色/黑背板，逐像素可控。words 传句内词表时按词边界折行。
 
@@ -837,6 +970,12 @@ def draw_subtitle(img, text: str, alpha=1.0, size=46, y=None, band_w=None,
     默认值 = 最朴素的字幕带，所以不带这些参数的调用逐像素不变。为什么是参数：
     字幕样式若是**模块常量**，任何两条片子的字幕带都一模一样 —— 这正是"大面积重复"。
     这些参数由 design.json 的 visual.subtitle 决定（见 designkit.subtitle_of）。
+
+    highlight / t / highlight_color（2026-12，P1-4，默认关闭）：逐词高亮。
+      highlight=True|"active" 用 t 匹配 words[].start/end，命中的词用高亮色重绘；
+      highlight="all" 所有词高亮；highlight=None/False 或 t=None 时**完全走旧绘制循环**
+      （逐像素不变）。words 来自 sub_words_at（绝对时间 words_abs），t 是当前显示时刻。
+      高亮不改变折行与字号，只改词的颜色；设计侧校验高亮色对背板的对比度。
     """
     if not text or alpha <= 0.01:
         return img
@@ -895,6 +1034,30 @@ def draw_subtitle(img, text: str, alpha=1.0, size=46, y=None, band_w=None,
         plate = tuple(th["bg2"]) + (int(_pa * alpha),)
     if plate[3] > 0:
         d.rounded_rectangle([bx0, by0, bx1, by1], radius=int(radius), fill=plate)
+    # 字幕元数据（opt-in 钩子）：记录真实落笔框/字号/颜色，供 qatext 体检
+    if _TEXT_META_ON:
+        _TEXT_META.append({"kind": "subtitle", "text": str(text),
+                           "box": [float(bx0), float(by0), float(bx1), float(by1)],
+                           "size": int(f.size), "lines": list(lines),
+                           "color": list(ink_rgb), "plate": list(plate[:3]),
+                           "plate_alpha": int(plate[3]), "alpha": float(alpha),
+                           "align": str(align), "max_lines": int(max_lines),
+                           "role": "subtitle"})
+    _hi = _norm_highlight(highlight, t=t, highlight_color=highlight_color)
+    if _hi is not None and _hi.get("t") is not None and words:
+        if _hi.get("color") is not None:
+            hi_rgb = tuple(int(x) for x in _hi["color"])[:3]
+        elif th is not None and th.get("accent") is not None:
+            hi_rgb = tuple(int(x) for x in th["accent"])[:3]
+        else:
+            hi_rgb = (255, 214, 102)          # 深底默认暖黄高亮（与白字对比度 > 6）
+        hi_ink = tuple(hi_rgb) + (int(255 * alpha),)
+        for i, ln in enumerate(lines):
+            lw = text_w(ln, f)
+            x = (cx - 34 + 34) if align == "left" else (cx - lw / 2)
+            runs = _highlight_runs(ln, ink, words, _hi["t"], _hi["mode"], hi_ink)
+            _draw_subtitle_runs(d, ln, x, base_y + i * lh, f, ink, runs)
+        return img
     for i, ln in enumerate(lines):
         lw = text_w(ln, f)
         x = (cx - 34 + 34) if align == "left" else (cx - lw / 2)
@@ -1938,14 +2101,15 @@ def tts_key(text, voice, rate, pitch) -> str:
 
 
 def tts_key_v2(text, voice, rate, pitch, volume="+0%", trim=True, trim_db=-42.0,
-               keep_ms=None) -> str:
+               keep_ms=None, backend="edge") -> str:
     """v2 缓存键：把 volume / trim 开关也纳入。
 
     为什么必须升 v2：trim 不进键时，用户把 trim_silence 改成 false 之后，
     老 meta 里 trimmed=True 仍会命中第一条分支，返回**裁剪版**——"关了裁剪其实没关"。
     """
-    payload = "%s|%s|%s|%s|%s|%s|%s|%s" % ("v2", text, voice, rate, pitch,
-                                           volume, int(bool(trim)), round(float(trim_db), 3))
+    payload = "%s|%s|%s|%s|%s|%s|%s|%s|%s" % ("v2", text, voice, rate, pitch,
+                                           volume, int(bool(trim)), round(float(trim_db), 3),
+                                           str(backend or "edge"))
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1972,6 +2136,60 @@ def register_tts_backend(name, fn, *, note=""):
 
 def tts_backend_names():
     return ["edge"] + sorted(n for n in TTS_BACKENDS if n != "edge")
+
+
+def pronunciation_pairs(pronunciations=None):
+    """把 tts.pronunciations 规整成 [(from, to)]，长词优先替换。"""
+    pairs = []
+    if isinstance(pronunciations, dict):
+        pairs = [(str(k), str(v)) for k, v in pronunciations.items() if str(k)]
+    elif isinstance(pronunciations, list):
+        for row in pronunciations:
+            if isinstance(row, dict):
+                a = row.get("from") or row.get("text") or row.get("phrase")
+                b = row.get("to") or row.get("tts_text") or row.get("replacement")
+                if a and b is not None:
+                    pairs.append((str(a), str(b)))
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                pairs.append((str(row[0]), str(row[1])))
+    return sorted([(a, b) for a, b in pairs if a], key=lambda x: -len(x[0]))
+
+
+def apply_pronunciations(text, pronunciations=None):
+    """合成前的读音替换；显示/字幕仍由 lines[].text 决定。"""
+    out = str(text or "")
+    for a, b in pronunciation_pairs(pronunciations):
+        out = out.replace(a, b)
+    return out
+
+
+def load_tts_backend_module(module_spec, backend=None):
+    """从 .py 文件加载用户 TTS 后端（仅本地项目文件，默认不启用）。
+
+    模块需导出 tts(text, out_mp3, *, voice, rate, pitch, volume, trim, trim_db, words)
+    或 register()（在其内调用 register_tts_backend）。
+    """
+    if not module_spec:
+        return ""
+    import importlib.util
+    path = os.path.abspath(os.path.expanduser(str(module_spec)))
+    if not os.path.isfile(path):
+        raise RuntimeError("TTS 后端模块不存在：%s" % path)
+    name = "vs_tts_backend_" + hashlib.sha1(path.encode("utf-8")).hexdigest()[:10]
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = str(backend or getattr(mod, "BACKEND_NAME", "") or "custom")
+    if hasattr(mod, "register") and callable(mod.register):
+        try:
+            mod.register()
+        except TypeError:
+            mod.register(sys.modules[__name__])
+    if target not in TTS_BACKENDS and callable(getattr(mod, "tts", None)):
+        register_tts_backend(target, mod.tts, note="module:%s" % path)
+    if target not in TTS_BACKENDS:
+        raise RuntimeError("TTS 后端模块 %s 未注册后端 %r（需导出 tts() 或 register()）" % (path, target))
+    return target
 
 
 def tts_words_key(text, voice, rate, pitch, volume="+0%", trim=True,
@@ -2067,9 +2285,73 @@ def words_summary(words, dur=None):
                 start=round(float(ws[0]["start"]), 4) if n else None)
 
 
+def _tts_call_ledger():
+    """懒加载同目录 callledger（外部调用纪律账本）；缺失返回 None（不拖垮 TTS 主干）。"""
+    try:
+        import callledger as _CL                            # noqa: PLC0415
+        return _CL
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def _tts_local_cfg_fp(out_mp3):
+    """本地 TTS 后端配置指纹：命令模板/引擎/模型变了，请求键与回执要跟着变。"""
+    try:
+        import tts_local as _TL                             # noqa: PLC0415
+        return _TL.config_fingerprint(out_mp3)
+    except Exception:                                       # noqa: BLE001
+        return ""
+
+
+def _tts_call_request(text, voice, rate, pitch, vol, trim, trim_db, backend,
+                      target, backend_module="", local_cfg=""):
+    """TTS 规范化请求（P0-7）：只收"会改变合成结果"的参数，时间/重试/线程数不进键。
+
+    target=输出文件名：两句相同台词落在不同行时各自 claim，不会互相阻塞；
+    同一行重复调用才是"同一请求"。
+    """
+    CL = _tts_call_ledger()
+    if CL is None:
+        return None
+    params = {"text": str(text), "voice": str(voice), "rate": str(rate),
+              "pitch": str(pitch), "volume": str(vol), "trim": bool(trim),
+              "trim_db": round(float(trim_db), 3), "backend": str(backend or "edge")}
+    if backend_module:
+        params["backend_module"] = os.path.basename(str(backend_module))
+    if local_cfg:
+        params["local_config"] = str(local_cfg)
+    return CL.normalize_request("tts", params, target=target)
+
+
+def _tts_call_begin(CL, out_mp3, request, ledger_dir=""):
+    """派发前写 claim；账本缺失/不可写时退化为不记账（向后兼容）。返回 (root, claim_doc)。
+
+    注意：CallBlocked（unknown/已有 claim）必须原样抛出，绝不能当成"账本坏了"吞掉——
+    否则 unknown 阻塞纪律就被绕过了。只有账本自身 IO 异常才降级为不记账。
+    """
+    if CL is None or request is None:
+        return None, None
+    root = CL.resolve_root(ledger_dir or CL.default_root_for_output(out_mp3))
+    try:
+        return root, CL.claim(root, request, output=out_mp3)
+    except CL.CallBlocked:
+        raise
+    except Exception as _exc:                           # noqa: BLE001
+        print("   [WARN] 调用账本不可用（%s: %s）：本次不记 claim/回执，继续合成"
+              % (type(_exc).__name__, _exc), flush=True)
+        return None, None
+
+
+def _tts_resolve_hint(CL, root, key):
+    return ("\n  该请求已发出但结果未知，已写入 unknown 阻塞自动重放（不会自动重试，避免重复扣费）；"
+            "确认可重试后运行：python <SKILL_DIR>/scripts/callledger.py --root %s --resolve %s "
+            "--note '人工确认可重试'" % (CL.resolve_root(root), key))
+
+
 def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
         cache=True, retries=4, trim=True, trim_db=-42.0, volume="+0%",
-        persona=None, tone=None, words=False, backend="edge"):
+        persona=None, tone=None, words=False, backend="edge",
+        display_text=None, pronunciation="", backend_module="", ledger_dir=""):
     """逐句合成旁白（带输入校验的缓存 + 网络重试 + 可选尾静音裁剪）。
 
     缓存必须校验输入：只判断文件是否存在，改一句台词就会静默复用旧音频；
@@ -2082,22 +2364,122 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
     d = os.path.dirname(os.path.abspath(out_mp3))
     if d:
         os.makedirs(d, exist_ok=True)
+
+    def _spoken_match(meta, spoken):
+        """缓存里的「读出来的文字」是否等于这次要读的文字（不是显示文字）。
+
+        以前命中判据拿 m["text"] 与传入的 text 比：带读音词典时 m["text"] 存的是
+        display_text（原文）、传入的 text 是替换后的读音文本 -> 永远不等 -> 每次
+        --stage tts 都重新联网合成（即使 key 相同）。现在优先比 spoken_text；
+        旧缓存没有该字段时回退 m["text"]（退化成旧行为，不误命中）。
+        """
+        if not isinstance(meta, dict):
+            return False
+        was = meta.get("spoken_text")
+        if was is None:
+            was = meta.get("text")
+        return str(was) == str(spoken)
+
+    def _cache_hit(meta, spoken):
+        """命中缓存时返回的副本：显示文本随本次调用刷新（语音没变）。"""
+        hit = dict(meta)
+        hit["text"] = display_text if display_text is not None else spoken
+        if pronunciation:
+            hit["pronunciation"] = pronunciation
+        return hit
+
     # 可替换后端：接口只规定"返回音频 + 词表 + 实测时长"，
     # 默认仍是 edge 的内联实现（逐字节不变）。
-    if str(backend or "edge") != "edge":
-        impl = (TTS_BACKENDS.get(str(backend)) or {}).get("fn")
+    backend = str(backend or "edge")
+    if backend_module:
+        load_tts_backend_module(backend_module, backend)
+    if backend != "edge":
+        bkey = tts_key_v2(text, voice, rate, pitch, volume=volume, trim=trim,
+                          trim_db=trim_db, backend=backend)
+        meta_path = out_mp3 + ".json"
+        # 自定义后端不保证写 out_mp3 本身（协议只承诺返回 path）：命中判据看 meta
+        # 里记录的 path 是否存在，不再额外要求 out_mp3 存在且 >2000 字节（那会让
+        # 写 .wav 的自定义后端每次都被判成未缓存、重复调用）。
+        if cache:
+            try:
+                old = json.load(open(meta_path, encoding="utf-8"))
+                if (old.get("key") == bkey and old.get("backend") == backend
+                        and old.get("path") and os.path.exists(old.get("path"))
+                        and _spoken_match(old, text)):
+                    return _cache_hit(old, text)
+            except Exception:
+                pass
+        # 可选本地后端（P1-5）：到用时才 import 并注册，edge 保持默认；
+        # 本机没有 tts_local.py / 没配命令时不影响任何既有路径。
+        if backend == "local" or backend.startswith("local:"):
+            try:
+                import tts_local as _TL                     # noqa: PLC0415
+                _TL.ensure_registered(sys.modules[__name__])
+            except Exception:                               # noqa: BLE001
+                pass
+        impl = (TTS_BACKENDS.get(backend) or {}).get("fn")
         if impl is None:
             raise RuntimeError("未知的 TTS 后端 %r（已注册：%s）"
                                % (backend, ", ".join(tts_backend_names())))
-        row = impl(text, out_mp3, voice=voice, rate=rate, pitch=pitch,
-                   volume=str(volume or "+0%"), trim=trim, trim_db=trim_db, words=words)
+        # P0-7：派发前先 claim（防止并发重复调用）；结果未知阻塞自动重放；
+        # 成功落回执（请求哈希/时间/参数/输出 sha256）随产出。账本不在时退化为旧行为。
+        CL = _tts_call_ledger()
+        is_local = (backend == "local" or backend.startswith("local:"))
+        call_req = _tts_call_request(text, voice, rate, pitch, str(volume or "+0%"), trim,
+                                     trim_db, backend, os.path.basename(out_mp3),
+                                     backend_module=backend_module,
+                                     local_cfg=(_tts_local_cfg_fp(out_mp3) if is_local else ""))
+        call_root, call_claim = _tts_call_begin(CL, out_mp3, call_req, ledger_dir)
+        try:
+            row = impl(text, out_mp3, voice=voice, rate=rate, pitch=pitch,
+                       volume=str(volume or "+0%"), trim=trim, trim_db=trim_db, words=words)
+        except Exception as _exc:                           # noqa: BLE001
+            if call_claim is not None:
+                known = bool(getattr(CL, "KnownCallError", None)
+                             and isinstance(_exc, CL.KnownCallError))
+                if known:
+                    # 确定性失败（缺可执行文件/缺配置/命令未发出）：只释放 claim，可安全重试
+                    CL.fail_known(call_root, call_claim, "%s: %s" % (type(_exc).__name__, _exc))
+                    raise RuntimeError("TTS 后端 %r 失败（确定性失败，未发起外部副作用，可直接重试）：%s"
+                                       % (backend, _exc)) from _exc
+                CL.mark_unknown(call_root, call_claim, "%s: %s" % (type(_exc).__name__, _exc))
+                raise RuntimeError("TTS 后端 %r 失败（结果未知，已阻塞自动重放）：%s%s"
+                                   % (backend, _exc,
+                                      _tts_resolve_hint(CL, call_root, call_claim["key"]))) from _exc
+            raise
         row = dict(row or {})
         if "dur" not in row or not row.get("path"):
-            raise RuntimeError("TTS 后端 %r 的返回值缺 path/dur（协议见 filmkit.TTS_BACKENDS）"
-                               % backend)
-        row.setdefault("text", text)
+            msg = ("TTS 后端 %r 的返回值缺 path/dur（协议见 filmkit.TTS_BACKENDS）" % backend)
+            if call_claim is not None:
+                # 后端已返回但结果不可用：是否产生了外部副作用说不清 -> 按未知处理
+                CL.mark_unknown(call_root, call_claim, "bad_backend_result: %r" % (row,))
+                msg += _tts_resolve_hint(CL, call_root, call_claim["key"])
+            raise RuntimeError(msg)
+        row.setdefault("path", out_mp3)
         row.setdefault("voice", voice)
-        row.setdefault("backend", str(backend))
+        row.setdefault("backend", backend)
+        row["text"] = display_text if display_text is not None else text
+        row["spoken_text"] = text
+        row["key"] = bkey
+        row["pronunciation"] = pronunciation
+        try:
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                json.dump(row, fh, ensure_ascii=False)
+        except OSError:
+            pass
+        if call_claim is not None:
+            try:
+                outs = []
+                for _p_out in (out_mp3, row.get("path")):
+                    if _p_out and _p_out not in outs:
+                        outs.append(_p_out)
+                rec = CL.finish(call_root, call_claim, outputs=outs,
+                                extra={"backend": backend, "voice": voice, "dur": row.get("dur")})
+                row["requestHash"] = call_claim.get("key") or ""
+                row["callReceipt"] = rec.get("path") or ""
+            except Exception as _exc:                   # noqa: BLE001 —— 回执失败不推翻已成功的产物
+                print("   [WARN] TTS 调用回执写入失败（%s）：%s"
+                      % (type(_exc).__name__, _exc), flush=True)
         return row
     meta_path = out_mp3 + ".json"
     vol = str(volume or "+0%")
@@ -2117,31 +2499,40 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
     if cache and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 2000:
         try:
             m = json.load(open(meta_path, encoding="utf-8"))
-            # v2 命中：key 已经含 volume/trim，不需要再分叉判断 trimmed
-            if m.get("key") == key and m.get("text") == text:
+            # v2 命中：key 已经含 volume/trim，不需要再分叉判断 trimmed。
+            # 文字判据用 spoken_text（读音替换后的实际朗读文本），不能用 display_text：
+            # 否则带 tts.pronunciations 的句子每次都不会命中缓存、反复联网重读。
+            if m.get("key") == key and _spoken_match(m, text):
                 if m.get("trimmed") and m.get("path") and os.path.exists(m["path"]):
                     if _words_ok(m):
-                        return m
+                        return _cache_hit(m, text)
                     audio_cached = m          # 有音频、缺词级：断网时降级复用它
                 if not m.get("trimmed") and not trim:
                     if _words_ok(m):
-                        return m
+                        return _cache_hit(m, text)
                     audio_cached = m
             # v1 老缓存（v1 键合成的）只有在参数完全等于 v1 语义时才复用，
             # 避免"改了一个 volume 却拿到老音频"这种静默错配。
             # trim 也必须一致：v1 的 key 里没有 trim，旧记录若 trimmed=True，用户把
             # trim_silence 改成 false 后仍会命中并返回**裁剪版**音频（与 v2 键要防的是
             # 同一类"关了裁剪其实没关"，只是漏在 v1 兼容分支上）。
-            elif (str(m.get("key") or "") == legacy_key and m.get("text") == text
+            elif (str(m.get("key") or "") == legacy_key and _spoken_match(m, text)
                   and vol in ("+0%", "") and m.get("voice") == voice
                   and bool(m.get("trimmed")) == bool(trim)):
                 if m.get("trimmed") and m.get("path") and os.path.exists(m["path"]):
-                    return m
+                    return _cache_hit(m, text)
         except Exception:
             pass
 
     import asyncio
     import time as _time
+
+    # P0-7：只有缓存未命中的调用才会走到这里——派发前先 claim（unknown 会当场拦下）。
+    CL = _tts_call_ledger()
+    call_req = _tts_call_request(text, voice, rate, pitch, vol, trim, trim_db, "edge",
+                                 os.path.basename(out_mp3), backend_module=backend_module)
+    call_root, call_claim = _tts_call_begin(CL, out_mp3, call_req, ledger_dir)
+    dispatched = [False]                # 真正调用 asyncio.run(go()) 之前不算已派发
 
     raw_events = []
     for attempt in range(max(1, int(retries))):
@@ -2179,12 +2570,30 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
                         except OSError:
                             pass
 
+            dispatched[0] = True
             asyncio.run(go())
             if not os.path.exists(out_mp3) or os.path.getsize(out_mp3) <= 2000:
                 raise RuntimeError("合成产物异常")
             break
         except Exception as e:              # noqa: BLE001
             if attempt == max(1, int(retries)) - 1:
+                if call_claim is not None:
+                    err_txt = "%s: %s" % (type(e).__name__, e)
+                    if audio_cached is not None and words:
+                        # 没拿到词级但旧音频可用：本次不产出新音频，属于确定性降级；
+                        # 释放 claim（不写 unknown），下次补词级时再正常派发。
+                        CL.fail_known(call_root, call_claim, "words_fallback: " + err_txt)
+                    elif dispatched[0]:
+                        # 请求已经发出（可能已被对方处理/计费）却没拿到结果：
+                        # 标 unknown，后续同请求一律阻塞，直到人工 --resolve。
+                        CL.mark_unknown(call_root, call_claim, err_txt)
+                        raise RuntimeError(
+                            "edge-tts 合成失败（重试 %d 次，结果未知，已阻塞自动重放）：%s%s"
+                            % (retries, e, _tts_resolve_hint(CL, call_root, call_claim["key"]))
+                        ) from e
+                    else:
+                        # 连 import / 派发都没成（缺 edge_tts 等）：确定性失败，可直接重试。
+                        CL.fail_known(call_root, call_claim, "not_dispatched: " + err_txt)
                 if audio_cached is not None and words:
                     # 断网 / 服务端拒绝时的降级：**音频还在**，只是这次没词级。
                     # 不静默：打 WARN，并在 meta 里记 words_ok=False，让 gates 判 skipped。
@@ -2198,24 +2607,32 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
                 raise RuntimeError("edge-tts 合成失败（重试 %d 次）：%s" % (retries, e)) from e
             _time.sleep(1.2 * (attempt + 1))
 
-    # trim=True 时同一句 mp3 只需要解码一次：audio_dur() 内部就是 decode_pcm，
-    # 不能先 audio_dur 再 decode_pcm：那是每句多起一个 ffmpeg 进程、多做一次全量解码
-    # （55 句片就是 55 次多余的解码 + 进程启动，而 TTS 阶段本身是网络瓶颈）。
-    pcm_raw = decode_pcm(out_mp3) if trim else None
-    dur_raw = len(pcm_raw) / float(SR) if pcm_raw is not None else audio_dur(out_mp3)
-    used = out_mp3
-    dur = dur_raw
-    shift = 0.0                         # 句首被裁掉的静音秒数（词时间戳要减掉它）
-    if trim:
-        a, b = trim_silence_bounds(pcm_raw, thresh_db=trim_db)
-        pcm = pcm_raw[a:b] if b > a else pcm_raw
-        wav_path = os.path.splitext(out_mp3)[0] + ".trim.wav"
-        wav_write(wav_path, pcm)
-        used = wav_path
-        dur = len(pcm) / float(SR)
-        shift = a / float(SR) if pcm_raw.size else 0.0
+    try:
+        # trim=True 时同一句 mp3 只需要解码一次：audio_dur() 内部就是 decode_pcm，
+        # 不能先 audio_dur 再 decode_pcm：那是每句多起一个 ffmpeg 进程、多做一次全量解码
+        # （55 句片就是 55 次多余的解码 + 进程启动，而 TTS 阶段本身是网络瓶颈）。
+        pcm_raw = decode_pcm(out_mp3) if trim else None
+        dur_raw = len(pcm_raw) / float(SR) if pcm_raw is not None else audio_dur(out_mp3)
+        used = out_mp3
+        dur = dur_raw
+        shift = 0.0                     # 句首被裁掉的静音秒数（词时间戳要减掉它）
+        if trim:
+            a, b = trim_silence_bounds(pcm_raw, thresh_db=trim_db)
+            pcm = pcm_raw[a:b] if b > a else pcm_raw
+            wav_path = os.path.splitext(out_mp3)[0] + ".trim.wav"
+            wav_write(wav_path, pcm)
+            used = wav_path
+            dur = len(pcm) / float(SR)
+            shift = a / float(SR) if pcm_raw.size else 0.0
+    except Exception as _exc:                           # noqa: BLE001 —— 外部请求已成功，属后处理失败
+        if call_claim is not None:
+            CL.fail_known(call_root, call_claim,
+                          "postprocess: %s: %s" % (type(_exc).__name__, _exc))
+        raise RuntimeError("TTS 后处理失败（音频已合成，未记结果未知；修好后可直接重跑）：%s: %s"
+                           % (type(_exc).__name__, _exc)) from _exc
 
-    m = dict(path=used, mp3=out_mp3, text=text, voice=voice, rate=rate, pitch=pitch,
+    m = dict(path=used, mp3=out_mp3, text=display_text if display_text is not None else text,
+             spoken_text=text, voice=voice, rate=rate, pitch=pitch,
              volume=vol, key=key, spec_version=2, dur=dur, dur_raw=dur_raw,
              trimmed=bool(trim), trim_db=float(trim_db))
     if words:
@@ -2227,10 +2644,25 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
         # 词事件收不到不是崩溃，而是"服务端行为变了"：留空表 + 事件计数，
         # 由 gates 判 skipped 并写进 QC 报告（不许静默当成"有词级"）。
         m["words_ok"] = bool(wlist)
+    if pronunciation:
+        m["pronunciation"] = pronunciation
     if persona:
         m["persona"] = str(persona)
     if tone:
         m["tone"] = str(tone)
+    if call_claim is not None:
+        try:
+            outs = [out_mp3]
+            if used != out_mp3:
+                outs.append(used)
+            rec = CL.finish(call_root, call_claim, outputs=outs,
+                            extra={"backend": "edge", "voice": voice, "dur": dur,
+                                   "words": len(m.get("words") or [])})
+            m["requestHash"] = call_claim.get("key") or ""
+            m["callReceipt"] = rec.get("path") or ""
+        except Exception as _exc:                       # noqa: BLE001 —— 回执失败不推翻已成功的产物
+            print("   [WARN] TTS 调用回执写入失败（%s）：%s"
+                  % (type(_exc).__name__, _exc), flush=True)
     # 用 with：json.dump 走的是文件对象，CPython 引用计数虽会及时关，但 PyPy / 异常路径下
     # 可能留下半截文件；句柄早关也能让随后的读回（缓存校验）拿到完整内容。
     with open(meta_path, "w", encoding="utf-8") as fh:
@@ -2240,7 +2672,7 @@ def tts(text, out_mp3, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
 
 def tts_batch(lines, workdir, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0Hz",
               workers=4, trim=True, plan=None, trim_db=-42.0, words=True,
-              backend="edge"):
+              backend="edge", pronunciation=None, backend_module="", ledger_dir=""):
     """并发逐句合成（并发只影响墙钟，不影响产物：每句独立缓存）。
 
     plan=[{voice,rate,pitch,volume,persona,tone}, ...]（与 lines 等长）时
@@ -2258,15 +2690,21 @@ def tts_batch(lines, workdir, voice="zh-CN-YunyangNeural", rate="+0%", pitch="+0
     def one(i, ln):
         spec = specs[i] or {}
         mp3 = os.path.join(tts_dir, str(ln["id"]) + ".mp3")
-        m = tts(ln["text"], mp3,
+        orig_text = str(ln.get("text") or "")
+        spoken = apply_pronunciations(orig_text, pronunciation)
+        m = tts(spoken, mp3,
                 voice=spec.get("voice") or voice,
                 rate=spec.get("rate") or rate,
                 pitch=spec.get("pitch") or pitch,
                 volume=spec.get("volume") or "+0%",
                 trim=trim, trim_db=trim_db, words=words, backend=backend,
-                persona=spec.get("persona"), tone=spec.get("tone"))
+                persona=spec.get("persona"), tone=spec.get("tone"),
+                display_text=orig_text, pronunciation=json.dumps(pronunciation or {}, ensure_ascii=False),
+                backend_module=backend_module, ledger_dir=ledger_dir)
         row = dict(ln)
         row.update(m)
+        row["text"] = orig_text
+        row["spoken_text"] = spoken
         print("  tts %-10s %6.2fs  %s" % (ln["id"], m["dur"], ln["text"][:34]), flush=True)
         return i, row
 
@@ -3217,8 +3655,14 @@ def snap(path, seconds, out_png):
     d = os.path.dirname(os.path.abspath(out_png))
     if d:
         os.makedirs(d, exist_ok=True)
-    p = _run([FFMPEG, "-y", "-v", "error", "-ss", "%.3f" % float(seconds), "-i", str(path),
-              "-frames:v", "1", str(out_png)])
+    cmd = [FFMPEG, "-y", "-v", "error", "-ss", "%.3f" % float(seconds), "-i", str(path),
+           "-frames:v", "1"]
+    # Windows ffmpeg 9.x 在默认多线程写 PNG 时曾报 Permission denied（rc -13）；
+    # 单帧抽图一律限 1 线程，主编码流程不受影响。
+    if os.name == "nt":
+        cmd += ["-threads", "1"]
+    cmd.append(str(out_png))
+    p = _run(cmd)
     rc = getattr(p, "returncode", 0)
     if rc != 0:
         err = (getattr(p, "stderr", b"") or b"").decode("utf-8", "replace").strip().splitlines()
@@ -3832,6 +4276,97 @@ def _selftest():
                 pass
     finally:
         globals().update(_saved)
+
+    # --- TTS 缓存：读音词典/显示文本不同不得让缓存永不命中（#2） ---
+    # 用假 edge_tts + 假 decode_pcm 验证真实 tts() 命中分支，不联网、不依赖 ffmpeg。
+    _tts_td = tempfile.mkdtemp(prefix="filmkit-tts-selftest-")
+    _saved_tts = {k: globals().get(k) for k in ("decode_pcm", "audio_dur")}
+    _saved_edge = sys.modules.get("edge_tts")
+    try:
+        import types as _types
+        _calls = {"save": 0}
+
+        class _Communicate(object):
+            def __init__(self, text, voice, **kw):
+                self.text = text
+
+            async def save(self, path):
+                _calls["save"] += 1
+                with open(path, "wb") as fh:
+                    fh.write(b"0" * 6000)
+
+        _fake_edge = _types.ModuleType("edge_tts")
+        _fake_edge.Communicate = _Communicate
+        sys.modules["edge_tts"] = _fake_edge
+        globals()["decode_pcm"] = lambda *a, **k: np.full(48000, 0.1, dtype=np.float32)
+        globals()["audio_dur"] = lambda *a, **k: 1.0
+        _mp3 = os.path.join(_tts_td, "l01.mp3")
+        _mp = os.path.join(_tts_td, "l01_b.mp3")
+        _kw = dict(voice="zh-CN-YunxiNeural", rate="+0%", pitch="+0Hz",
+                   trim=True, words=False)
+        _m1 = tts("伟景航来了", _mp3, display_text="伟景行来了",
+                  pronunciation='{"伟景行": "伟景航"}', **_kw)
+        _m2 = tts("伟景航来了", _mp3, display_text="伟景行来了",
+                  pronunciation='{"伟景行": "伟景航"}', **_kw)
+        ck("TTS 读音词典/显示文本相同两次只合成一次（edge 缓存命中）",
+           _calls["save"] == 1 and _m2.get("spoken_text") == "伟景航来了",
+           "save=%d key_eq=%s" % (_calls["save"], _m1.get("key") == _m2.get("key")))
+        # 仅显示文本改字、读音文本不变：音频可复用，但返回的 text 要更新为新显示文本。
+        _m3 = tts("伟景航来了", _mp3, display_text="伟景行来了！",
+                  pronunciation='{"伟景行": "伟景航"}', **_kw)
+        ck("TTS 只改显示文本仍命中且刷新 text",
+           _calls["save"] == 1 and _m3.get("text") == "伟景行来了！",
+           "save=%d text=%r" % (_calls["save"], _m3.get("text")))
+        # v1 旧缓存（无 spoken_text，text=读音文本）：参数等价时仍应命中。
+        _v1_audio = os.path.join(_tts_td, "v1.mp3")
+        with open(_v1_audio, "wb") as fh:
+            fh.write(b"0" * 6000)
+        _v1_wav = os.path.join(_tts_td, "v1.trim.wav")
+        wav_write(_v1_wav, np.full(48000, 0.1, dtype=np.float32))
+        _v1_meta = dict(path=_v1_wav, text="伟景航来了", voice="zh-CN-YunxiNeural",
+                        spec_version=1, key=tts_key("伟景航来了", "zh-CN-YunxiNeural", "+0%", "+0Hz"),
+                        trimmed=True, dur=1.0)
+        with open(_v1_audio + ".json", "w", encoding="utf-8") as fh:
+            json.dump(_v1_meta, fh, ensure_ascii=False)
+        _m4 = tts("伟景航来了", _v1_audio, display_text="伟景行来了", **_kw)
+        ck("TTS v1 旧缓存（无 spoken_text）仍可命中",
+           _calls["save"] == 1 and _m4.get("spec_version") == 1,
+           "save=%d spec=%r" % (_calls["save"], _m4.get("spec_version")))
+        # 自定义后端：读音/显示文本不同也应命中，不能每次重新调后端。
+        _be = {"n": 0}
+
+        def _be_tts(text, out_mp3, **kw):
+            _be["n"] += 1
+            w = out_mp3 + ".wav"
+            wav_write(w, np.full(48000, 0.1, dtype=np.float32))
+            return {"path": w, "dur": 1.0, "words": [], "trimmed": False}
+
+        register_tts_backend("_selftest_be", _be_tts)
+        _bmp3 = os.path.join(_tts_td, "be.mp3")
+        _bkw = dict(voice="v", rate="+0%", pitch="+0Hz", trim=True, words=False,
+                    backend="_selftest_be")
+        _b1 = tts("伟景航来了", _bmp3, display_text="伟景行来了",
+                  pronunciation='{"伟景行": "伟景航"}', **_bkw)
+        _b2 = tts("伟景航来了", _bmp3, display_text="伟景行来了",
+                  pronunciation='{"伟景行": "伟景航"}', **_bkw)
+        ck("TTS 自定义后端读音词典下缓存命中且刷新 text",
+           _be["n"] == 1 and _b2.get("text") == "伟景行来了" and _b2.get("backend") == "_selftest_be",
+           "calls=%d text=%r" % (_be["n"], _b2.get("text")))
+    except Exception as exc:                               # noqa: BLE001
+        ck("TTS 缓存回归用例执行", False, "%s: %s" % (type(exc).__name__, exc))
+    finally:
+        TTS_BACKENDS.pop("_selftest_be", None)
+        for k, v in _saved_tts.items():
+            if v is not None:
+                globals()[k] = v
+        if _saved_edge is None:
+            sys.modules.pop("edge_tts", None)
+        else:
+            sys.modules["edge_tts"] = _saved_edge
+        try:
+            shutil.rmtree(_tts_td)
+        except OSError:
+            pass
 
     ok = 0
     for name, cond, detail in checks:

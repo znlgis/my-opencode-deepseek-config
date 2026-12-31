@@ -209,11 +209,19 @@ def ledger_markdown(result, film=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="外部音频素材授权台账（检查 + 生成署名）")
     ap.add_argument("--film", required=True, help="film.json 路径")
-    ap.add_argument("--check", action="store_true", help="只检查（不可交付时 exit 1）")
+    ap.add_argument("--check", action="store_true", help="只检查、不写 --credits/--ledger；有授权错误或参数冲突时非 0 退出")
     ap.add_argument("--credits", default="", help="署名文本写到这个文件")
     ap.add_argument("--ledger", default="", help="台账 markdown 写到这个文件")
     ap.add_argument("--json", action="store_true", help="机器可读结果")
     a = ap.parse_args(argv)
+    # --check 的语义（此前是没人读取的空开关，传不传都按 res["ok"] 退 1）：
+    #   只检查、绝不写盘；与 --credits/--ledger 同时给是矛盾的（既说只检查又要写文件），
+    #   明确报用法错误 exit 2，不静默写文件也不静默忽略 --check。
+    check_only = bool(a.check)
+    if check_only and (a.credits or a.ledger):
+        print("[用法错误] --check 是只检查模式，不能与 --credits/--ledger 同用；要生成署名或台账请去掉 --check",
+              file=sys.stderr)
+        return 2
     try:
         with open(a.film, encoding="utf-8") as fh:
             film = json.load(fh)
@@ -239,7 +247,7 @@ def main(argv=None):
                 print("  [FAIL] " + e)
         else:
             print("  授权检查通过（需署名 %d 条）" % len(res["needs_credit"]))
-    if a.credits:
+    if a.credits and not check_only:
         txt = credits_text(res, film)
         d = os.path.dirname(os.path.abspath(a.credits))
         if d:
@@ -247,7 +255,7 @@ def main(argv=None):
         with open(a.credits, "w", encoding="utf-8") as fh:
             fh.write(txt)
         print("署名文本:", a.credits, "(%d 字)" % len(txt), file=note)
-    if a.ledger:
+    if a.ledger and not check_only:
         md = ledger_markdown(res, film)
         d = os.path.dirname(os.path.abspath(a.ledger))
         if d:

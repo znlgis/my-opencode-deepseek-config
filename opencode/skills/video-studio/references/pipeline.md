@@ -1,5 +1,9 @@
 # 八阶段管线规格
 
+> 单集八阶段的契约、批量与预览口径；系列层另见 [series.md](series.md)。
+
+> **多集合集（系列）**：`series.py` 在单集管线之上增加系列层（一次确认风格锚点、每集派生、S1–S5 系列门禁、系列评审包与发布物料）；完整流程、`series.json` 字段、三档覆盖白名单与门禁判据见 [series.md](series.md)。单集八阶段仍按本文执行，系列层不改变单集管线。
+
 ## P0 定基准（先写文档，再写代码）
 
 一份 `CONVENTIONS.md` 锁死所有换算，全项目只引用它：
@@ -143,6 +147,10 @@ myfilm/
     film.mp4
 ```
 
+### 合集（系列）目录约定
+
+合集根目录用 `series.json` 描述集序/格式/档位/QA 阈值；每集是独立的单集工程（`episodes/<id>/film.json`，`plan` 派生的 `work/design.json` + `work/series-film.json` + `work/proposal.json`，`render.py` 产物与单集 QC 报告），系列级产物在 `series/`（`style.json` 锚点、`proposal.json`、`proposals/rev<N>/`、`gates.json`、`QC-REPORT.md`、`review/`、`state.json`）与 `out/publish/`。完整目录树与命令流程见 [series.md](series.md)。
+
 ## 多 agent 并行分工（长片适用）
 
 三条硬契约，否则必打架：
@@ -174,7 +182,7 @@ python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage stil
 python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage editlist # 只出剪辑交接清单（editlist.json / EDITLIST.md）
 python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage jianying # 只出剪映草稿计划（缺 pyJianYingDraft 时降级并说明）
 python <SKILL_DIR>/scripts/render.py --script film.json --work work --no-subs        # 不烧字幕出「干净画面」plate（给剪映导出用）
-python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage accept --gate stills   # 人工签核一道闸（写 work/signoff.json）
+python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage accept --gate stills --by <署名>   # 签核一道闸（写 work/signoff.json；--by 必填）
 python <SKILL_DIR>/scripts/render.py --script film.json --work work --stage explain  # 只报"哪些阶段过时、为什么、该跑什么"，不跑任何 stage
 ```
 
@@ -393,3 +401,12 @@ python render.py ... --run-id hero-v3     # 不给就按时间戳生成 rYYYYMMD
 - 每次收尾（`gates.archive_run`）把**账本快照 + QC-REPORT.md + run.json** 复制到
   `work/runs/<runId>/`。只归档小文件；视频/音频/分块体积大，就地保留。
 - `out/QC-REPORT.md` 头部多两行「运行编号」「输入指纹」，交付时一眼能对上是哪一版跑的。
+
+---
+
+## 8. 发布物料矩阵与生成前评审钩子（P1-8 / P1-6 补充）
+
+- **发布物料**：`publishkit.py` 在原有 B 站横屏封面（1920x1080、1146x717）与 `bilibili-publish.json/.md` 之外，新增 `matrix` / `all` / `verify` 动作与竖屏 1080x1920 封面：`cover` 额外产出 `cover-vertical-1080x1920.png/.jpg`；`matrix` 按平台键 `douyin/xiaohongshu/shipinhao/kuaishou/bilibili` 生成各平台文案（标题候选/简介/章节/话题）、平台画布封面、封面帧（缺成片/ffmpeg 如实 skipped）、单页规格表 `publish-spec.md` 与 `publish-manifest.json`（每文件 sha256+大小，绑定 film/timeline 哈希）。平台规格只来自 `platforms.py`（`shipinhao` 是 `wechat-channels` 的别名；来源三档 observed/inferred 原样保留）；标题长度/话题数等是 `editorial.heuristic` 启发式建议、非平台官方限制。缺 film/timeline 失败关闭（`PublishError`），不写伪物料；`verify` 在 film/timeline 或任一产物变化时非 0 退出。`make.py publish-matrix` 转发该动作；`render.py --stage all` 的 `st_publish` 是否生成矩阵由 `render.py` 接线决定（默认仍只调 `make_cover` + `make_kit` 保持旧契约，接入建议见交付说明）。
+- **生成前剧本评审**：`scriptjudge.py` 可在 `propose` 前对 `film.json` 做节奏/口语/新鲜度/结构四维规则评审（只出结论与改写建议、不改稿）；`propose.py --script-judge` 可选开启（advisory，写 `work/script-judge.json` 并挂在提案 `scriptJudge`；`--script-judge-strict` 才在 high 级发现时阻断；`--script-judge-llm-record` 只收离线 LLM 记录 JSON，不联网、不作门禁）。详见 [script-judge.md](script-judge.md)。
+- **门禁故障注入自测（不分发）**：上游仓库级的 `tools/fault_inject.py` 在临时沙盒里对 G7/G8/G9/G11/G13/G14/G15 注入合成故障并断言目标门禁非 pass（clean 基线必须 pass）；新 advisory 门禁 G18–G22 接线后在 `ADVISORY_INJECTORS` 扩展。该工具不随本收编版分发，可用性判据以 `selfcheck` 为准。
+

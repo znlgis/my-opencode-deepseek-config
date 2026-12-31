@@ -196,6 +196,9 @@ _ALIASES = {
     "视频号": "wechat-channels",
     "微信": "wechat-channels",
     "wechat": "wechat-channels",
+    # 发布矩阵（publishkit）按产品名 shipinhao 取「视频号」规格：别名指向唯一真源 wechat-channels，
+    # 不另立规格行——否则同一平台两份数值早晚漂移。canonical_id("shipinhao") == "wechat-channels"。
+    "shipinhao": "wechat-channels",
     "小红书": "xiaohongshu",
     "xhs": "xiaohongshu",
     "b站": "bilibili",
@@ -861,7 +864,10 @@ def selftest():
                 return False, "ValueError 没带未知 id：%s" % exc
         else:
             return False, "未知 id 没抛 ValueError（静默回落了）"
-        return True, "已知 id/别名取到副本；None/空串->None；未知 id->ValueError"
+        alias_sp = spec_for("shipinhao")
+        if alias_sp is None or alias_sp["name"] != "视频号":
+            return False, "shipinhao 别名未指向视频号（wechat-channels）规格：%r" % (alias_sp,)
+        return True, "已知 id/别名取到副本（含 shipinhao→wechat-channels）；None/空串->None；未知 id->ValueError"
 
     def c_safe_rect():
         cases = [
