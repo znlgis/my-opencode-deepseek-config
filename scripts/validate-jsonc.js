@@ -53,7 +53,7 @@ const path = require('path');
 // a diagnostic, so the config that runs is not the config that was written.
 // Hand-maintained mirror of unsupportedTopLevel plus the legacy branches in
 // packages/core/src/config/normalize.ts (migrate.ts holds the converters);
-// re-checked 2026-12-20.
+// re-checked 2026-12-31.
 const V1_TOP_LEVEL_KEYS = new Set([
   'logLevel', 'server', 'command', 'reference', 'snapshot', 'plugin',
   'autoupdate', 'autoshare', 'disabled_providers', 'enabled_providers',
@@ -61,11 +61,11 @@ const V1_TOP_LEVEL_KEYS = new Set([
   'attachment', 'layout', 'subagent_depth',
 ]);
 
-// Top-level keys v2.6.5 decodes natively (packages/schema/src/config.ts).
-// 2.4.3-2.5.0 added no static top-level key; 2.5.0-2.6.5 added exactly one
-// static top-level key: `identities` (2.6.0; 2.6.4-2.6.5 added none). Nested `experimental` flags are
+// Top-level keys v2.7.0 decodes natively (packages/schema/src/config.ts).
+// 2.4.3-2.5.0 added no static top-level key; 2.5.0-2.7.0 added exactly one
+// static top-level key: `identities` (2.6.0; 2.6.4-2.7.0 added none). Nested `experimental` flags are
 // a separate story (see EXPERIMENTAL_KEYS below).
-// Checked 2026-12-20 against the v2.6.5 source.
+// Checked 2026-12-31 against the v2.7.0 source.
 // The loader drops an unknown key silently, so a typo such as `automation`
 // would look valid while doing nothing. Fail the lint instead of trusting it.
 // Re-check this list when the target CLI changes.
@@ -149,15 +149,15 @@ const SUPERPOWERS_SKILLS = new Set([
 const DEPRECATED_PERMISSION_ACTIONS = new Set(['experimental_image_generate']);
 
 // `experimental` is a repo-owned allowlist, not the schema's full key set. In
-// v2.6.x experimental flags (mcp_apps, env_secrets, ...) are valid static
-// config keys: ConfigExperimental.Info spreads ConfigFlag.registry into its
-// fields and normalize.ts decodes each field from the config. This repo
+// v2.7.0 experimental flags (mcp_apps, side_threads, sqlite_fts, tool_updates, ...)
+// are valid static config keys: ConfigExperimental.Info spreads ConfigFlag.registry
+// into its fields and normalize.ts decodes each field from the config. This repo
 // deliberately enables only `subagent_depth` and `policies`; the lint rejects
 // every other experimental key by convention.
 const EXPERIMENTAL_KEYS = new Set(['subagent_depth', 'policies']);
 
 // Whitelisted nested config objects (schema: packages/schema/src/config.ts,
-// v2.6.5). A key outside the set is dropped by the loader without a
+// v2.7.0). A key outside the set is dropped by the loader without a
 // diagnostic, the same hazard as an unknown top-level key. `settings` and
 // `body` are open JSON passthrough bags and are deliberately not checked.
 const COMPACTION_KEYS = new Set(['auto', 'background', 'keep', 'buffer']);
@@ -643,7 +643,7 @@ function checkNestedKeys(parsed) {
   return problems;
 }
 
-// Limits and compaction math, mirroring the v2.6.5 runtime:
+// Limits and compaction math, mirroring the v2.7.0 runtime:
 //   window = limit.input && limit.context ? min(input, context) : input ?? context
 //   bufferTokens = percent ? round(window * pct / 100) : buffer
 // A buffer at or above the window is silently ignored and the runtime falls
@@ -783,7 +783,7 @@ function checkRepoInvariants(parsed) {
     if (!EXPERIMENTAL_KEYS.has(key)) {
       problems.push(
         `experimental.${key} is not enabled by this repo; only subagent_depth and policies are allowed ` +
-        '(experimental flags such as mcp_apps/env_secrets are valid v2.6.x static keys, this repo keeps a narrower allowlist)'
+        '(experimental flags such as mcp_apps/side_threads are valid v2.7.0 static keys, this repo keeps a narrower allowlist)'
       );
     }
   }

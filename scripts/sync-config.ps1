@@ -147,7 +147,6 @@ function Find-OpenCodeCli {
     if ($env:OPENCODE_CLI) { $candidates += $env:OPENCODE_CLI }
     if ($env:LOCALAPPDATA) {
         $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\ai.opencode.desktop\opencode-cli.exe')
-        $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\@opencode-aidesktop\opencode-cli.exe')
         $programs = Join-Path $env:LOCALAPPDATA 'Programs'
         if (Test-Path -LiteralPath $programs -PathType Container) {
             $candidates += Get-ChildItem -LiteralPath $programs -Directory -ErrorAction SilentlyContinue |

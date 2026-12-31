@@ -33,8 +33,8 @@
       "trap": 5,
       "kind": "manual",
       "check": "PATH runtime binary",
-      "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\" --version",
-      "expected": "WinGet binary prints 1.18.4; the desktop CLI prints 2.6.5. Headless runs must use the latter."
+      "command": "(Get-Command opencode).Source; opencode --version; & \"$env:LOCALAPPDATA\\Programs\\ai.opencode.desktop\\opencode-cli.exe\" --version",
+      "expected": "Get-Command opencode returns nothing on this host (opencode is no longer on PATH; the former WinGet binary was the v1 1.18.4 and must not be used); the desktop CLI prints 2.7.0. Headless runs must use the latter."
     },
     {
       "trap": 6,
@@ -76,7 +76,7 @@
       "kind": "manual",
       "check": "release pointer",
       "command": "gh release view -R anomalyco/opencode --json tagName -q .tagName",
-      "expected": "v2.6.5. Never infer the version line from /releases/latest; read the release list plus CLI --version."
+      "expected": "v2.7.0 (releases as of 2026-12-31). Never infer the version line from /releases/latest; read the release list plus CLI --version."
     },
     {
       "trap": 12,
@@ -181,7 +181,7 @@
       "trap": 26,
       "kind": "manual",
       "check": "model resolution chain",
-      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\"; $docs = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli debug agents; rg -n \"lastModel|select\\(\" \"$docs\\packages\\core\\src\\session\\runner\\model.ts\"",
+      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\ai.opencode.desktop\\opencode-cli.exe\"; $docs = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli debug agents; rg -n \"lastModel|select\\(\" \"$docs\\packages\\core\\src\\session\\runner\\model.ts\"",
       "expected": "Resolution order: session.model -> agent.model -> SessionStore.lastModel -> global fallback. The default orchestrator path is unchanged."
     },
     {
@@ -216,8 +216,15 @@
       "trap": 31,
       "kind": "manual",
       "check": "plugin load evidence (plugin list merges server inventory with tui-entry config items)",
-      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\@opencode-aidesktop\\opencode-cli.exe\"; & $cli plugin list; (& $cli debug config | Out-String) -match 'superpowers@git\\+https://github\\.com/obra/superpowers\\.git#v7\\.1\\.0'; Get-ChildItem \"$env:USERPROFILE\\.cache\\opencode\\npm\" -Recurse -Filter package.json | Where-Object FullName -match 'node_modules\\\\superpowers\\\\package\\.json$' | ForEach-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).version }; Select-String \"$env:USERPROFILE\\.local\\share\\opencode\\log\\opencode.log\" -Pattern 'loading plugin.*#v7\\.1\\.0|failed to load plugin|disabled plugin' | Select-Object -Last 5",
+      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\ai.opencode.desktop\\opencode-cli.exe\"; & $cli plugin list; (& $cli debug config | Out-String) -match 'superpowers@git\\+https://github\\.com/obra/superpowers\\.git#v7\\.1\\.0'; Get-ChildItem \"$env:USERPROFILE\\.cache\\opencode\\npm\" -Recurse -Filter package.json | Where-Object FullName -match 'node_modules\\\\superpowers\\\\package\\.json$' | ForEach-Object { (Get-Content $_.FullName -Raw | ConvertFrom-Json).version }; Select-String \"$env:USERPROFILE\\.local\\share\\opencode\\log\\opencode.log\" -Pattern 'loading plugin.*#v7\\.1\\.0|failed to load plugin|disabled plugin' | Select-Object -Last 5",
       "expected": "plugin list shows superpowers 522986d superpowers@git+https://github.com/obra/superpowers.git#v7.1.0 (VERSION is the short commit of the tag; SOURCE is the pinned spec). It merges the server-activated plugin inventory with config items that carry a tui entry (Host.resolve(installed).tui); the superpowers package has no exports/./tui entry, so it appears only through the server inventory once async activation finishes. Right after reload the list can be empty or partial (v2.4.x plugin.list; retry later or wait for *.updated): No plugins found at that moment does not mean the plugin is not loaded. If it stays empty, three evidence layers decide: debug config's plugins field still contains superpowers@git+https://github.com/obra/superpowers.git#v7.1.0; cached node_modules\\superpowers\\package.json version is 7.1.0; the latest opencode.log loading plugin line is #v7.1.0 with no failed to load plugin or disabled plugin."
+    },
+    {
+      "trap": 32,
+      "kind": "manual",
+      "check": "v2.7.0 webfetch removal / opencode_api action / removed experimental flags",
+      "command": "$cli = \"$env:LOCALAPPDATA\\Programs\\ai.opencode.desktop\\opencode-cli.exe\"; $ref = \"$env:USERPROFILE\\.local\\share\\opencode\\repos\\github.com\\anomalyco\\opencode@dev\"; & $cli --version; (& $cli debug agents | Out-String) -split \"`n\" | Select-String '\"action\": \"(webfetch|opencode_api)\"'; Select-String -Path opencode\\opencode.jsonc -Pattern '\"action\": \"opencode_api\"'; git -C $ref show v2.7.0:packages/schema/src/config/flag.ts | Select-String 'tool_updates:|side_threads:'; git -C $ref show v2.7.0:packages/schema/src/config/flag.ts | Select-String 'env_secrets' | Measure-Object | ForEach-Object Count",
+      "expected": "opencode v2.7.0. webfetch and opencode_api both appear as permission actions in debug agents: the webfetch tool is gone in 2.7.0 (URL fetching goes through Code Mode fetch(), still gated by the webfetch permission), built-in explore allows execute, and this repo's agents/*.md has no execute deny so nothing needs changing. The repo's opencode.jsonc denies opencode_api globally (built-in plan denies it by default; the action covers fetch(\"opencode:///api/...\"), and cross-directory targets also check external_directory). At the v2.7.0 tag config/flag.ts still has tool_updates and side_threads while env_secrets is gone (0 matches): removed experimental flags are silently ignored, so a leftover experimental.env_secrets: false no longer takes effect (trap 30)."
     }
   ],
   "extraChecks": [
